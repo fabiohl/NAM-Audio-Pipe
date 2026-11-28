@@ -1419,6 +1419,91 @@ async fn intentional_silence_markers_preserve_wav_duration() {
         .await;
 }
 
+/// R1.6 acceptance: intentional silence observed at 44.1 kHz while the header
+/// is unconfirmed must not be written into the 48 kHz part after the rate
+/// change. The ambiguous batch is accounted as loss, so each WAV part keeps
+/// only frames that belong to its own timebase (duration is not corrupted).
+// REASON (R1.6): this scenario mutates the process-wide intentional-silence
+// loss counters; serializing with the other counter tests keeps their absolute
+// assertions meaningful. The runtime is `current_thread`, so the guard never
+// crosses threads.
+#[expect(
+    clippy::await_holding_lock,
+    reason = "R1.6 loss counters are process-wide"
+)]
+#[tokio::test(flavor = "current_thread")]
+async fn deferred_silence_rate_change_keeps_wav_durations_coherent() {
+    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const DEAD_SILENCE_FRAMES: usize = 1000;
+            const AUDIO_FRAMES: usize = 128;
+
+            let meta_44100 = AudioMetadata {
+                sample_rate: 44100.0,
+                bit_depth: 32,
+                channels: 2,
+            };
+            let left_44100: Vec<f32> = (0..AUDIO_FRAMES).map(|i| i as f32 * 0.002).collect();
+            let right_44100: Vec<f32> = left_44100.iter().map(|v| -v).collect();
+            let left_48000: Vec<f32> = (0..AUDIO_FRAMES).map(|i| i as f32 * 0.003).collect();
+            let right_48000: Vec<f32> = left_48000.iter().map(|v| -v).collect();
+
+            let (mut sender, mut receiver) = create_recording_transport();
+            let status: SharedRecordingStatus = Arc::new(Mutex::new(RecordingStatus::Starting));
+            let sink = MockWavSink::default();
+            let disks_handle = Arc::clone(&sink.disks);
+            let worker = tokio::task::spawn_local(async move {
+                disk_writer_loop_inner(&sink, &mut receiver, &status).await
+            });
+
+            // 1. First segment at 44.1 kHz with audio.
+            assert!(sender.try_push_metadata(meta_44100));
+            assert!(sender.try_push_audio(&left_44100, &right_44100));
+
+            // 2. Rate renegotiation is unconfirmed: silence is deferred while
+            //    the stream is still at 44.1 kHz.
+            assert!(sender.try_defer_silence(DEAD_SILENCE_FRAMES, 44100));
+
+            // 3. The new 48 kHz barrier confirms. The 44.1 kHz silence may not
+            //    be written into this part.
+            assert!(sender.try_push_metadata(META));
+            assert!(sender.try_push_audio(&left_48000, &right_48000));
+            assert!(sender.try_push_stream_stop());
+            drop(sender);
+
+            worker
+                .await
+                .expect("worker must not panic")
+                .expect("drain must finalize both rate parts");
+
+            let disks = disks_handle.lock().unwrap();
+            assert_eq!(disks.len(), 2, "one file per confirmed rate segment");
+
+            let mut expected_44100 = interleave(&left_44100, &right_44100);
+            let mut expected_wav_44100 = build_wav_header(&meta_44100, expected_44100.len() as u32)
+                .expect("44.1 kHz header");
+            expected_wav_44100.append(&mut expected_44100);
+            assert_eq!(
+                &*disks[0].bytes.lock().unwrap(),
+                &expected_wav_44100[..],
+                "44.1 kHz part must contain exactly its own audio frames"
+            );
+
+            let mut expected_48000 = interleave(&left_48000, &right_48000);
+            let mut expected_wav_48000 =
+                build_wav_header(&META, expected_48000.len() as u32).expect("48 kHz header");
+            expected_wav_48000.append(&mut expected_48000);
+            assert_eq!(
+                &*disks[1].bytes.lock().unwrap(),
+                &expected_wav_48000[..],
+                "ambiguous 44.1 kHz silence must not appear in the 48 kHz part"
+            );
+        })
+        .await;
+}
+
 /// Test sink whose writers fail the first data write (after the header):
 /// drives the post-error `in_flight.release()` guarantee (T6.3).
 struct FailingWriteSink;

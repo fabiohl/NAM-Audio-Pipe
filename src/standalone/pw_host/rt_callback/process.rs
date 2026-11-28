@@ -13,9 +13,7 @@ use neural_amp_modeler_rs::dsp::pipeline::{
 };
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 
-use super::recording_tx::{
-    record_overrun, send_recording_audio, send_recording_metadata, send_recording_silence,
-};
+use super::recording_tx::{send_recording_metadata, send_recording_quantum};
 use super::spa_contract::{
     handle_spa_pair_fail_closed, resolve_capture_chunk_window, silence_available_datas, stamp_chunk,
 };
@@ -388,34 +386,26 @@ pub fn process_dsp_buffer(
         }
 
         // 3. RECORD ENQUEUE (pre-push → post-push)
-        if *recording_meta_sent {
-            let t_rec_start = if should_measure {
-                rt_setup::rdtsc_nanos()
-            } else {
-                0
-            };
+        let t_rec_start = if should_measure && *recording_meta_sent {
+            rt_setup::rdtsc_nanos()
+        } else {
+            0
+        };
 
-            if n_pw > 0 {
-                send_recording_audio(
-                    recording_sender,
-                    n_pw,
-                    &buffers.resamp_out_l[..],
-                    &buffers.resamp_out_r[..],
-                    recording_failed,
-                );
-            } else if outcome.silence_frames > 0 {
-                send_recording_silence(recording_sender, outcome.silence_frames, recording_failed);
-            }
+        send_recording_quantum(
+            recording_sender,
+            *recording_meta_sent,
+            current_host_rate,
+            n_pw,
+            outcome.silence_frames,
+            &buffers.resamp_out_l[..],
+            &buffers.resamp_out_r[..],
+            recording_failed,
+        );
 
-            if should_measure && t_rec_start > 0 {
-                let rec_nanos = rt_setup::rdtsc_nanos().saturating_sub(t_rec_start);
-                stream_status.record_hist.record(rec_nanos);
-            }
-        } else if recording_sender.has_producer()
-            && n_pw > 0
-            && !recording_failed.is_some_and(|f| f.load(Ordering::Acquire))
-        {
-            record_overrun(n_pw);
+        if should_measure && t_rec_start > 0 {
+            let rec_nanos = rt_setup::rdtsc_nanos().saturating_sub(t_rec_start);
+            stream_status.record_hist.record(rec_nanos);
         }
 
         let n = n_samples as u32;

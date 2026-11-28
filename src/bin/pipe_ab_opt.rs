@@ -24,7 +24,8 @@ use std::path::PathBuf;
 use std::process::exit;
 
 use nam_audio_pipe::receipt::ab_opt::{
-    derive_bolt_lbr, derive_provenance, evaluate_ceremony, fmt, fmt_num, median_num, read_runs,
+    derive_bolt_lbr, derive_provenance, evaluate_ceremony, fmt, fmt_num, read_runs,
+    sum_topology_medians,
 };
 use serde_json::{Map, Value};
 
@@ -191,14 +192,32 @@ fn compare(args: &[String]) {
     println!();
     if let (Some(bolt_gain), Some(pmu_bolt_gain)) = (&decision.bolt_gain, &decision.pmu_bolt_gain) {
         let read = |map: &Map<String, Value>, key: &str| map.get(key).and_then(Value::as_f64);
+        let pgo_sum_p99 = sum_topology_medians(&pgo, "p99");
+        let bolt_sum_p99 = sum_topology_medians(&bolt, "p99");
         println!(
-            "  // Measured: BOLT gain p99={} (PGO p99={} → BOLT p99={} cyc), max={}, mean={}",
+            "  // Measured: BOLT mean gain p99={}, max={}, mean={} (sum median p99: {} → {} cyc)",
             fmt(read(bolt_gain, "p99")),
-            fmt_num(Some(decision.pgo_p99)),
-            fmt_num(median_num(&bolt, "p99")),
             fmt(read(bolt_gain, "max")),
-            fmt(read(bolt_gain, "mean"))
+            fmt(read(bolt_gain, "mean")),
+            fmt_num(pgo_sum_p99),
+            fmt_num(bolt_sum_p99),
         );
+        let per_topo: Vec<String> = decision
+            .topologies
+            .iter()
+            .filter_map(|t| {
+                Some(format!(
+                    "{}={}→{} ({:+.2}%)",
+                    t.topology,
+                    t.pgo_p99.round() as u64,
+                    t.bolt_p99?.round() as u64,
+                    t.bolt_gain_pct_p99?
+                ))
+            })
+            .collect();
+        if !per_topo.is_empty() {
+            println!("  //   per-topology p99: {}", per_topo.join(", "));
+        }
         println!(
             "  // Measured: BOLT iTLB={}, I-cache={}",
             fmt(read(pmu_bolt_gain, "itlb_misses")),

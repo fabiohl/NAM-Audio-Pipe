@@ -515,6 +515,92 @@ fn recording_silence_is_not_overrun_and_loss_is_not_padded() {
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 }
 
+#[test]
+fn recording_silence_during_unconfirmed_metadata_is_preserved_in_order() {
+    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+
+    let (mut sender, mut control_c, mut pool_c) = pool_sender_and_consumers();
+    let mut meta_sent = false;
+    let mut meta_rate = 0u32;
+
+    send_recording_metadata(&mut sender, 48000, &mut meta_sent, &mut meta_rate, None);
+    assert!(meta_sent);
+    let _ = control_c.pop().unwrap();
+    let initial_barrier = pool_c.try_pop().expect("initial barrier");
+    assert!(initial_barrier.is_barrier());
+    assert!(initial_barrier.release());
+
+    // Saturate the control ring so the rate-change Metadata cannot be published.
+    for _ in 0..CONTROL_CAPACITY {
+        sender
+            .control_producer_mut()
+            .unwrap()
+            .push(ControlPayload::Metadata {
+                seq: 99,
+                meta: dummy_meta(),
+            })
+            .unwrap();
+    }
+    send_recording_metadata(&mut sender, 44100, &mut meta_sent, &mut meta_rate, None);
+    assert!(!meta_sent);
+    assert_eq!(meta_rate, 48000);
+
+    // Gate closed while the new header is unconfirmed.
+    let resamp_l = [0.0f32; MAX_BLOCK_SIZE];
+    let resamp_r = [0.0f32; MAX_BLOCK_SIZE];
+    send_recording_quantum(
+        &mut sender,
+        meta_sent,
+        44100,
+        0,
+        256,
+        &resamp_l,
+        &resamp_r,
+        None,
+    );
+    assert_eq!(
+        OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed),
+        0,
+        "intentional silence must not be accounted as loss"
+    );
+
+    while control_c.pop().is_ok() {}
+
+    send_recording_metadata(&mut sender, 44100, &mut meta_sent, &mut meta_rate, None);
+    assert!(meta_sent);
+    assert_eq!(meta_rate, 44100);
+    send_recording_quantum(
+        &mut sender,
+        meta_sent,
+        44100,
+        4,
+        0,
+        &resamp_l,
+        &resamp_r,
+        None,
+    );
+
+    let barrier = pool_c.try_pop().expect("rate-change barrier");
+    assert!(barrier.is_barrier());
+    assert!(barrier.release());
+    let marker = pool_c
+        .try_pop()
+        .expect("silence must follow the barrier of its own segment");
+    assert!(marker.is_silence());
+    assert_eq!(marker.silence_frames(), 256);
+    assert!(marker.release());
+    let audio = pool_c.try_pop().expect("audio after silence");
+    assert!(!audio.is_control());
+    assert_eq!(audio.block().frames(), 4);
+    assert!(audio.release());
+    assert_eq!(OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed), 0);
+
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+}
+
 /// Acceptance (T6.2): the silence-marker RT path performs zero heap
 /// allocations — the pool descriptor is built on the stack and the frame count
 /// is accumulated in sender state (run under `--features "testing heap-audit"`).

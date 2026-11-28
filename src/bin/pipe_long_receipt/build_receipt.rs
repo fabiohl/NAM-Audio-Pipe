@@ -149,12 +149,13 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
 
     let pgo_applied = pgo_status == "applied";
     let bolt_applied = bolt_status == "applied";
-    if !pgo_applied {
+    let clean_bolt_fallback = bolt_proof == "fallback_plain" || bolt_proof == "fallback_pgo_only";
+    if !pgo_applied && bolt_proof != "fallback_plain" {
         gaps.push("pgo_not_applied".to_string());
     }
-    if bolt_status == "not_proven" {
+    if bolt_status == "not_proven" && !clean_bolt_fallback {
         gaps.push("bolt_not_proven".to_string());
-    } else if !bolt_applied {
+    } else if !bolt_applied && !clean_bolt_fallback {
         gaps.push("bolt_not_applied".to_string());
     }
     if codegen_status != "pass" {

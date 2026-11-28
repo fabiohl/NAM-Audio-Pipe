@@ -228,6 +228,15 @@ pub fn median_pmu(runs: &[Value], key: &str) -> Option<u64> {
     values.get(values.len() / 2).copied()
 }
 
+/// Sums per-topology median values for `cycles.<field>` across all [`TOPOLOGIES`].
+pub fn sum_topology_medians(runs: &[Value], field: &str) -> Option<f64> {
+    let mut sum = 0.0;
+    for topo in TOPOLOGIES {
+        sum += median_topology_num(runs, topo, field)?;
+    }
+    Some(sum)
+}
+
 /// Computes relative percentage change `(new - old) / old * 100.0`.
 pub fn pct(new: Option<f64>, old: Option<f64>) -> Option<f64> {
     let (new, old) = (new?, old?);
@@ -239,22 +248,88 @@ pub fn pct(new: Option<f64>, old: Option<f64>) -> Option<f64> {
 
 /// Builds the legacy aggregate cycle summary object for a variant's runs.
 pub fn variant_doc(runs: &[Value]) -> Value {
+    let p99 = sum_topology_medians(runs, "p99")
+        .map(|v| v.round() as u64)
+        .or_else(|| median_cycles(runs, "p99"));
+    let max = sum_topology_medians(runs, "max")
+        .map(|v| v.round() as u64)
+        .or_else(|| median_cycles(runs, "max"));
+    let mean = sum_topology_medians(runs, "mean").or_else(|| median_num(runs, "mean"));
     json!({
+        "aggregation": "sum_of_topology_medians",
         "deprecated": "aggregated across topologies; see 'topologies' for authoritative metrics",
-        "median_p99_cycles": median_cycles(runs, "p99"),
-        "median_max_cycles": median_cycles(runs, "max"),
-        "median_mean_cycles": median_num(runs, "mean"),
+        "median_p99_cycles": p99,
+        "median_max_cycles": max,
+        "median_mean_cycles": mean,
     })
+}
+
+/// Computes mean relative percentage gains (`p99`, `max`, `mean`) across evaluated topologies.
+pub fn mean_topology_gains(evals: &[TopologyEval], is_bolt: bool) -> Map<String, Value> {
+    let avg = |vals: Vec<Option<f64>>| -> Option<f64> {
+        let valid: Vec<f64> = vals.into_iter().flatten().collect();
+        if valid.is_empty() {
+            None
+        } else {
+            Some(valid.iter().sum::<f64>() / valid.len() as f64)
+        }
+    };
+    let mut map = Map::new();
+    let p99 = avg(evals
+        .iter()
+        .map(|e| {
+            if is_bolt {
+                e.bolt_gain_pct_p99
+            } else {
+                Some(e.pgo_gain_pct_p99)
+            }
+        })
+        .collect());
+    let max = avg(evals
+        .iter()
+        .map(|e| {
+            if is_bolt {
+                e.bolt_gain_pct_max
+            } else {
+                Some(e.pgo_gain_pct_max)
+            }
+        })
+        .collect());
+    let mean = avg(evals
+        .iter()
+        .map(|e| {
+            if is_bolt {
+                e.bolt_gain_pct_mean
+            } else {
+                Some(e.pgo_gain_pct_mean)
+            }
+        })
+        .collect());
+    map.insert("p99".to_string(), json!(p99));
+    map.insert("max".to_string(), json!(max));
+    map.insert("mean".to_string(), json!(mean));
+    map
 }
 
 /// Computes relative percentage cycle gains (`p99`, `max`, `mean`) from `from` to `to`.
 pub fn gains(from: &[Value], to: &[Value]) -> Map<String, Value> {
     let mut map = Map::new();
     for field in ["p99", "max", "mean"] {
-        map.insert(
-            field.to_string(),
-            json!(pct(median_num(to, field), median_num(from, field))),
-        );
+        let vals: Vec<f64> = TOPOLOGIES
+            .iter()
+            .filter_map(|topo| {
+                pct(
+                    median_topology_num(to, topo, field),
+                    median_topology_num(from, topo, field),
+                )
+            })
+            .collect();
+        let mean_pct = if vals.len() == TOPOLOGIES.len() {
+            Some(vals.iter().sum::<f64>() / vals.len() as f64)
+        } else {
+            pct(median_num(to, field), median_num(from, field))
+        };
+        map.insert(field.to_string(), json!(mean_pct));
     }
     map
 }
@@ -263,9 +338,22 @@ pub fn gains(from: &[Value], to: &[Value]) -> Map<String, Value> {
 pub fn pmu_gains(from: &[Value], to: &[Value]) -> Map<String, Value> {
     let mut map = Map::new();
     for key in ["cycles", "instructions", "itlb_misses", "icache_misses"] {
-        let new = median_pmu(to, key).map(|v| v as f64);
-        let old = median_pmu(from, key).map(|v| v as f64);
-        map.insert(key.to_string(), json!(pct(new, old)));
+        let vals: Vec<f64> = TOPOLOGIES
+            .iter()
+            .filter_map(|topo| {
+                let new = median_topology_pmu(to, topo, key).map(|v| v as f64);
+                let old = median_topology_pmu(from, topo, key).map(|v| v as f64);
+                pct(new, old)
+            })
+            .collect();
+        let mean_pct = if vals.len() == TOPOLOGIES.len() {
+            Some(vals.iter().sum::<f64>() / vals.len() as f64)
+        } else {
+            let new = median_pmu(to, key).map(|v| v as f64);
+            let old = median_pmu(from, key).map(|v| v as f64);
+            pct(new, old)
+        };
+        map.insert(key.to_string(), json!(mean_pct));
     }
     map
 }
@@ -596,9 +684,7 @@ pub fn evaluate_ceremony(
         variants.insert("pgo+bolt".to_string(), variant_doc(bolt));
     }
 
-    let pgo_gain = gains(plain, pgo);
     let pmu_pgo_gain = pmu_gains(plain, pgo);
-    let bolt_gain = bolt_applied.then(|| gains(pgo, bolt));
     let pmu_bolt_gain = bolt_applied.then(|| pmu_gains(pgo, bolt));
 
     let plain_map = extract_metrics_map(plain, "plain")?;
@@ -772,6 +858,9 @@ pub fn evaluate_ceremony(
             bolt_vs_plain_promoted,
         });
     }
+
+    let pgo_gain = mean_topology_gains(&topology_evals, false);
+    let bolt_gain = bolt_applied.then(|| mean_topology_gains(&topology_evals, true));
 
     let all_pgo_promoted = topology_evals.iter().all(|e| e.pgo_promoted);
     let all_bolt_promoted = bolt_applied && topology_evals.iter().all(|e| e.bolt_promoted);

@@ -251,3 +251,219 @@ fn long_silence_is_split_into_maximal_markers() {
     assert!(sender.try_push_stream_stop());
     assert!(matches!(control.pop(), Ok(ControlPayload::StreamStop)));
 }
+
+/// Silence deferred behind a header that never confirms is real loss: it is
+/// counted once at stream stop and never published to the previous segment.
+#[test]
+fn deferred_silence_without_confirmed_header_is_counted_as_loss_on_stop() {
+    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    OVERRUN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    let (mut sender, mut receiver) = create_recording_transport();
+    let RecordingReceiver { control, pool } = &mut receiver;
+
+    assert!(sender.try_defer_silence(300, 44100));
+    assert!(sender.try_push_stream_stop());
+    assert_eq!(
+        OVERRUN_FRAMES_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+        300
+    );
+    assert!(
+        pool.try_pop().is_none(),
+        "deferred silence must not be published"
+    );
+    assert!(matches!(control.pop(), Ok(ControlPayload::StreamStop)));
+
+    OVERRUN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// With a backlog of 200 markers and a consumer that frees credits while the
+/// RT thread flushes, one call must still publish no more than the per-call
+/// budget, and repeated calls must drain the whole backlog without losing frames.
+#[test]
+fn silence_flush_is_bounded_per_call_under_concurrent_release() {
+    use crate::recording::pool::{MAX_SILENCE_FRAMES, MAX_SILENCE_MARKERS_PER_CALL};
+    use std::sync::atomic::AtomicBool;
+
+    let (mut sender, receiver) = create_recording_transport();
+    let RecordingReceiver {
+        control: _control,
+        mut pool,
+    } = receiver;
+    let done = std::sync::Arc::new(AtomicBool::new(false));
+    let done_c = std::sync::Arc::clone(&done);
+    let consumer = std::thread::spawn(move || {
+        let (mut markers, mut frames) = (0u64, 0u64);
+        loop {
+            match pool.try_pop() {
+                Some(item) => {
+                    if item.is_silence() {
+                        markers += 1;
+                        frames += u64::from(item.silence_frames());
+                    }
+                    assert!(item.release());
+                }
+                None => {
+                    if done_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }
+        (markers, frames)
+    });
+
+    let backlog_frames = 200 * u64::from(MAX_SILENCE_FRAMES);
+    let mut pending = backlog_frames;
+    let budget = u64::from(MAX_SILENCE_MARKERS_PER_CALL);
+    while pending > 0 {
+        let before = pending;
+        let producer = sender.pool_producer_mut().unwrap();
+        RecordingSender::flush_pending_silence(producer, &mut pending);
+        let published = (before - pending) / u64::from(MAX_SILENCE_FRAMES);
+        assert!(
+            published <= budget,
+            "one callback published {published} markers, budget is {budget}"
+        );
+        std::thread::yield_now();
+    }
+
+    done.store(true, Ordering::Release);
+    let (markers, frames) = consumer.join().unwrap();
+    assert_eq!(frames, backlog_frames, "no frame may be lost or duplicated");
+    assert_eq!(markers, 200);
+    assert!(sender.try_push_audio(&[1.0], &[2.0]));
+}
+
+/// Same-rate deferred silence is promoted behind the confirming barrier and
+/// flushed ahead of the next audio block (no frame lost).
+#[test]
+fn deferred_silence_same_rate_is_promoted_behind_barrier() {
+    let (mut sender, mut receiver) = create_recording_transport();
+    let RecordingReceiver { control, pool } = &mut receiver;
+
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 44100.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    assert!(matches!(control.pop(), Ok(ControlPayload::Metadata { .. })));
+    let barrier = pool.try_pop().expect("initial barrier");
+    assert!(barrier.is_barrier());
+    assert!(barrier.release());
+
+    // Defer 300 frames under the same 44.1 kHz timebase.
+    assert!(sender.try_defer_silence(300, 44100));
+
+    // The barrier retry confirms the same rate and promotes the batch.
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 44100.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    assert!(matches!(control.pop(), Ok(ControlPayload::Metadata { .. })));
+    let barrier = pool.try_pop().expect("second barrier");
+    assert!(barrier.is_barrier());
+    assert!(barrier.release());
+
+    // The next audio push flushes the silence before the audio descriptor.
+    let left = [0.5f32];
+    let right = [0.25f32];
+    assert!(sender.try_push_audio(&left, &right));
+    let silence = pool.try_pop().expect("silence must precede audio");
+    assert!(silence.is_silence());
+    assert_eq!(silence.silence_frames(), 300);
+    assert!(silence.release());
+    let audio = pool.try_pop().expect("audio after silence");
+    assert!(!audio.is_silence() && !audio.is_barrier());
+    assert!(audio.release());
+}
+
+/// Deferred silence captured at one rate must never be published into a
+/// segment that confirms a different rate: it is accounted as loss instead.
+#[test]
+fn deferred_silence_across_rate_change_is_counted_as_loss() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+
+    let (mut sender, mut receiver) = create_recording_transport();
+    let RecordingReceiver { control, pool } = &mut receiver;
+
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 44100.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    assert!(matches!(control.pop(), Ok(ControlPayload::Metadata { .. })));
+    let barrier = pool.try_pop().expect("initial barrier");
+    assert!(barrier.is_barrier());
+    assert!(barrier.release());
+
+    // The header is unconfirmed during a rate change: 300 frames were
+    // observed at 44.1 kHz but the next confirmed barrier opens 48 kHz.
+    assert!(sender.try_defer_silence(300, 44100));
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 48000.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    assert!(matches!(control.pop(), Ok(ControlPayload::Metadata { .. })));
+    let barrier = pool.try_pop().expect("48 kHz barrier");
+    assert!(barrier.is_barrier());
+    assert!(barrier.release());
+
+    // No silence descriptor may be emitted under the 48 kHz part.
+    assert!(sender.try_push_audio(&[0.5], &[0.25]));
+    let audio = pool.try_pop().expect("audio");
+    assert!(
+        !audio.is_silence(),
+        "ambiguous silence must not be published"
+    );
+    assert!(audio.release());
+
+    assert_eq!(
+        OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed),
+        300,
+        "ambiguous intentional silence must be reported as loss"
+    );
+
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// A rate change while deferred frames exist discards only the old batch; new
+/// frames at the new rate stay eligible for promotion.
+#[test]
+fn deferred_silence_rate_change_keeps_new_batch() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+
+    let (mut sender, _receiver) = create_recording_transport();
+    assert!(sender.try_defer_silence(200, 44100));
+    assert!(sender.try_defer_silence(100, 48000));
+    assert_eq!(OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed), 200);
+
+    // Promote the surviving 48 kHz batch: only the new-rate frames survive.
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 48000.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    assert_eq!(sender.deferred_silence_frames, 0);
+    assert_eq!(
+        sender.pending_silence_frames, 100,
+        "the 48 kHz batch must be promoted behind the 48 kHz barrier"
+    );
+
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+}

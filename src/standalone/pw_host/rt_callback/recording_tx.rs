@@ -79,6 +79,51 @@ pub fn send_recording_silence(
     recording_sender.try_push_silence(frames);
 }
 
+/// Routes one processed quantum to the recording transport.
+///
+/// While the header barrier is unconfirmed, audio cannot be attributed to a
+/// segment and is accounted as an overrun. Intentional silence is not lost with
+/// it: it is deferred in the sender until the barrier is confirmed, so the
+/// gate-closed frames keep their position in the timeline.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "RT recording quantum needs the confirmed flag, host rate and both output planes"
+)]
+#[inline(always)]
+pub(crate) fn send_recording_quantum(
+    recording_sender: &mut RecordingSender,
+    meta_confirmed: bool,
+    current_host_rate: u32,
+    n_pw: usize,
+    silence_frames: usize,
+    resamp_out_l: &[f32],
+    resamp_out_r: &[f32],
+    recording_failed: Option<&AtomicBool>,
+) {
+    if meta_confirmed {
+        if n_pw > 0 {
+            send_recording_audio(
+                recording_sender,
+                n_pw,
+                resamp_out_l,
+                resamp_out_r,
+                recording_failed,
+            );
+        } else if silence_frames > 0 {
+            send_recording_silence(recording_sender, silence_frames, recording_failed);
+        }
+        return;
+    }
+
+    if recording_failed.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return;
+    }
+    if recording_sender.has_producer() && n_pw > 0 {
+        record_overrun(n_pw);
+    }
+    recording_sender.try_defer_silence(silence_frames, current_host_rate);
+}
+
 /// Pushes one audio block to the recording transport.
 ///
 /// `MAX_BLOCK_SIZE` (16384 samples = 8192 stereo frames) covers the largest

@@ -8,7 +8,7 @@ use crate::standalone::pw_host::capture::state::{CaptureState, RtHostChannels};
 use crate::standalone::rt_setup;
 use neural_amp_modeler_rs::common::spsc::{
     GcItem, GcSink, RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_NEEDS_RESAMPLER_REBUILD,
-    RT_STATUS_RESAMP_SWAP_PENDING, RtStatusFlags, SwapBudget,
+    RT_STATUS_RESAMP_SWAP_PENDING, RtStatusFlags, SwapBudget, flush_gc_parking_lot,
 };
 use neural_amp_modeler_rs::math::dsp::gain_lut::GainLUT;
 
@@ -119,25 +119,10 @@ pub fn rt_quantum_prologue(
     rt_status: &Arc<RtStatusFlags>,
     lut: &GainLUT,
 ) -> PrologueOutcome {
-    // 1. Fast-path parking-lot flush: skip the 16-slot scan if no GC item was ever parked since last drain.
-    if parking_lot_dirty.load(Ordering::Acquire) {
-        let mut any_remaining = false;
-        for slot in parking_lot.iter_mut() {
-            let Some(old) = slot.take() else { continue };
-            if let Err(rtrb::PushError::Full(old_back)) = channels.gc_producer.push(old) {
-                // The slot was just emptied by `take()`, so re-parking cannot
-                // destroy an existing item. `mem::forget` keeps the polymorphic
-                // `drop_glue` for `GcItem` out of the audio callback.
-                debug_assert!(slot.is_none(), "parking-lot slot must be empty");
-                std::mem::forget(slot.replace(old_back));
-                any_remaining = true;
-                break;
-            }
-        }
-        if !any_remaining {
-            parking_lot_dirty.store(false, Ordering::Release);
-        }
-    }
+    // 1. Fast-path parking-lot flush. The latch is set with `Release` before
+    // every cascade retirement, including items sent directly to the SPSC, so
+    // one bounded empty sweep may be conservative.
+    flush_gc_parking_lot(&mut channels.gc_producer, parking_lot, parking_lot_dirty);
 
     // 2. Command Budgeting: shared structural budget across all drains.
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);

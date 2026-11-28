@@ -155,50 +155,60 @@ if [ "$USE_BOLT" = 1 ]; then
     fi
 fi
 
+stage_begin() { CUR_STAGE="$1"; CUR_LOG="$AB_DIR/ab-opt-ceremony-$1.log"; : > "$CUR_LOG"; phase "$1"; }
+stage_exec() {
+    local pst
+    set +e; "$@" 2>&1 | tee -a "$CUR_LOG"; pst=("${PIPESTATUS[@]}"); set -e
+    [ "${pst[0]}" -eq 0 ] && [ "${pst[1]}" -eq 0 ]
+}
+stage_pass() { emit "PHASE: $CUR_STAGE PASS log=$CUR_LOG"; }
+
 build_variant() {
-    local name="$1" flags="$2"
-    echo "building variant '$name'"
-    run_timed "$VARIANT_TIMEOUT_S" env RUSTFLAGS="$flags" \
+    echo "building variant '$1'"
+    stage_exec run_timed "$VARIANT_TIMEOUT_S" env RUSTFLAGS="$2" \
         cargo build --locked --release --features testing --bin ab_opt_bench
 }
 run_variant() {
-    local name="$1" bin="$2"
-    [ -x "$bin" ] || die "binário da variante '$name' ausente: $bin"
-    echo "running variant '$name' (runs=$RUNS, blocks=$BLOCKS)"
-    run_timed "$VARIANT_TIMEOUT_S" ${PIN[@]+"${PIN[@]}"} "$bin" \
-        --variant "$name" --runs "$RUNS" "${AB_BENCH_FLAGS[@]}" \
-        --receipt "$AB_DIR/ab-opt-$name.json"
+    [ -x "$2" ] || die "binário da variante '$1' ausente: $2"
+    echo "running variant '$1' (runs=$RUNS, blocks=$BLOCKS)"
+    stage_exec run_timed "$VARIANT_TIMEOUT_S" ${PIN[@]+"${PIN[@]}"} "$2" \
+        --variant "$1" --runs "$RUNS" "${AB_BENCH_FLAGS[@]}" --receipt "$AB_DIR/ab-opt-$1.json"
 }
 
 echo "A/B optimization ceremony: runs=$RUNS blocks=$BLOCKS flags=${AB_BENCH_FLAGS[*]}"
+stage_begin plain
 build_variant plain "$CONFIG_RUSTFLAGS"
 run_variant plain "$AB_BUILD_DIR/release/ab_opt_bench"
+stage_pass
 cooldown
 
 PGO_DIR="$AB_BUILD_DIR/pgo"
 BOLT_APPLIED=0
 BOLT_CAUSE=""
 if [ "$USE_PGO" = 1 ]; then
+    stage_begin pgo
     mkdir -p "$PGO_DIR/profraw"
     echo "building variant 'pgo-gen'"
-    run_timed "$VARIANT_TIMEOUT_S" env \
+    stage_exec run_timed "$VARIANT_TIMEOUT_S" env \
         RUSTFLAGS="$CONFIG_RUSTFLAGS -Cprofile-generate=$PGO_DIR/profraw -Cllvm-args=-vp-counters-per-site=8" \
         cargo build --locked --release --features testing --bin ab_opt_bench
     echo "running variant 'pgo-gen' (profile capture)"
-    run_timed "$VARIANT_TIMEOUT_S" env \
+    stage_exec run_timed "$VARIANT_TIMEOUT_S" env \
         LLVM_PROFILE_FILE="$PGO_DIR/profraw/default_%m_%p.profraw" \
         ${PIN[@]+"${PIN[@]}"} \
         "$AB_BUILD_DIR/release/ab_opt_bench" --variant pgo-gen --runs 1 \
         --blocks "$BLOCKS" --receipt "$AB_DIR/ab-opt-pgo-gen.json"
     PROFRAW_COUNT=$(find "$PGO_DIR/profraw" -name '*.profraw' | wc -l)
     [ "$PROFRAW_COUNT" -gt 0 ] || die "PGO: nenhum .profraw gerado."
-    run_timed "$VARIANT_TIMEOUT_S" "$LLVM_PROFDATA" merge -sparse \
+    stage_exec run_timed "$VARIANT_TIMEOUT_S" "$LLVM_PROFDATA" merge -sparse \
         -o "$PGO_DIR/merged.profdata" "$PGO_DIR"/profraw/*.profraw
     build_variant pgo "$CONFIG_RUSTFLAGS -Cprofile-use=$PGO_DIR/merged.profdata"
     run_variant pgo "$AB_BUILD_DIR/release/ab_opt_bench"
+    stage_pass
     cooldown
 
     if [ "$USE_BOLT" = 1 ] && [ -n "$LLVM_BOLT" ] && { [ "$HAS_PERF" = 1 ] || [ -n "$MERGE_FDATA" ]; }; then
+        stage_begin bolt
         echo "building & running variant 'pgo+bolt'"
         rm -f "$PGO_DIR/perf.data" "$PGO_DIR"/bolt.fdata.*
         LBR=0
@@ -206,58 +216,58 @@ if [ "$USE_PGO" = 1 ]; then
             LBR=1
         fi
         if [ "$LBR" = 1 ]; then
-            if ! run_timed "$VARIANT_TIMEOUT_S" perf record -F 99 -e cycles:u -j any,u -o "$PGO_DIR/perf.data" -- \
+            if ! stage_exec run_timed "$VARIANT_TIMEOUT_S" perf record -F 99 -e cycles:u -j any,u -o "$PGO_DIR/perf.data" -- \
                 ${PIN[@]+"${PIN[@]}"} "$AB_BUILD_DIR/release/ab_opt_bench" --variant bolt-probe --runs 1 \
-                --blocks "$BLOCKS" --receipt "$AB_DIR/ab-opt-bolt-probe.json" >/dev/null 2>&1; then
+                --blocks "$BLOCKS" --receipt "$AB_DIR/ab-opt-bolt-probe.json"; then
                 BOLT_CAUSE="BOLT_FAILED: perf record session failed."
             elif [ ! -s "$PGO_DIR/perf.data" ]; then
                 BOLT_CAUSE="BOLT_FAILED: perf.data empty or missing."
             elif ! chmod 644 "$PGO_DIR/perf.data" 2>/dev/null || ! run_timed "$VARIANT_TIMEOUT_S" "$PERF2BOLT" \
                 -p "$PGO_DIR/perf.data" "$AB_BUILD_DIR/release/ab_opt_bench" \
                 -o "$PGO_DIR/perf.fdata" >"$PGO_DIR/perf2bolt.log" 2>&1; then
-                BOLT_CAUSE="BOLT_FAILED: perf2bolt conversion failed: $(tail -n1 "$PGO_DIR/perf2bolt.log" 2>/dev/null || true)"
+                cat "$PGO_DIR/perf2bolt.log" >>"$CUR_LOG" 2>/dev/null || true
+                BOLT_CAUSE="BOLT_FAILED: perf2bolt failed: $(tail -n1 "$PGO_DIR/perf2bolt.log" 2>/dev/null || true)"
             fi
         elif [ -n "$MERGE_FDATA" ]; then
-            echo "  hardware LBR unavailable; using llvm-bolt -instrument fallback"
+            echo "  hardware LBR unavailable; using llvm-bolt -instrument fallback" | tee -a "$CUR_LOG"
             if ! run_timed "$VARIANT_TIMEOUT_S" "$LLVM_BOLT" "$AB_BUILD_DIR/release/ab_opt_bench" \
                 -instrument -o "$AB_BUILD_DIR/release/ab_opt_bench.instrumented" \
-                --instrumentation-file="$PGO_DIR/bolt.fdata" --instrumentation-file-append-pid \
-                >"$PGO_DIR/bolt-instrument.log" 2>&1; then
-                BOLT_CAUSE="BOLT_FAILED: llvm-bolt instrumentation failed: $(tail -n1 "$PGO_DIR/bolt-instrument.log" 2>/dev/null || true)"
-            elif ! run_timed "$VARIANT_TIMEOUT_S" ${PIN[@]+"${PIN[@]}"} \
-                "$AB_BUILD_DIR/release/ab_opt_bench.instrumented" --variant bolt-probe --runs 1 \
-                --blocks "$BLOCKS" --receipt "$AB_DIR/ab-opt-bolt-probe.json" >/dev/null 2>&1; then
+                --instrumentation-file="$PGO_DIR/bolt.fdata" --instrumentation-file-append-pid >"$PGO_DIR/bolt-instrument.log" 2>&1; then
+                cat "$PGO_DIR/bolt-instrument.log" >>"$CUR_LOG" 2>/dev/null || true
+                BOLT_CAUSE="BOLT_FAILED: llvm-bolt -instrument failed: $(tail -n1 "$PGO_DIR/bolt-instrument.log" 2>/dev/null || true)"
+            elif ! stage_exec run_timed "$VARIANT_TIMEOUT_S" ${PIN[@]+"${PIN[@]}"} \
+                "$AB_BUILD_DIR/release/ab_opt_bench.instrumented" --variant bolt-probe --runs 1 --blocks "$BLOCKS" --receipt "$AB_DIR/ab-opt-bolt-probe.json"; then
                 BOLT_CAUSE="BOLT_FAILED: instrumented workload failed."
             else
                 FDATA_FILES=()
                 while IFS= read -r -d '' f; do [ -s "$f" ] && FDATA_FILES+=("$f"); done < <(find "$PGO_DIR" -maxdepth 1 -name 'bolt.fdata.*' -print0 2>/dev/null || true)
-                if [ ${#FDATA_FILES[@]} -eq 0 ] || ! run_timed "$VARIANT_TIMEOUT_S" "$MERGE_FDATA" \
-                    "${FDATA_FILES[@]}" >"$PGO_DIR/perf.fdata" 2>"$PGO_DIR/merge-fdata.log"; then
+                if [ ${#FDATA_FILES[@]} -eq 0 ] || ! run_timed "$VARIANT_TIMEOUT_S" "$MERGE_FDATA" "${FDATA_FILES[@]}" >"$PGO_DIR/perf.fdata" 2>"$PGO_DIR/merge-fdata.log"; then
+                    cat "$PGO_DIR/merge-fdata.log" >>"$CUR_LOG" 2>/dev/null || true
                     BOLT_CAUSE="BOLT_FAILED: merge-fdata produced no representative profile."
                 fi
             fi
         else
             BOLT_CAUSE="BOLT_SKIPPED: hardware LBR unavailable and merge-fdata missing"
-            gap bolt_lbr_unsupported
-            echo "  reason: $BOLT_CAUSE"
+            gap bolt_lbr_unsupported; echo "  reason: $BOLT_CAUSE" | tee -a "$CUR_LOG"
         fi
         if [ -z "$BOLT_CAUSE" ] && run_timed "$VARIANT_TIMEOUT_S" "$LLVM_BOLT" \
             "$AB_BUILD_DIR/release/ab_opt_bench" -o "$AB_BUILD_DIR/release/ab_opt_bench.bolt" \
-            -data "$PGO_DIR/perf.fdata" --reorder-blocks=ext-tsp --reorder-functions=hfsort \
-            --split-functions --split-all-cold -hugify --relocs --lite >"$PGO_DIR/llvm-bolt.log" 2>&1; then
-            BOLT_APPLIED=1
+            -data "$PGO_DIR/perf.fdata" --reorder-blocks=ext-tsp --reorder-functions=hfsort --split-functions --split-all-cold -hugify --relocs --lite >"$PGO_DIR/llvm-bolt.log" 2>&1; then
+            cat "$PGO_DIR/llvm-bolt.log" >>"$CUR_LOG" 2>/dev/null || true; BOLT_APPLIED=1
         elif [ -z "$BOLT_CAUSE" ]; then
+            cat "$PGO_DIR/llvm-bolt.log" >>"$CUR_LOG" 2>/dev/null || true
             BOLT_CAUSE="BOLT_FAILED: llvm-bolt failed: $(tail -n1 "$PGO_DIR/llvm-bolt.log" 2>/dev/null || true)"
         fi
         if [ "$BOLT_APPLIED" = 1 ]; then
-            run_variant pgo+bolt "$AB_BUILD_DIR/release/ab_opt_bench.bolt"
-            cooldown
+            run_variant pgo+bolt "$AB_BUILD_DIR/release/ab_opt_bench.bolt"; cooldown
         else
-            gap bolt_not_applied; echo "  reason: $BOLT_CAUSE"
+            gap bolt_not_applied; echo "  reason: $BOLT_CAUSE" | tee -a "$CUR_LOG"
         fi
+        stage_pass
     elif [ "$USE_BOLT" = 1 ]; then
+        stage_begin bolt
         BOLT_CAUSE="BOLT_UNAVAILABLE: ${LLVM_BOLT:-llvm-bolt-not-found}/perf=$HAS_PERF"
-        gap bolt_skipped; echo "  reason: $BOLT_CAUSE"
+        gap bolt_skipped; echo "  reason: $BOLT_CAUSE" | tee -a "$CUR_LOG"; stage_pass
     fi
 fi
 
@@ -312,12 +322,18 @@ EOF
 fi
 
 if [ "$USE_PGO" = 1 ]; then
+    stage_begin verdict
     CAUSE=()
     [ "$BOLT_APPLIED" = 1 ] || CAUSE=(--bolt-cause "${BOLT_CAUSE:-BOLT not requested}")
     RC=0
-    run_timed 120 "$COMPARE_BIN" compare --dir "$AB_DIR" --out "$RECEIPT" --runs "$RUNS" \
+    stage_exec run_timed 120 "$COMPARE_BIN" compare --dir "$AB_DIR" --out "$RECEIPT" --runs "$RUNS" \
         --bolt-applied "$BOLT_APPLIED" ${CAUSE[@]+"${CAUSE[@]}"} || RC=$?
-    [ "$RC" -eq 0 ] || FAILS+=(verdict)
+    if [ "$RC" -eq 0 ]; then
+        stage_pass
+    else
+        FAILS+=(verdict)
+        emit "PHASE: verdict FAIL rc=$RC log=$CUR_LOG"
+    fi
     restore_paranoid
     finish || exit 1
     [ "$RC" -eq 0 ] || exit 1

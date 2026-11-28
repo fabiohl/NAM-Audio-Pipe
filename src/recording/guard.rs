@@ -284,6 +284,9 @@ fn teardown(
         if !recording_failed_observed {
             push_stream_stop(&mut sender, STREAM_STOP_RETRY_TIMEOUT);
         }
+        // Silence the stop token could not carry is lost with the producer:
+        // classify it now so the join outcome cannot report a clean capture.
+        sender.account_unpublished_silence();
         // Explicit drop: arms the worker's abandoned+drained terminal
         // condition so finalization happens even if the token never landed.
         drop(sender);

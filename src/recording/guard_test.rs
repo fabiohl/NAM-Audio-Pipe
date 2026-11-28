@@ -468,3 +468,112 @@ fn outcome_display_is_non_empty_for_all_variants() {
         assert!(!rendered.is_empty(), "Display must be informative");
     }
 }
+
+/// Fills the silence-marker credits with markers the consumer has not popped,
+/// so any further flush of pending silence is refused.
+fn saturate_silence_markers(sender: &mut RecordingSender) {
+    use crate::recording::pool::{MAX_SILENCE_FRAMES, MAX_SILENCE_MARKERS_IN_FLIGHT};
+    for _ in 0..MAX_SILENCE_MARKERS_IN_FLIGHT {
+        assert!(sender.try_push_silence(MAX_SILENCE_FRAMES as usize));
+    }
+}
+
+/// A consumer that never drains the pool makes the stop token undeliverable.
+/// The silence left pending must surface as frame loss, not as `Success`.
+#[test]
+fn teardown_counts_silence_left_unpublished_when_stop_times_out() {
+    with_zeroed_overruns(|| {
+        let (mut sender, _receiver) = create_recording_transport();
+        saturate_silence_markers(&mut sender);
+        assert!(sender.try_push_silence(1000));
+
+        let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let mut slot = Some(sender);
+        let (outcome, leaked) = teardown(&mut handle, &mut slot, None);
+        assert_eq!(
+            classify_loss(outcome, leaked),
+            RecordingWorkerOutcome::SuccessWithLoss {
+                blocks: 1,
+                frames: 1000,
+            }
+        );
+    });
+}
+
+/// A consumer that frees capacity before the stop deadline keeps the pending
+/// silence: every frame reaches the pool and nothing is accounted as loss.
+#[test]
+fn teardown_preserves_silence_when_consumer_drains_before_deadline() {
+    with_zeroed_overruns(|| {
+        let (mut sender, receiver) = create_recording_transport();
+        saturate_silence_markers(&mut sender);
+        assert!(sender.try_push_silence(1000));
+
+        let RecordingReceiver { control, mut pool } = receiver;
+        let expected = 16 * u64::from(crate::recording::pool::MAX_SILENCE_FRAMES) + 1000;
+        let drainer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let mut frames = 0u64;
+            while frames < expected && std::time::Instant::now() < deadline {
+                match pool.try_pop() {
+                    Some(item) => {
+                        if item.is_silence() {
+                            frames += u64::from(item.silence_frames());
+                        }
+                        assert!(item.release());
+                    }
+                    None => std::thread::yield_now(),
+                }
+            }
+            (frames, control)
+        });
+
+        let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let mut slot = Some(sender);
+        let (outcome, leaked) = teardown(&mut handle, &mut slot, None);
+        let (frames, _control) = drainer.join().unwrap();
+
+        assert_eq!(frames, expected, "every pending frame must reach the pool");
+        assert_eq!(
+            classify_loss(outcome, leaked),
+            RecordingWorkerOutcome::Success
+        );
+    });
+}
+
+/// A failed writer suspends enqueueing, so the pending silence is never
+/// written: it must be accounted as loss instead of disappearing.
+#[test]
+fn teardown_with_failed_writer_accounts_pending_silence_as_loss() {
+    with_zeroed_overruns(|| {
+        let (mut sender, _receiver) = create_recording_transport();
+        assert!(sender.try_push_silence(1000));
+        let failed = AtomicBool::new(true);
+
+        let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let mut slot = Some(sender);
+        let (outcome, leaked) = teardown(&mut handle, &mut slot, Some(&failed));
+        assert_eq!(
+            classify_loss(outcome, leaked),
+            RecordingWorkerOutcome::SuccessWithLoss {
+                blocks: 1,
+                frames: 1000,
+            }
+        );
+    });
+}
+
+/// Without a producer nothing was ever recorded, so teardown fabricates no loss.
+#[test]
+fn teardown_without_producer_reports_no_loss() {
+    with_zeroed_overruns(|| {
+        let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let mut slot = Some(RecordingSender::none());
+        let (outcome, leaked) = teardown(&mut handle, &mut slot, None);
+        assert_eq!(
+            classify_loss(outcome, leaked),
+            RecordingWorkerOutcome::Success
+        );
+    });
+}

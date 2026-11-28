@@ -162,6 +162,15 @@ pub const SILENCE_MARKER_RESERVE: usize = 16;
 /// is pending, the remainder stays in the sender and is retried, never dropped.
 pub const MAX_SILENCE_MARKERS_IN_FLIGHT: u32 = SILENCE_MARKER_RESERVE as u32;
 
+/// Maximum markers one RT call may publish while draining a silence backlog.
+///
+/// The bound is structural rather than timing-dependent: the I/O consumer may
+/// return credits while the callback is still flushing, so the flush loop must
+/// carry its own budget. The remainder stays pending and is published on later
+/// callbacks; callers that need the ordering (audio, metadata) are refused and
+/// account the refusal, never reorder frames.
+pub const MAX_SILENCE_MARKERS_PER_CALL: u32 = MAX_SILENCE_MARKERS_IN_FLIGHT;
+
 /// Small descriptor published by the RT thread and consumed by the I/O thread.
 ///
 /// `#[repr(C)]`, 4 bytes: the 16-bit slot index into the pool plus the valid
