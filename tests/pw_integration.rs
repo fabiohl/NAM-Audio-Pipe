@@ -1279,3 +1279,240 @@ fn test_pipewire_follower_chain_ordering() {
         "single-data-loop playback_thread_divergence must be zero (got startup={startup_divergence}, steady={steady_divergence})"
     );
 }
+
+fn generate_tone_silence_tone_wav(path: &std::path::Path) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).expect("create tone-silence-tone wav");
+    let one_sec = spec.sample_rate as usize;
+    let amp = 0.25f32 * f32::from(i16::MAX);
+    let write_tone = |w: &mut hound::WavWriter<std::io::BufWriter<std::fs::File>>| {
+        for i in 0..one_sec {
+            let phase = 2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (spec.sample_rate as f32);
+            let s = (amp * phase.sin()) as i16;
+            w.write_sample(s).expect("write L");
+            w.write_sample(s).expect("write R");
+        }
+    };
+    write_tone(&mut writer);
+    for _ in 0..one_sec {
+        writer.write_sample(0i16).expect("write silence L");
+        writer.write_sample(0i16).expect("write silence R");
+    }
+    write_tone(&mut writer);
+    writer.finalize().expect("finalize tone-silence-tone wav");
+}
+
+fn terminate_child_gracefully(child: &mut std::process::Child) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `child.id()` is a live OS process owned by `child`; SIGTERM
+        // requests clean WAV/host teardown before `wait()`.
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = child.kill();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return;
+            }
+        }
+    }
+}
+
+/// Verifies that non-silent audio passes through `NAM-Audio-Pipe-input -> DspBridge ->
+/// PW_STREAM_FLAG_TRIGGER -> NAM-Audio-Pipe-playback` without outputting zeros,
+/// resumes cleanly after a `--gate-mode silence` closure, and emits zero false
+/// `Playback callback fired ahead of the capture quantum` (`DEF-REG-01`) warnings.
+///
+/// Uses a dedicated `pw-loopback` silent virtual sink so nothing reaches hardware speakers.
+#[test]
+#[ignore = "requires a running PipeWire daemon + pw-play + pw-record + pw-loopback"]
+fn test_pipewire_non_silent_output_and_gate_silence_transition() {
+    assert_daemon_probe_consistent();
+    assert!(
+        common::pw_play_available(),
+        "pw-play must be available for non-silent PipeWire output test"
+    );
+    assert!(
+        std::process::Command::new("pw-record")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success()),
+        "pw-record must be available for non-silent PipeWire output test"
+    );
+
+    let _daemon_lock = common::TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _shutdown = common::ShutdownGuard::new();
+
+    let dir = common::temp_dir();
+    let _dir_guard = common::DirGuard::new(dir.clone());
+    let in_wav = dir.join("tone_silence_tone.wav");
+    let out_wav = dir.join("recorded_playback.wav");
+    let stderr_path = dir.join("nam-non-silent-stderr.log");
+    generate_tone_silence_tone_wav(&in_wav);
+
+    let pid = std::process::id();
+    let sink_name = format!("nam_test_sink_{pid}");
+    let out_name = format!("nam_test_out_{pid}");
+
+    let mut loopback_cmd = std::process::Command::new("pw-loopback");
+    loopback_cmd
+        .args([
+            "-n",
+            &sink_name,
+            "-c",
+            "2",
+            "-i",
+            &format!("media.class=Audio/Sink node.name={sink_name}"),
+            "-o",
+            &format!("node.name={out_name} node.autoconnect=false"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    demote_child_to_housekeeping(&mut loopback_cmd);
+    let _loopback = ChildGuard(loopback_cmd.spawn().expect("failed to spawn pw-loopback"));
+
+    let sink_deadline = Instant::now() + Duration::from_secs(5);
+    let mut sink_ready = false;
+    while Instant::now() < sink_deadline {
+        if let Ok(out) = std::process::Command::new("pw-link").arg("-i").output() {
+            let listing = String::from_utf8_lossy(&out.stdout);
+            if listing.contains(&format!("{sink_name}:playback_FL")) {
+                sink_ready = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        sink_ready,
+        "silent pw-loopback sink {sink_name} did not appear"
+    );
+
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
+    let mut nam_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"));
+    nam_cmd
+        .env("PIPEWIRE_NODE", &sink_name)
+        .arg("--fail-fast")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file));
+    let mut nam_child = ChildGuard(nam_cmd.spawn().expect("failed to spawn nam-audio-pipe"));
+    let nam_pid = nam_child.0.id();
+
+    assert!(
+        common::wait_for_nam_sink_pid(Duration::from_secs(5), nam_pid),
+        "NAM-Audio-Pipe-input never registered for pid {nam_pid}"
+    );
+    thread::sleep(Duration::from_millis(300));
+
+    // Defensively ensure NAM-Audio-Pipe-playback does not route to hardware ALSA sinks.
+    if let Ok(links) = std::process::Command::new("pw-link").arg("-l").output() {
+        let listing = String::from_utf8_lossy(&links.stdout);
+        for line in listing.lines() {
+            let trimmed = line.trim();
+            if let Some(target) = trimmed.strip_prefix("|-> ")
+                && target.contains("alsa_output")
+            {
+                let port = if target.ends_with("_FR") {
+                    "NAM-Audio-Pipe-playback:output_FR"
+                } else {
+                    "NAM-Audio-Pipe-playback:output_FL"
+                };
+                let _ = std::process::Command::new("pw-link")
+                    .args(["-d", port, target])
+                    .output();
+            }
+        }
+    }
+    let _ = std::process::Command::new("pw-link")
+        .args([
+            "NAM-Audio-Pipe-playback:output_FL",
+            &format!("{sink_name}:playback_FL"),
+        ])
+        .output();
+    let _ = std::process::Command::new("pw-link")
+        .args([
+            "NAM-Audio-Pipe-playback:output_FR",
+            &format!("{sink_name}:playback_FR"),
+        ])
+        .output();
+
+    let mut rec_cmd = std::process::Command::new("pw-record");
+    rec_cmd
+        .args(["--target", "NAM-Audio-Pipe-playback"])
+        .arg(&out_wav)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    demote_child_to_housekeeping(&mut rec_cmd);
+    let mut rec_child = ChildGuard(rec_cmd.spawn().expect("failed to spawn pw-record"));
+    thread::sleep(Duration::from_millis(250));
+
+    let mut play_cmd = std::process::Command::new("pw-play");
+    play_cmd
+        .args(["--target", "NAM-Audio-Pipe-input"])
+        .arg(&in_wav)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    demote_child_to_housekeeping(&mut play_cmd);
+    let play_status = play_cmd.status().expect("run pw-play");
+    assert!(play_status.success(), "pw-play failed: {play_status:?}");
+
+    thread::sleep(Duration::from_millis(200));
+    terminate_child_gracefully(&mut rec_child.0);
+    terminate_child_gracefully(&mut nam_child.0);
+
+    let mut reader = hound::WavReader::open(&out_wav).expect("open recorded playback wav");
+    let channels = reader.spec().channels as usize;
+    let samples: Vec<f32> = reader
+        .samples::<i16>()
+        .step_by(channels.max(1))
+        .map(|s| f32::from(s.expect("sample")) / f32::from(i16::MAX))
+        .collect();
+    assert!(
+        samples.len() >= 48_000,
+        "expected >= 1s of recorded frames, got {}",
+        samples.len()
+    );
+    let mid = samples.len() / 2;
+    let first_half_peak = samples[..mid].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    let second_half_peak = samples[mid..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    assert!(
+        first_half_peak > 0.10,
+        "expected non-silent playback in first tone window, got peak={first_half_peak}"
+    );
+    assert!(
+        second_half_peak > 0.10,
+        "expected non-silent playback after gate-silence resume, got peak={second_half_peak}"
+    );
+
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        !stderr.contains("Playback callback fired ahead of the capture quantum"),
+        "intentional gate silence must not trigger false Early callback logs:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("E2304"),
+        "unexpected E2304 SPA contract violation in live PipeWire session:\n{stderr}"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("panic"),
+        "unexpected panic in live PipeWire session:\n{stderr}"
+    );
+}

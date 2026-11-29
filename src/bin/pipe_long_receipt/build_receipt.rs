@@ -167,7 +167,7 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
     gaps.sort();
     gaps.dedup();
 
-    let (status, _fatal_strict_gaps) = compute_build_status(&gaps, &bolt_proof, strict);
+    let (status, fatal_strict_gaps) = compute_build_status(&gaps, &bolt_proof, strict);
 
     let receipt = BuildReceipt {
         schema_version: "1.0.0".to_string(),
@@ -222,7 +222,10 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
         exit(1);
     }
     if status == "FAILED" {
-        eprintln!("BUILD_RECEIPT: FAIL log={out}");
+        eprintln!(
+            "BUILD_RECEIPT: FAIL log={out} gaps={}",
+            fatal_strict_gaps.join(",")
+        );
         exit(1);
     }
     println!("BUILD_RECEIPT: {status} log={out} sha256={artifact_sha256}");

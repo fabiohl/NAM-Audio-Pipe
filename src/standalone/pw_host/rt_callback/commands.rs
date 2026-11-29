@@ -237,6 +237,7 @@ pub fn receive_commands(
     // causally after it.
     let mut candidate: Option<ParamPayload> = None;
     let mut pops = 0usize;
+    let mut stopped_on_structural_budget = false;
     while pops < MAX_PARAM_BUDGET {
         // Classify the head without detaching it from the ring (rtrb peek is
         // `Result`-based; the ring is never empty-mid-loop for a parked
@@ -306,6 +307,7 @@ pub fn receive_commands(
             // Budget exhausted with a structural at the head: it is deferred
             // (stays queued, FIFO intact) and the drain stops.
             flag_structural_deferred(rt_status_for_process);
+            stopped_on_structural_budget = true;
             break;
         }
         // Budget available: pop and make this payload the single candidate.
@@ -318,9 +320,10 @@ pub fn receive_commands(
         }
     }
 
-    // End-of-drain telemetry: the channel still held commands after the fixed
-    // budget — the remainder is drained by the next callback.
-    if !consumer.is_empty() {
+    // End-of-drain telemetry: only raise the scalar backlog warning when the
+    // scalar drain budget was genuinely exhausted (not when a structural command
+    // paused the queue under the 1/callback structural budget).
+    if !stopped_on_structural_budget && !consumer.is_empty() {
         rt_status_for_process.set_flag(RT_STATUS_PARAM_QUEUE_BACKLOG);
     }
 

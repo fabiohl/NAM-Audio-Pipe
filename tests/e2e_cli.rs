@@ -53,12 +53,12 @@ fn help_flag_exits_zero_and_prints_usage() {
         "--help should list --model option"
     );
     assert!(
-        stdout.contains("--gate MODE"),
-        "--help should list --gate MODE option, got:\n{stdout}"
+        stdout.contains("--gate <MODE>"),
+        "--help should list --gate <MODE> option, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("-70 dB default") && stdout.contains("explicit threshold in dB"),
-        "--help should document the polymorphic gate (default on, numeric dBFS), got:\n{stdout}"
+        stdout.contains("-70 dB") && stdout.contains("threshold in dB"),
+        "--help should document the polymorphic gate (default on, numeric dB), got:\n{stdout}"
     );
     assert!(
         stdout.contains("[default: on]"),

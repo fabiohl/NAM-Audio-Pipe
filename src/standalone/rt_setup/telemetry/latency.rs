@@ -23,7 +23,15 @@ pub(super) fn emit_throttled_latency_and_timing(
     let cap = stream_status
         .map(|ss| latency_summary(&ss.capture_hist))
         .unwrap_or_default();
-    let dsp = latency_summary(&rt_status.latency_hist);
+    let (dsp, total_calls) = match stream_status {
+        Some(ss) if ss.dsp_hist.total_count() > 0 => {
+            (latency_summary(&ss.dsp_hist), ss.dsp_hist.total_count())
+        }
+        _ => (
+            latency_summary(&rt_status.latency_hist),
+            rt_status.latency_hist.total_count(),
+        ),
+    };
     let rec = stream_status
         .map(|ss| latency_summary(&ss.record_hist))
         .unwrap_or_default();
@@ -34,10 +42,8 @@ pub(super) fn emit_throttled_latency_and_timing(
         .map(|ss| latency_summary(&ss.e2e_hist))
         .unwrap_or_default();
 
-    let total_calls = rt_status.latency_hist.total_count();
-
     log::info!(
-        "{} RT Latency Breakdown (10s) [{} blocks]:\n\
+        "{} RT Latency Breakdown (10s) [{} sampled blocks]:\n\
          ├─ 1. Capture Total:        min={}µs | mean={}µs | p50={}µs | p99={}µs | p999={}µs | max={}µs\n\
          ├─ 2. DSP Core:             min={}µs | mean={}µs | p50={}µs | p99={}µs | p999={}µs | max={}µs\n\
          ├─ 3. Record Enqueue:       min={}µs | mean={}µs | p50={}µs | p99={}µs | p999={}µs | max={}µs\n\
@@ -79,6 +85,7 @@ pub(super) fn emit_throttled_latency_and_timing(
 
     if let Some(ss) = stream_status {
         ss.capture_hist.reset();
+        ss.dsp_hist.reset();
         ss.record_hist.reset();
         ss.playback_hist.reset();
         ss.e2e_hist.reset();
@@ -108,7 +115,12 @@ pub(super) fn emit_throttled_latency_and_timing(
         0
     };
 
-    let rate = rt_status.active_rate.load(Ordering::Relaxed);
+    let active_rate = rt_status.active_rate.load(Ordering::Relaxed);
+    let rate = if active_rate != 0 {
+        active_rate
+    } else {
+        ss.last_known_rate.load(Ordering::Relaxed)
+    };
     let samples = rt_status.last_n_samples.load(Ordering::Relaxed);
     let quantum_us = if rate > 0 && samples > 0 {
         (samples as u64 * 1_000_000) / rate as u64

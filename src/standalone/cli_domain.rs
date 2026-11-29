@@ -242,167 +242,266 @@ pub fn resolve_record_dir(
     (cwd.to_path_buf(), true)
 }
 
-/// Prints usage instructions and help in the terminal.
-pub fn print_help() {
+/// Column where option descriptions begin in [`render_help`].
+const HELP_DESC_COL: usize = 34;
+
+fn write_help_section(out: &mut String, title: &str) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "\n{}", title.yellow().bold());
+}
+
+fn write_help_option(out: &mut String, flag: &str, desc_lines: &[&str]) {
+    use std::fmt::Write as _;
+    let Some((first, rest)) = desc_lines.split_first() else {
+        let _ = writeln!(out, "{flag}");
+        return;
+    };
+    let flag_len = flag.chars().count();
+    if flag_len + 2 <= HELP_DESC_COL {
+        let pad = HELP_DESC_COL - flag_len;
+        let _ = writeln!(out, "{flag}{:pad$}{first}", "");
+    } else {
+        let _ = writeln!(out, "{flag}");
+        let _ = writeln!(out, "{:HELP_DESC_COL$}{first}", "");
+    }
+    for line in rest {
+        let _ = writeln!(out, "{:HELP_DESC_COL$}{line}", "");
+    }
+}
+
+/// Renders the formatted CLI help text.
+pub fn render_help() -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
+    let engine_version = neural_amp_modeler_rs::SystemSnapshot::capture().version;
     let _ = writeln!(
         out,
         "{}",
         format!(
-            "🎸 NAM-Audio-Pipe v{} — Neural Amp Modeler",
-            env!("CARGO_PKG_VERSION")
+            "🎸 NAM-Audio-Pipe v{} — Neural Amp Modeler (engine v{})",
+            env!("CARGO_PKG_VERSION"),
+            engine_version,
         )
         .bright_green()
         .bold()
     );
-    let _ = writeln!(out, "\n{}", "Usage:".yellow().bold());
+
+    write_help_section(&mut out, "Usage:");
     let _ = writeln!(out, "  nam-audio-pipe [OPTIONS]");
-    let _ = writeln!(out, "\n{}", "Options:".yellow().bold());
-    let _ = writeln!(
-        out,
-        "  -m, --model <FILE>      Path to the model (.nam or .namb). Supports ~, ../, etc."
+
+    write_help_section(&mut out, "Model & Cabinet:");
+    write_help_option(
+        &mut out,
+        "  -m, --model <FILE>",
+        &["Path to neural amp model (.nam or .namb); supports ~ and ../"],
     );
-    let _ = writeln!(
-        out,
-        "  -c, --cab <FILE>        Path to the cabinet asset (.wav IR, or 1-in/1-out .nam/.namb model).\n\
-                                   Single exclusive slot; neural cabinets run at unity gain and differ\n\
-                                   in CPU/latency from UPOLS WAV IRs. Supports ~, ../, etc."
+    write_help_option(
+        &mut out,
+        "  -c, --cab <FILE>",
+        &[
+            "Path to cabinet asset (.wav IR, or 1-in/1-out .nam/.namb model);",
+            "neural cabs run at unity gain; supports ~ and ../",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --cab-bypass        Bypass the cabinet stage while preserving the loaded asset\n\
-                                   and constant latency (zero-click dry delay alignment)"
+    write_help_option(
+        &mut out,
+        "      --cab-bypass",
+        &[
+            "Bypass cabinet stage while preserving loaded asset and constant",
+            "SPA latency (zero-click dry delay alignment)",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --cab-optional      Continue without cabinet when --cab is missing \
-         or fails to load (default: a bad --cab is fatal)"
+    write_help_option(
+        &mut out,
+        "      --cab-optional",
+        &[
+            "Continue without cabinet if --cab is missing or fails to load",
+            "(default: cab load error is fatal)",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "  -i, --input-gain <DB>   Input gain in dB (e.g. -3.5, 12, 0) [default: 0]"
+    write_help_option(
+        &mut out,
+        "      --cabsim-partition <N>",
+        &[
+            "Cab-sim UPOLS partition: 32, 64, 128, or 256 samples; fixes IR",
+            "latency (lower = less latency, more CPU) [default: 128]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "  -o, --output-gain <DB>  Output gain in dB (e.g. 5.0, -10) [default: 0]"
+    write_help_option(
+        &mut out,
+        "      --ir-level-policy <MODE>",
+        &[
+            "Cab-sim IR gain policy: 'peak-normalized', 'preserved' (1:1 WAV),",
+            "or 'legacy-nam-plugin' (10^(-18/20) * 48000/fs)",
+            "[default: peak-normalized]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "  -b, --buffer-size <SAMPLES> Fixed block size: 0 for auto, or a power of two in [16, 8192] (e.g. 64, 256, 512) [default: 256]"
+
+    write_help_section(&mut out, "Gain, Calibration & Output:");
+    write_help_option(
+        &mut out,
+        "  -i, --input-gain <DB>",
+        &["Input gain in dB [-96.0, 30.0] (e.g. -3.5, 12) [default: 0]"],
     );
-    let _ = writeln!(
-        out,
-        concat!(
-            "      --cabsim-partition <N> Cab-sim UPOLS partition: 32, 64, 128 or 256 samples —\n",
-            "                           fixes the IR latency (N samples; lower = less latency,\n",
-            "                           more CPU) [default: 128]"
-        )
+    write_help_option(
+        &mut out,
+        "  -o, --output-gain <DB>",
+        &["Output gain in dB [-96.0, 30.0] (e.g. 5.0, -10) [default: 0]"],
     );
-    let _ = writeln!(
-        out,
-        "      --ir-level-policy <MODE> Cab-sim IR level policy: peak-normalized (default),\n\
-                                   preserved (1:1 WAV amplitude), or legacy-nam-plugin\n\
-                                   (10^(-18/20) * 48000/fs)"
+    write_help_option(
+        &mut out,
+        "      --calibrate-input <on|off>",
+        &[
+            "Compensate ADC input against model 'input_level_dbu' metadata",
+            "[default: off]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --calibrate-input <on|off> Compensate ADC input level against model metadata\n\
-                                   'input_level_dbu' [default: off]"
+    write_help_option(
+        &mut out,
+        "      --input-calibration-level <DBU>",
+        &[
+            "Interface 0 dBFS reference level in dBu [-60.0, 60.0]",
+            "[default: 12.0]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --input-calibration-level <DBU> Interface 0 dBFS reference level in dBu\n\
-                                   [-60.0, 60.0] [default: 12.0]"
+    write_help_option(
+        &mut out,
+        "      --output-mode <MODE>",
+        &[
+            "Model output level mode: 'raw', 'normalized' (-18 LUFS), or",
+            "'calibrated' (uses 'output_level_dbu') [default: normalized]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --output-mode <MODE> Model output level mode: raw, normalized (default, -18 LUFS),\n\
-                                   or calibrated (uses model 'output_level_dbu')"
+    write_help_option(
+        &mut out,
+        "      --output-limit <MODE>",
+        &[
+            "Hardware playback limit: 'off' or 'clamp' (hard [-1.0, 1.0];",
+            "not a dynamic limiter; --record WAV is never clamped)",
+            "[default: off]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --output-limit <MODE> Playback hardware output limit: off (default) or clamp\n\
-                                   (hard clamp to [-1.0, 1.0]; not a dynamic limiter; float\n\
-                                   WAV --record output is never clamped)"
+
+    write_help_section(&mut out, "DSP & Noise Gate:");
+    write_help_option(
+        &mut out,
+        "      --oversample <off|2x|4x>",
+        &[
+            "Half-band polyphase oversampling around neural stage",
+            "[default: off]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --diagnose          Print technical support block and exit"
+    write_help_option(
+        &mut out,
+        "      --activation <MODE>",
+        &[
+            "Activation math precision: 'standard' (exact) or 'fast'",
+            "[default: standard]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --diagnose-full     Print technical support block with raw paths and exit"
+    write_help_option(
+        &mut out,
+        "      --slim <auto|full|lite>",
+        &[
+            "Adaptive Compute model tier ('auto' = downscale under CPU load)",
+            "[default: auto]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --pause             Wait for Enter before exiting an immediate-exit \
-         invocation (--diagnose) on a terminal"
+    write_help_option(
+        &mut out,
+        "      --gate <MODE>",
+        &[
+            "Noise gate: 'on' (-70 dB), 'off', or threshold in dB",
+            "(e.g. -60, -45dB) [default: on]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --slim auto|full|lite  Adaptive Compute (downgrades the active model) Auto = Under CPU Pressure [default: auto]"
+    write_help_option(
+        &mut out,
+        "      --gate-mode <MODE>",
+        &[
+            "Gate topology: 'silence' (block RMS, post-IR, CPU-skipping)",
+            "or 'musical' (quadratic expander, pre-IR) [default: silence]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --oversample off|2x|4x Half-band oversampling around neural stage [default: off]"
+
+    write_help_section(&mut out, "PipeWire, Audio & Recording:");
+    write_help_option(
+        &mut out,
+        "  -b, --buffer-size <SAMPLES>",
+        &[
+            "Fixed PipeWire block size: 0 (auto) or power of two in",
+            "[16, 8192] (e.g. 64, 256, 512) [default: 256]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --activation MODE    Activation precision: standard (default, exact-grade) or fast"
+    write_help_option(
+        &mut out,
+        "      --cpu <INDEX>",
+        &["Pin RT audio thread to an explicit CPU core index"],
     );
-    let _ = writeln!(
-        out,
-        concat!(
-            "      --gate MODE          Silence gate: 'on' (-70 dB default), 'off' (disabled),\n",
-            "                           or explicit threshold in dB (e.g. -60, -45dB) [default: on]"
-        )
+    write_help_option(
+        &mut out,
+        "      --record",
+        &["Record raw PipeWire input to a 32-bit float WAV file"],
     );
-    let _ = writeln!(
-        out,
-        concat!(
-            "      --gate-mode MODE     Gate topology: 'silence' (block RMS, post-IR, CPU-skipping)\n",
-            "                           or 'musical' (reference quadratic expander, pre-IR) [default: silence]"
-        )
+    write_help_option(
+        &mut out,
+        "      --record-dir <DIR>",
+        &[
+            "Directory for WAV captures (created if missing)",
+            "[default: $XDG_MUSIC_DIR/NAM-Audio-Pipe, ~/Music/NAM-Audio-Pipe,",
+            "or current directory]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --cpu INDEX          Pin RT audio thread to explicit CPU core index"
+    write_help_option(
+        &mut out,
+        "      --fail-fast",
+        &["Disable bounded reconnect cycle; exit on first stream failure"],
     );
-    let _ = writeln!(
-        out,
-        "      --color WHEN         Colorize output: 'auto' (TTY-based), 'always', 'never' [default: auto]"
+    write_help_option(
+        &mut out,
+        "      --reconnect-timeout <SECS>",
+        &[
+            "Cap per-episode reconnect backoff budget in seconds",
+            "[default: 11.75 s over 6 attempts]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "      --record             Record raw PipeWire input to a WAV file"
+
+    write_help_section(&mut out, "Diagnostics & General:");
+    write_help_option(
+        &mut out,
+        "      --diagnose",
+        &["Print technical support bundle and exit"],
     );
-    let _ = writeln!(
-        out,
-        concat!(
-            "      --record-dir <DIR>   Directory for WAV captures (created if missing)\n",
-            "                           [default: $XDG_MUSIC_DIR/NAM-Audio-Pipe, else\n",
-            "                           ~/Music/NAM-Audio-Pipe, else the current directory]"
-        )
+    write_help_option(
+        &mut out,
+        "      --diagnose-full",
+        &["Print technical support bundle with unredacted paths and exit"],
     );
-    let _ = writeln!(
-        out,
-        "      --fail-fast          Disable the bounded backend reconnect cycle: \
-         exit with an error on the first PipeWire stream failure"
+    write_help_option(
+        &mut out,
+        "      --pause",
+        &["Wait for Enter before exiting --diagnose on a terminal"],
     );
-    let _ = writeln!(
-        out,
-        concat!(
-            "      --reconnect-timeout <SECS>\n",
-            "                           Cap the per-episode reconnect backoff budget in\n",
-            "                           seconds (default: 11.75 s over 6 attempts)"
-        )
+    write_help_option(
+        &mut out,
+        "      --color <WHEN>",
+        &[
+            "Colorize output: 'auto' (TTY-based), 'always', or 'never'",
+            "[default: auto]",
+        ],
     );
-    let _ = writeln!(
-        out,
-        "  -h, --help              Show this help message and exit"
+    write_help_option(
+        &mut out,
+        "  -h, --help",
+        &["Show this help message and exit"],
     );
-    write_stdout(&out);
+
+    out
+}
+
+/// Prints usage instructions and help in the terminal.
+pub fn print_help() {
+    write_stdout(&render_help());
 }
 
 /// Displays a styled *argument* error and exits with the usage code

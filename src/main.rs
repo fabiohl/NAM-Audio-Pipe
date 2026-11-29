@@ -341,14 +341,6 @@ fn main() -> anyhow::Result<()> {
         run_diagnose_and_exit(args.diagnose_full, args.pause);
     }
 
-    pipewire::init();
-    pw_host::init_pipewire_logging(level_filter);
-    neural_amp_modeler_rs::common::diagnostics::set_host_library_version(format!(
-        "nam-audio-pipe {} / {}",
-        env!("CARGO_PKG_VERSION"),
-        pw_host::identity::pw_library_version()
-    ));
-
     rt_setup::calibrate_tsc();
 
     let Some(cpu_receipt) = rt_setup::select_optimal_cpu_with_receipt(args.cpu) else {
@@ -360,6 +352,14 @@ fn main() -> anyhow::Result<()> {
         );
     };
     let _ = rt_setup::apply_housekeeping_affinity(&cpu_receipt.housekeeping_cpus);
+
+    pipewire::init();
+    pw_host::init_pipewire_logging(level_filter);
+    neural_amp_modeler_rs::common::diagnostics::set_host_library_version(format!(
+        "nam-audio-pipe {} / {}",
+        env!("CARGO_PKG_VERSION"),
+        pw_host::identity::pw_library_version()
+    ));
 
     let sys = SystemSnapshot::capture();
     log::info!(

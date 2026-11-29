@@ -53,6 +53,7 @@ pub fn playback_dsp_cycle(
     // stable for the whole cycle (see `DspBridgeReader::read_block`) provided
     // playback `process()` is non-reentrant (single reader on `pw_data_loop`)
     // and teardown stops streams/loops before `reset_to_silence`/`prime_silence`.
+    let prev_gen = *last_bridge_gen;
     let Some((_generation, capture_tsc, (src_l, n_bytes, src_r, _))) =
         bridge.read_block_stamped(last_bridge_gen, |buf_l, buf_r| {
             (
@@ -63,23 +64,34 @@ pub fn playback_dsp_cycle(
             )
         })
     else {
-        // Bridge starvation or an early playback callback: the capture stream
-        // produced no new block for this quantum. The delivered generation's
-        // own capture timestamp (never the last global capture timestamp)
-        // classifies the miss: if the next capture quantum could not have
-        // started yet, the callback fired ahead of schedule (early); otherwise
-        // the gap is a real starvation (paused input, pending resampler
-        // rebuild, clock drift or capture quantum miss). Deterministic silence
-        // policy: still dequeue, validate fail-closed, fill 100% of the output
-        // extension with analytical silence and recycle the buffer — the
-        // hardware never repeats stale audio left in the previous buffer.
-        //
-        // `pb_callback_count` is the monotonic playback-callback counter, not
-        // a quantum length: classifying the miss from it would make the derived
-        // period grow without bound (FINDING-RES-01). The active stream quantum
-        // is resolved from the RT frame counters instead, exactly like the
-        // silence window below.
-        let reason = classify_missing_bridge_block(stream_status, active_quantum_frames(rt_status));
+        // Distinguish an acknowledged zero-frame silence generation
+        // (`DspBridgeWriter::write_silence()`, e.g. `--gate-mode silence` closed)
+        // from an absent generation: when `last_bridge_gen` advanced, capture
+        // already executed for this quantum and intentionally sent silence.
+        let reason = if *last_bridge_gen != prev_gen {
+            stream_status
+                .playback_last_capture_tsc
+                .store(0, Ordering::Relaxed);
+            SilenceReason::IntentionalSilence
+        } else {
+            // Bridge starvation or an early playback callback: the capture stream
+            // produced no new block for this quantum. The delivered generation's
+            // own capture timestamp (never the last global capture timestamp)
+            // classifies the miss: if the next capture quantum could not have
+            // started yet, the callback fired ahead of schedule (early); otherwise
+            // the gap is a real starvation (paused input, pending resampler
+            // rebuild, clock drift or capture quantum miss). Deterministic silence
+            // policy: still dequeue, validate fail-closed, fill 100% of the output
+            // extension with analytical silence and recycle the buffer — the
+            // hardware never repeats stale audio left in the previous buffer.
+            //
+            // `pb_callback_count` is the monotonic playback-callback counter, not
+            // a quantum length: classifying the miss from it would make the derived
+            // period grow without bound (FINDING-RES-01). The active stream quantum
+            // is resolved from the RT frame counters instead, exactly like the
+            // silence window below.
+            classify_missing_bridge_block(stream_status, active_quantum_frames(rt_status))
+        };
         deliver_silence_block(stream, rt_status, stream_status, reason);
         return;
     };

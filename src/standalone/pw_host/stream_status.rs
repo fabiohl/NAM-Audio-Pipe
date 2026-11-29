@@ -28,6 +28,11 @@ pub struct StreamStatusFlags {
     /// Latency histogram for playback stage (callback start → hardware buffer write).
     pub playback_hist: AtomicHistogram,
 
+    /// Log-linear latency histogram (≤ 12.5% resolution) for `2. DSP Core`
+    /// telemetry, avoiding the power-of-2 bucket quantization where `p50 == max`
+    /// inside `[256 µs, 512 µs)`.
+    pub dsp_hist: LatencyHistogram,
+
     /// Latency histogram for end-to-end processing (capture start → hardware playback).
     ///
     /// Uses the log-linear [`LatencyHistogram`] (≤ 12.5 % error) so the E2E gate
@@ -203,6 +208,7 @@ impl StreamStatusFlags {
             capture_hist: AtomicHistogram::new(),
             record_hist: AtomicHistogram::new(),
             playback_hist: AtomicHistogram::new(),
+            dsp_hist: LatencyHistogram::new(),
             e2e_hist: LatencyHistogram::new(),
             #[cfg(any(feature = "testing", feature = "heap-audit"))]
             e2e_exact: ExactLatencyReservoir::new(),

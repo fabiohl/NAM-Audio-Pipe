@@ -2236,3 +2236,28 @@ fn test_silence_gate_closed_drains_neural_cabinet_tail() {
     assert_eq!(out, 0, "an exhausted cabinet tail must emit silence");
     assert!(!state.tail_draining, "an exhausted tail must be unmarked");
 }
+
+#[test]
+fn record_rt_stream_geometry_populates_active_rate_without_resampler_swap() {
+    use neural_amp_modeler_rs::common::spsc::{RT_STATUS_NEEDS_QUANTUM_LOG, RtStatusFlags};
+
+    let rt_status = RtStatusFlags::new();
+    assert_eq!(rt_status.active_rate.load(Ordering::Relaxed), 0);
+    assert_eq!(rt_status.last_n_samples.load(Ordering::Relaxed), 0);
+
+    record_rt_stream_geometry(&rt_status, 48_000, 256);
+
+    assert_eq!(rt_status.active_rate.load(Ordering::Relaxed), 48_000);
+    assert_eq!(rt_status.last_n_samples.load(Ordering::Relaxed), 256);
+    assert_eq!(
+        rt_status.requested_buffer_frames.load(Ordering::Relaxed),
+        256
+    );
+    assert!(rt_status.check_flag(RT_STATUS_NEEDS_QUANTUM_LOG));
+
+    // Steady-state calls keep active_rate intact without re-arming quantum log.
+    rt_status.clear_flag(RT_STATUS_NEEDS_QUANTUM_LOG);
+    record_rt_stream_geometry(&rt_status, 48_000, 256);
+    assert_eq!(rt_status.active_rate.load(Ordering::Relaxed), 48_000);
+    assert!(!rt_status.check_flag(RT_STATUS_NEEDS_QUANTUM_LOG));
+}

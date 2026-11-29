@@ -62,19 +62,20 @@ In PipeWire's multimedia graph, an audio capture sink (`Audio/Sink`) processes i
 
 All PipeWire node names, stream descriptions, and thread loop identifiers are defined as typed constants in [`src/standalone/pw_host/identity.rs`](../src/standalone/pw_host/identity.rs):
 
-| PipeWire Entity     | Registered Node Name      | Node Description                  | Media Class / Role                            | Constant in `identity.rs`                         |
-|:------------------- |:------------------------- |:--------------------------------- |:--------------------------------------------- |:------------------------------------------------- |
-| **Capture Node**    | `NAM-Audio-Pipe-input`    | `NAM-Audio-Pipe Input`            | `Audio/Sink` (Virtual capture sink)           | `PW_CAPTURE_NODE_NAME` / `PW_CAPTURE_NODE_DESC`   |
-| **Capture Stream**  | `NAM-Audio-Pipe`          | Primary capture audio stream      | Receives incoming hardware/application audio  | `PW_CAPTURE_STREAM_NAME`                          |
-| **Playback Node**   | `NAM-Audio-Pipe-playback` | `NAM-Audio-Pipe Processed Output` | `Stream/Output/Audio` (Audio playback source) | `PW_PLAYBACK_NODE_NAME` / `PW_PLAYBACK_NODE_DESC` |
-| **Playback Stream** | `NAM-Audio-Pipe-Output`   | Processed audio output stream     | Emits processed audio to hardware/patchbay    | `PW_PLAYBACK_STREAM_NAME`                         |
+| PipeWire Entity     | Registered Node Name      | Node Description                  | Media Class / Role                                                    | Constant in `identity.rs`                         |
+|:------------------- |:------------------------- |:--------------------------------- |:--------------------------------------------------------------------- |:------------------------------------------------- |
+| **Capture Node**    | `NAM-Audio-Pipe-input`    | `NAM-Audio-Pipe Input`            | `Audio/Sink` (Virtual capture sink, `StreamFlags::EXCLUSIVE`)         | `PW_CAPTURE_NODE_NAME` / `PW_CAPTURE_NODE_DESC`   |
+| **Capture Stream**  | `NAM-Audio-Pipe`          | Primary capture audio stream      | Receives incoming hardware/application audio                          | `PW_CAPTURE_STREAM_NAME`                          |
+| **Playback Node**   | `NAM-Audio-Pipe-playback` | `NAM-Audio-Pipe Processed Output` | `Stream/Output/Audio` (Audio playback source, `AUTOCONNECT`)          | `PW_PLAYBACK_NODE_NAME` / `PW_PLAYBACK_NODE_DESC` |
+| **Playback Stream** | `NAM-Audio-Pipe-Output`   | Processed audio output stream     | Emits processed audio to hardware/patchbay                            | `PW_PLAYBACK_STREAM_NAME`                         |
 
 ### 1.2 Graph Scheduling Synchronization & Control Plane Wakeup
 
 To eliminate inter-thread synchronization jitter and guarantee deterministic intra-quantum ordering (`capture -> DspBridge -> playback`), both streams are bound to identical scheduling groups and linked by an explicit PipeWire trigger:
 
 - `node.group = "nam-audio-pipe-dsp"` (`PW_NODE_GROUP`) and `node.link-group = "nam-audio-pipe-link-group"` (`PW_LINK_GROUP`) co-schedule both streams on the same real-time driver loop (`nam-audio-pipe-loop`, `PW_THREAD_LOOP_NAME`).
-- The playback stream is connected with `StreamFlags::TRIGGER` (`PW_STREAM_FLAG_TRIGGER`, requiring `libpipewire >= 0.3.41`), and the capture callback triggers it via [`PlaybackTriggerSlot`](../src/standalone/pw_host/trigger.rs) (`pw_stream_trigger_process`) immediately after publishing the DSP block to `DspBridge` (and on prologue skip so playback emits deterministic silence and recycles its SPA buffer). This prevents FIFO reordering or 1-quantum lag even when upstream follower nodes feed `NAM-Audio-Pipe-input`; `playback_early_callbacks` remains as a regression sentinel (`0` expected in steady state).
+- The capture stream connects with `StreamFlags::EXCLUSIVE` (accepting one active upstream source link at a time) and starts unconnected until patched by the user or session manager; its `monitor_*` ports carry pre-DSP audio and must not be wired to playback outputs.
+- The playback stream is connected with `StreamFlags::TRIGGER` (`PW_STREAM_FLAG_TRIGGER`, requiring `libpipewire >= 0.3.41`), and the capture callback triggers it via [`PlaybackTriggerSlot`](../src/standalone/pw_host/trigger.rs) (`pw_stream_trigger_process`) immediately after publishing the DSP block to `DspBridge` (and on prologue skip so playback emits deterministic silence and recycles its SPA buffer). This prevents FIFO reordering or 1-quantum lag even when upstream follower nodes feed `NAM-Audio-Pipe-input`. When `--gate-mode silence` closes and capture publishes an acknowledged zero-frame silence block (`DspBridgeWriter::write_silence()`), playback classifies it as `SilenceReason::IntentionalSilence` rather than `Early`/`Starvation`, keeping `playback_early_callbacks` at `0` across gate closures as a pure regression sentinel.
 
 Furthermore, coordination between the PipeWire `ThreadLoop` and the main process loop is managed by [`ControlPlaneWakeup`](../src/standalone/pw_host/wakeup.rs). Rather than relying on unconditional sleep intervals, state changes, format renegotiations, and shutdown events trigger instant condition variable notifications with a bounded fallback timeout ($\le 100\text{ ms}$), achieving near-zero latency control plane responsiveness without system call overhead on the audio thread.
 
@@ -222,7 +223,7 @@ To guarantee glitch-free audio processing at quantum sizes down to 64 samples (1
 ### 4.1 CPU Core Affinity & Housekeeping Confinement
 
 - **Optimal Core Selection**: Automatically inspects CPU topology (`/sys/devices/system/cpu/`) and streaming `/proc/interrupts` data to identify isolated, non-boot CPU cores with minimal IRQ load.
-- **Housekeeping Confinement**: Binds auxiliary threads (main control loop, recording worker, PipeWire driver loop) to housekeeping cores, leaving the dedicated real-time core exclusive to audio processing.
+- **Housekeeping Confinement**: Binds auxiliary threads (main control loop, `nam-pw-log-drain` log drainer, recording worker, PipeWire driver loop) to housekeeping cores, leaving the dedicated real-time core (and its SMT sibling) exclusive to audio processing.
 - **IRQ Advisories**: Issues warnings if device interrupt vectors share the selected audio core.
 
 ### 4.2 Power Management QoS & Memory Locking
@@ -230,7 +231,7 @@ To guarantee glitch-free audio processing at quantum sizes down to 64 samples (1
 - **PM QoS (`/dev/cpu_dma_latency`)**: Pins CPU DMA latency to 0 µs, preventing power management from transitioning execution cores into deep sleep states (C-states: C1, C6, C8).
 - **Memory Paging Lock (`mlockall`)**: Locks the application's virtual address space into physical RAM (`MCL_CURRENT | MCL_FUTURE`), preventing page faults and swap disk I/O.
 - **Transparent Huge Pages (THP) Disablement**: Disables THP via `prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0)` to prevent kernel compaction daemon (`khugepaged`) latency spikes.
-- **Hardware Sink Auto-Detection**: Queries `pw-metadata` with a 500 ms watchdog timeout to locate the default audio output sink, filtering out loopback nodes to prevent routing feedback.
+- **Hardware Sink Probe & Auto-Routing**: `detect_hardware_sink()` (`pw-metadata` with a 500 ms watchdog timeout in `pm_qos.rs`) provides a standalone default-sink probe utility filtering out loopback nodes, while runtime playback output routing delegates default-sink selection to PipeWire/WirePlumber via `StreamFlags::AUTOCONNECT`.
 
 ### 4.3 Host Calibration Guidelines (Kernel Command Line)
 

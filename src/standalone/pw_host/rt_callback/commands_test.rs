@@ -1487,3 +1487,36 @@ fn install_and_discard_load_model_defensively_ignore_non_load_model() {
     discard_load_model(ParamPayload::OutputGain(3.0), &mut gc, &flags);
     assert!(!flags.check_flag(RT_STATUS_STRUCTURAL_SUPERSEDED));
 }
+
+#[test]
+fn structural_budget_deferral_does_not_raise_scalar_backlog() {
+    let (mut prod, mut cons) = rtrb::RingBuffer::<ParamPayload>::new(8);
+    let flags = Arc::new(RtStatusFlags::new());
+    let mut deferred = None;
+
+    prod.push(load_model_payload(Some(fake_wavenet(4)), None))
+        .unwrap();
+    prod.push(ParamPayload::SlimOverride(SlimOverride::ForceFull))
+        .unwrap();
+    prod.push(ParamPayload::SetOversample(OversampleFactor::Off))
+        .unwrap();
+
+    // Simulate an earlier drain in the same quantum (e.g., CabSimSwap) having
+    // consumed the single structural slot (1/callback).
+    let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
+    budget.consume();
+
+    let (_in_g, _out_g, _slim, ml, _mr, pops) =
+        run_receive_commands_full(&mut cons, &mut deferred, &mut budget, &flags);
+
+    assert_eq!(pops, 0);
+    assert!(ml.is_none());
+    assert!(
+        flags.check_flag(RT_STATUS_STRUCTURAL_DEFERRED),
+        "head LoadModel must be flagged as structurally deferred"
+    );
+    assert!(
+        !flags.check_flag(RT_STATUS_PARAM_QUEUE_BACKLOG),
+        "structural budget deferral must not emit scalar PARAM_CHANNEL_FULL backlog"
+    );
+}

@@ -1214,3 +1214,75 @@ fn silence_delivery_counters_are_disjoint_by_reason() {
         0
     );
 }
+
+#[test]
+fn intentional_gate_silence_does_not_count_as_early_or_starvation() {
+    use neural_amp_modeler_rs::dsp::pipeline::{BridgeRef, DspBridge, DspBridgeWriter};
+
+    let mut bridge = DspBridge::new_boxed();
+    let bridge_ptr: *mut DspBridge = &mut *bridge;
+    // SAFETY: `bridge` lives for the entire test and SPSC writer/reader are single-threaded here.
+    let (writer, reader) = unsafe {
+        DspBridgeWriter::split_spsc(BridgeRef::new(bridge_ptr)).expect("non-null bridge")
+    };
+
+    let stream_status = StreamStatusFlags::new();
+    stream_status
+        .capture_negotiated_rate
+        .store(48_000, Ordering::Relaxed);
+    let mut last_bridge_gen: u64 = 0;
+
+    // 1. Normal audio block published and consumed within the same quantum.
+    let samples = [0.25f32; 128];
+    let now = 100_000_000u64;
+    writer.write_block_stamped(&samples, &samples, 128, false, now);
+    let prev_gen = last_bridge_gen;
+    let block = reader.read_block_stamped(&mut last_bridge_gen, |l, r| (l.len(), r.len()));
+    assert_eq!(block, Some((1, now, (128, 128))));
+    assert_ne!(last_bridge_gen, prev_gen);
+    stream_status
+        .playback_last_capture_tsc
+        .store(now, Ordering::Relaxed);
+
+    // 2. Gate closes: capture writes an intentional silence block and triggers playback immediately.
+    writer.write_silence();
+    let prev_gen = last_bridge_gen;
+    let silence_read = reader.read_block_stamped(&mut last_bridge_gen, |l, r| (l.len(), r.len()));
+    assert!(
+        silence_read.is_none(),
+        "zero-frame silence block yields None on read_block_stamped"
+    );
+    assert_ne!(
+        last_bridge_gen, prev_gen,
+        "intentional silence advances last_bridge_gen so playback can distinguish it from missing data"
+    );
+
+    stream_status
+        .playback_last_capture_tsc
+        .store(0, Ordering::Relaxed);
+    record_silence_reason(&stream_status, SilenceReason::IntentionalSilence);
+    assert_eq!(
+        stream_status
+            .playback_early_callbacks
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        stream_status
+            .playback_bridge_starvation
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(
+        stream_status
+            .playback_muted_callbacks
+            .load(Ordering::Relaxed),
+        0
+    );
+
+    // 3. A subsequent genuine miss without a new generation classifies as Starvation, not Early.
+    assert_eq!(
+        classify_missing_bridge_block_at(&stream_status, 128, now + 500_000),
+        SilenceReason::Starvation
+    );
+}

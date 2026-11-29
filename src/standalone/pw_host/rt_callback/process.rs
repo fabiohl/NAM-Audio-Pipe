@@ -372,6 +372,7 @@ pub fn process_dsp_buffer(
                 .dsp_cycle_time
                 .store(elapsed_nanos, Ordering::Relaxed);
             rt_status_for_process.latency_hist.record(elapsed_nanos);
+            stream_status.dsp_hist.record(elapsed_nanos);
 
             let elapsed_secs = elapsed_nanos as f64 / 1_000_000_000.0;
             let budget_secs = super::super::overload::dsp_overload_budget_secs(
@@ -408,17 +409,32 @@ pub fn process_dsp_buffer(
             stream_status.record_hist.record(rec_nanos);
         }
 
-        let n = n_samples as u32;
-        if rt_status_for_process.last_n_samples.load(Ordering::Relaxed) != n {
-            rt_status_for_process
-                .last_n_samples
-                .store(n, Ordering::Relaxed);
-            rt_status_for_process
-                .requested_buffer_frames
-                .store(n, Ordering::Relaxed);
-            rt_status_for_process
-                .set_flag(neural_amp_modeler_rs::common::spsc::RT_STATUS_NEEDS_QUANTUM_LOG);
-        }
+        record_rt_stream_geometry(rt_status_for_process, current_host_rate, n_samples);
+    }
+}
+
+/// Publishes the active host rate and block size observed on the RT audio
+/// callback so off-RT telemetry and deadline monitoring work even when no
+/// resampler swap has occurred (e.g. native 48 kHz PipeWire sessions).
+#[inline(always)]
+pub(crate) fn record_rt_stream_geometry(
+    rt_status: &RtStatusFlags,
+    current_host_rate: u32,
+    n_samples: usize,
+) {
+    if current_host_rate > 0 && rt_status.active_rate.load(Ordering::Relaxed) != current_host_rate {
+        rt_status
+            .active_rate
+            .store(current_host_rate, Ordering::Relaxed);
+    }
+
+    let n = n_samples as u32;
+    if rt_status.last_n_samples.load(Ordering::Relaxed) != n {
+        rt_status.last_n_samples.store(n, Ordering::Relaxed);
+        rt_status
+            .requested_buffer_frames
+            .store(n, Ordering::Relaxed);
+        rt_status.set_flag(neural_amp_modeler_rs::common::spsc::RT_STATUS_NEEDS_QUANTUM_LOG);
     }
 }
 

@@ -180,10 +180,25 @@ unsafe fn deliver_silence_pair_fail_closed_untracked(
 pub(super) enum SilenceReason {
     /// Format contract broken: fail-closed mute.
     Muted,
+    /// Capture explicitly published an acknowledged zero-frame silence block
+    /// (e.g. `--gate-mode silence` closed); not a bridge starvation or early wakeup.
+    IntentionalSilence,
     /// No new generation and the next capture quantum was already due.
     Starvation,
     /// No new generation because the callback fired ahead of schedule.
     Early,
+}
+
+/// Records telemetry for one delivered analytical-silence block according to its cause.
+#[inline(always)]
+pub(super) fn record_silence_reason(stream_status: &StreamStatusFlags, reason: SilenceReason) {
+    let counter = match reason {
+        SilenceReason::Muted => &stream_status.playback_muted_callbacks,
+        SilenceReason::IntentionalSilence => return,
+        SilenceReason::Starvation => &stream_status.playback_bridge_starvation,
+        SilenceReason::Early => &stream_status.playback_early_callbacks,
+    };
+    counter.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Resolves the active stream quantum in frames from the RT counters.
@@ -315,12 +330,7 @@ pub(super) fn deliver_silence_block(
     };
     if delivered.is_some() {
         // One deterministic silence block delivered to the graph, attributed to
-        // exactly one category so the miss counters close.
-        let counter = match reason {
-            SilenceReason::Muted => &stream_status.playback_muted_callbacks,
-            SilenceReason::Starvation => &stream_status.playback_bridge_starvation,
-            SilenceReason::Early => &stream_status.playback_early_callbacks,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        // at most one anomaly category (intentional gate silence is normal).
+        record_silence_reason(stream_status, reason);
     }
 }

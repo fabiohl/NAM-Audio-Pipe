@@ -1419,3 +1419,105 @@ fn playback_trigger_errors_latch_fires_once_per_episode() {
     assert!(state.latches.playback_trigger_errors.active);
     assert_eq!(state.last_trigger_errors, 4);
 }
+
+#[test]
+fn test_pw_stream_timing_falls_back_to_last_known_rate_when_active_rate_is_zero() {
+    let _guard = init_test_logger();
+    let rt_status = RtStatusFlags::new();
+    let stream_status = StreamStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let bridge = create_test_bridge();
+    let mut state = PollState {
+        telemetry_throttle: 99,
+        ..Default::default()
+    };
+
+    rt_status.dsp_cycle_time.store(500_000, Ordering::Relaxed);
+    rt_status.last_n_samples.store(256, Ordering::Relaxed);
+    // Simulate native 48 kHz session before active_rate is populated.
+    stream_status
+        .last_known_rate
+        .store(48_000, Ordering::Relaxed);
+    stream_status
+        .capture_host_ticks
+        .store(1024, Ordering::Relaxed);
+    stream_status
+        .playback_host_ticks
+        .store(1024, Ordering::Relaxed);
+    stream_status
+        .capture_host_delay
+        .store(256, Ordering::Relaxed);
+    stream_status
+        .playback_host_delay
+        .store(128, Ordering::Relaxed);
+
+    let _ = poll_rt_status(
+        &rt_status,
+        Some(&stream_status),
+        &sys,
+        false,
+        false,
+        bridge.drain_dropped_frames(),
+        &mut state,
+    );
+
+    let log_buf = neural_amp_modeler_rs::common::diagnostics::logger::NamLogger::log_buffer()
+        .expect("LogBuffer must be initialized");
+    let records = log_buf.snapshot();
+    assert!(
+        records.iter().any(|r| {
+            r.message.contains("PW Stream Timing:")
+                && r.message.contains("quantum=5333 µs")
+                && r.message.contains("cap_delay=5333 µs pb_delay=2666 µs")
+        }),
+        "PW Stream Timing must resolve quantum and delays from last_known_rate when active_rate is 0"
+    );
+}
+
+#[test]
+fn dsp_core_log_linear_histogram_resolves_sub_octave_p50_and_resets() {
+    let _guard = init_test_logger();
+    let rt_status = RtStatusFlags::new();
+    let stream_status = StreamStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let bridge = create_test_bridge();
+    let mut state = PollState {
+        telemetry_throttle: 99,
+        ..Default::default()
+    };
+
+    // Both 380 µs and 480 µs fall in the single power-of-2 bucket [256 µs, 512 µs),
+    // which would snap p50 to max on AtomicHistogram; log-linear dsp_hist keeps them separate.
+    for _ in 0..100 {
+        stream_status.dsp_hist.record(380_000);
+        rt_status.latency_hist.record(380_000);
+    }
+    stream_status.dsp_hist.record(480_000);
+    rt_status.latency_hist.record(480_000);
+    rt_status.dsp_cycle_time.store(380_000, Ordering::Relaxed);
+
+    let summary = latency_summary(&stream_status.dsp_hist);
+    assert!(
+        summary.p50_ns < summary.max_ns,
+        "log-linear dsp_hist must resolve p50 ({}) < max ({}) within [256us, 512us)",
+        summary.p50_ns,
+        summary.max_ns
+    );
+
+    let _ = poll_rt_status(
+        &rt_status,
+        Some(&stream_status),
+        &sys,
+        false,
+        false,
+        bridge.drain_dropped_frames(),
+        &mut state,
+    );
+
+    assert_eq!(
+        stream_status.dsp_hist.total_count(),
+        0,
+        "poll_rt_status must reset stream_status.dsp_hist on the 10s telemetry emission"
+    );
+    assert_eq!(rt_status.latency_hist.total_count(), 0);
+}

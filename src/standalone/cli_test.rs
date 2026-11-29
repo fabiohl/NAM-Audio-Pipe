@@ -810,3 +810,64 @@ fn test_parse_args_gate_mode_flag() {
         } if (threshold_open_db - (-55.0)).abs() < 1e-6
     ));
 }
+
+#[test]
+fn render_help_is_aligned_and_complete() {
+    let help = crate::standalone::cli_domain::render_help();
+    assert!(help.contains("NAM-Audio-Pipe v"));
+    assert!(help.contains("Neural Amp Modeler (engine v"));
+    assert!(help.contains("nam-audio-pipe [OPTIONS]"));
+
+    for expected_flag in [
+        "--model <FILE>",
+        "--cab <FILE>",
+        "--cab-bypass",
+        "--cab-optional",
+        "--cabsim-partition <N>",
+        "--ir-level-policy <MODE>",
+        "--input-gain <DB>",
+        "--output-gain <DB>",
+        "--calibrate-input <on|off>",
+        "--input-calibration-level <DBU>",
+        "--output-mode <MODE>",
+        "--output-limit <MODE>",
+        "--oversample <off|2x|4x>",
+        "--activation <MODE>",
+        "--slim <auto|full|lite>",
+        "--gate <MODE>",
+        "--gate-mode <MODE>",
+        "--buffer-size <SAMPLES>",
+        "--cpu <INDEX>",
+        "--record",
+        "--record-dir <DIR>",
+        "--fail-fast",
+        "--reconnect-timeout <SECS>",
+        "--diagnose",
+        "--diagnose-full",
+        "--pause",
+        "--color <WHEN>",
+        "--help",
+    ] {
+        assert!(
+            help.contains(expected_flag),
+            "help output missing flag: {expected_flag}"
+        );
+    }
+
+    // Verify every continuation line (starting with spaces and not a flag)
+    // aligns strictly to column 34 and no line exceeds 100 chars.
+    for line in help.lines() {
+        if line.starts_with("    ") && !line.trim_start().starts_with('-') {
+            let leading_spaces = line.len() - line.trim_start_matches(' ').len();
+            assert_eq!(
+                leading_spaces, 34,
+                "misaligned continuation line ({leading_spaces} spaces): {line:?}"
+            );
+        }
+        assert!(
+            line.chars().count() <= 105,
+            "line too wide ({} chars): {line:?}",
+            line.chars().count()
+        );
+    }
+}

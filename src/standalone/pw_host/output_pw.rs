@@ -34,7 +34,7 @@ use std::sync::atomic::Ordering;
 #[cfg(test)]
 use silence::{
     SilenceReason, active_quantum_frames, classify_missing_bridge_block,
-    classify_missing_bridge_block_at,
+    classify_missing_bridge_block_at, record_silence_reason,
 };
 
 #[cfg(test)]

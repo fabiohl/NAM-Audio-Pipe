@@ -134,12 +134,14 @@ You will hear your guitar processed with full neural simulation in real time!
 
 > ### 💡 Pro-Tip: Visual Patching & Innovative Routing with [`qpwgraph`](https://gitlab.freedesktop.org/rncbc/qpwgraph)
 >
-> While `nam-audio-pipe` automatically wires your guitar input to your speakers on startup, PipeWire's dynamic multimedia graph lets you route **any audio source** through the neural amp rig with zero latency penalties.
+> On startup, **`NAM-Audio-Pipe Processed Output`** (`NAM-Audio-Pipe-playback`) auto-connects to your default speakers/headphones, while **`NAM-Audio-Pipe Input`** (`NAM-Audio-Pipe-input`, virtual `Audio/Sink`) starts **unconnected** so you choose which hardware interface or desktop application feeds the rig. PipeWire's dynamic multimedia graph lets you route **any audio source** through the neural amp rig with zero extra quantum latency.
 >
-> Using a visual patchbay tool such as **`qpwgraph`** (or `Helvum`), you can explore innovative signal routing schemes:
+> Using a visual patchbay tool such as **`qpwgraph`** (or `Helvum`), follow these routing rules:
 >
-> - **Jam Along with YouTube / Spotify / Media Players:** Route your web browser or desktop music player directly alongside your guitar into your monitors or headphones for effortless practice sessions.
-> - **Creative Re-Amping & Tone Coloration:** Disconnect your physical guitar capture and patch any desktop application (Firefox, Chromium, VLC, MPV, software synthesizers, or drum samplers) straight into **`NAM-Audio-Pipe-input`**. Warm up digital synths, give virtual drums punchy tube saturation, or experiment with lo-fi vocal and podcast processing through vintage tube heads and speaker cabinets.
+> - **Guitar DI / Live Playing:** Connect your audio interface capture port (e.g., `capture_FL` / `capture_FR`) to **`NAM-Audio-Pipe Input`** (`playback_FL` / `playback_FR`). Note that the capture sink is created with `StreamFlags::EXCLUSIVE`, so only one input source should be patched into it at a time (use an external mixer node if you want to blend multiple sources).
+> - **Creative Re-Amping & Tone Coloration (VLC / Browsers / Synths):** Patch your application (Firefox, Chromium, VLC, MPV, software synthesizers, or drum samplers) straight into **`NAM-Audio-Pipe Input`** — **and disconnect the application's direct link to your speakers/headphones** (otherwise you will hear the dry unprocessed signal mixed over the processed output).
+> - **Never Patch `NAM-Audio-Pipe Input:monitor_FL/FR` to Speakers:** PipeWire's `Audio/Sink` monitor ports tap the incoming audio *before* DSP processing. Processed audio always exits exclusively from **`NAM-Audio-Pipe Processed Output`**.
+> - **Jam Along with Backing Tracks:** Route your browser or music player directly to your speakers/headphones while keeping only your guitar routed through **`NAM-Audio-Pipe Input`**.
 > - **Live Dynamic Re-Routing:** Connections can be made, broken, or rerouted on the fly while playing—no audio dropouts, no driver reloading, and no engine restarts needed.
 >
 > Install `qpwgraph` easily via your package manager:
@@ -435,9 +437,9 @@ nam-audio-pipe [OPTIONS]
 | `--input-calibration-level <DBU>` | Float (`-60.0` to `+60.0` dBu)                      | `12.0`                                                                  | Reference 0 dBFS input level in dBu for input calibration and `calibrated` output mode.                                                                                                                         |
 | `--output-mode <MODE>`            | `raw`, `normalized`, `calibrated`                   | `normalized`                                                            | Output gain mode: unity (`raw`), `-18 LUFS` via `loudness` (`normalized`), or `output_level` (`calibrated`). Explicit modes reject missing model metadata; implicit `normalized` warns and falls back to unity. |
 | `--output-limit <MODE>`           | `off`, `clamp`                                      | `off`                                                                   | Optional stateless hard clamp (`[-1.0, 1.0]`, `NaN → 0.0`) on hardware playback only (not a dynamic limiter; `--record` float WAV output is never clamped).                                                     |
-| `--oversample <MODE>`             | `off`, `2x`, `4x`                                   | `off`                                                                   | Half-band polyphase anti-aliasing oversampling factor.                                                                                                                                                          |
+| `--oversample <off\|2x\|4x>`      | `off`, `2x`, `4x`                                   | `off`                                                                   | Half-band polyphase anti-aliasing oversampling factor.                                                                                                                                                          |
 | `--activation <MODE>`             | `standard`, `fast`                                  | `standard`                                                              | Math precision: `standard` (exact Taylor minimax) vs `fast` (Padé polynomial approximation).                                                                                                                    |
-| `--slim <MODE>`                   | `auto`, `full`, `lite`                              | `auto`                                                                  | Adaptive compute: automatically swaps submodels under CPU pressure to prevent dropouts.                                                                                                                         |
+| `--slim <auto\|full\|lite>`       | `auto`, `full`, `lite`                              | `auto`                                                                  | Adaptive compute: automatically swaps submodels under CPU pressure to prevent dropouts.                                                                                                                         |
 | `--gate <MODE>`                   | `on`, `off`, or `[-96.0, -20.0]` dBFS               | `on` (`-70 dB`)                                                         | Gate enable/threshold configuration. Numeric thresholds derive `Silence` close value via 10 dB Schmitt relation.                                                                                                |
 | `--gate-mode <MODE>`              | `silence`, `musical`                                | `silence`                                                               | Noise gate topology: `silence` (block-RMS CPU-skipping gate) or `musical` (continuous pre-IR quadratic expander).                                                                                               |
 | `--cpu <INDEX>`                   | Integer core ID                                     | *Dynamic IRQ selection*                                                 | Manually binds the real-time audio thread to a specific CPU core.                                                                                                                                               |
@@ -471,17 +473,17 @@ NAM-Audio-Pipe returns typed exit codes to distinguish invocation mistakes from 
 
 ## 🔀 PipeWire Graph Topology & Auto-Routing
 
-On startup, NAM-Audio-Pipe automatically registers dedicated capture and playback nodes in the PipeWire graph:
+On startup, NAM-Audio-Pipe registers dedicated capture and playback nodes in the PipeWire graph:
 
-| Node Name in Patchbay     | Media Class           | Function in Audio Graph                                                     |
-|:------------------------- |:--------------------- |:--------------------------------------------------------------------------- |
-| `NAM-Audio-Pipe-input`    | `Audio/Sink` (Input)  | Virtual capture sink receiving guitar DI from hardware inputs or DAW tracks |
-| `NAM-Audio-Pipe-playback` | `Stream/Output/Audio` | Playback output streaming processed audio to speakers or headphones         |
+| Internal Node Name        | Patchbay Label (`qpwgraph`)       | Media Class           | Function in Audio Graph                                                              |
+|:------------------------- |:--------------------------------- |:--------------------- |:------------------------------------------------------------------------------------ |
+| `NAM-Audio-Pipe-input`    | `NAM-Audio-Pipe Input`            | `Audio/Sink` (Input)  | Exclusive virtual capture sink (starts unconnected) receiving guitar DI or app audio |
+| `NAM-Audio-Pipe-playback` | `NAM-Audio-Pipe Processed Output` | `Stream/Output/Audio` | Auto-connected playback stream emitting processed audio to speakers or headphones    |
 
-- **Zero-Context Switching**: Both nodes are bound to identical scheduling groups (`node.group = "nam-audio-pipe-dsp"`), ensuring execution on the same real-time driver thread (`nam-audio-pipe-loop`).
+- **Causal Intra-Quantum Ordering**: Both nodes share scheduling groups (`node.group = "nam-audio-pipe-dsp"` / `node.link-group = "nam-audio-pipe-link-group"`), and the playback stream uses `PW_STREAM_FLAG_TRIGGER` driven by the capture RT callback so capture and playback run in sequence within the same quantum (zero extra quantum latency).
 - **SPA Latency Compensation**: Stream latency properties (`SPA_PARAM_Latency`) publish the exact algorithmic delay (cab-sim partition latency + resampler + oversampling) in sample units to the graph scheduler, eliminating phase smearing and timing misalignment.
-- **Feedback Protection**: Queries `pw-metadata` with an automatic 500 ms watchdog to discover the default output sink, automatically ignoring self-capture nodes to prevent acoustic feedback loops.
-- **Visual Patchbay Support**: Nodes are clearly labelled and easily connected using visual patchbays such as **`qpwgraph`**, **`Helvum`**, or **`Carla`**. Seamlessly patch physical guitar inputs, desktop browsers, media players, software synthesizers, or DAW tracks into `NAM-Audio-Pipe-input` for instant live processing and re-amping.
+- **Default-Sink Auto-Connect & Dual-Stream Isolation**: `NAM-Audio-Pipe-playback` delegates default hardware output selection to PipeWire/WirePlumber (`AUTOCONNECT`), while the isolated `DspBridge` separation between `Audio/Sink` capture and `Stream/Output/Audio` playback prevents `monitor_*` dry leakage and acoustic feedback loops.
+- **Visual Patchbay Support**: Nodes are clearly labelled and easily connected using visual patchbays such as **`qpwgraph`**, **`Helvum`**, or **`Carla`**. Seamlessly patch physical guitar inputs, desktop browsers, media players, software synthesizers, or DAW tracks into `NAM-Audio-Pipe Input` (`NAM-Audio-Pipe-input`) for instant live processing and re-amping (remembering to disconnect the source's direct speaker link and leave `monitor_FL/FR` unconnected).
 
 ---
 

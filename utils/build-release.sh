@@ -875,8 +875,9 @@ if [ -n "$FLATPAK_PATH" ]; then RCPT_ARGS+=(--flatpak-path "$FLATPAK_PATH"); fi
 if [ ${#GAPS[@]} -gt 0 ]; then RCPT_ARGS+=(--gaps "$(IFS=,; echo "${GAPS[*]}")"); fi
 if [ "$DO_STRICT" = 1 ]; then RCPT_ARGS+=(--strict); fi
 if ! "$RECEIPT_BIN" build-receipt "${RCPT_ARGS[@]}" 2>&1 | tee "$RECEIPT_LOG"; then
+    rc=${PIPESTATUS[0]}
     rm -f "$BUILD_RECEIPT"
-    fail_phase build_receipt "${PIPESTATUS[0]}" "$RECEIPT_LOG"
+    fail_phase build_receipt "$rc" "$RECEIPT_LOG"
     finish
     exit 1
 fi
