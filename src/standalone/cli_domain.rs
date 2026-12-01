@@ -331,9 +331,10 @@ pub fn render_help() -> String {
         &mut out,
         "      --ir-level-policy <MODE>",
         &[
-            "Cab-sim IR gain policy: 'peak-normalized', 'preserved' (1:1 WAV),",
-            "or 'legacy-nam-plugin' (10^(-18/20) * 48000/fs)",
-            "[default: peak-normalized]",
+            "Cab-sim IR gain policy: 'loudness-normalized' (K-weighted LUFS),",
+            "'rms' (flat RMS), 'peak-normalized', 'preserved' (1:1 WAV), or",
+            "'legacy-nam-plugin' (10^(-18/20) * 48000/fs)",
+            "[default: loudness-normalized]",
         ],
     );
 
@@ -366,6 +367,19 @@ pub fn render_help() -> String {
     );
     write_help_option(
         &mut out,
+        "      --dc-blocker <on|off>",
+        &["Post-IR 5 Hz DC blocker (f64 TDF-II).", "[default: on]"],
+    );
+    write_help_option(
+        &mut out,
+        "      --strict-calibration",
+        &[
+            "Fail with exit code 3 when requested calibration metadata is",
+            "missing (default: warn and fall back to unity)",
+        ],
+    );
+    write_help_option(
+        &mut out,
         "      --output-mode <MODE>",
         &[
             "Model output level mode: 'raw', 'normalized' (-18 LUFS), or",
@@ -376,9 +390,10 @@ pub fn render_help() -> String {
         &mut out,
         "      --output-limit <MODE>",
         &[
-            "Hardware playback limit: 'off' or 'clamp' (hard [-1.0, 1.0];",
-            "not a dynamic limiter; --record WAV is never clamped)",
-            "[default: off]",
+            "Hardware playback limit: 'soft-clip' (residual ADAA, zero",
+            "latency), 'true-peak' (4x look-ahead), 'clamp' (hard [-1, 1])",
+            "or 'off'. --record WAV stays raw and is never limited.",
+            "[default: soft-clip]",
         ],
     );
 
@@ -387,7 +402,8 @@ pub fn render_help() -> String {
         &mut out,
         "      --oversample <off|2x|4x>",
         &[
-            "Half-band polyphase oversampling around neural stage",
+            "Half-band polyphase oversampling around the neural stage",
+            "'2x'/'4x' are experimental until SRI: fixed-rate models shift timbre",
             "[default: off]",
         ],
     );
@@ -419,8 +435,9 @@ pub fn render_help() -> String {
         &mut out,
         "      --gate-mode <MODE>",
         &[
-            "Gate topology: 'silence' (block RMS, post-IR, CPU-skipping)",
-            "or 'musical' (quadratic expander, pre-IR) [default: silence]",
+            "Gate topology: 'silence' (EcoSilence, CPU-skipping),",
+            "'musical' (sidechain-HPF expander) or 'legacy' (C++ parity)",
+            "[default: musical]",
         ],
     );
 
@@ -547,9 +564,9 @@ impl GateConfig {
     /// Lowest accepted threshold: `-96.0 dBFS`, matching the gain LUT floor
     /// (`GAIN_MIN_DB` — the PCM-16 quantization noise floor).
     pub const MIN_THRESHOLD_DB: f32 = GAIN_MIN_DB;
-    /// Highest accepted threshold: `-20.0 dBFS` — safety ceiling that prevents
-    /// the gate from chopping soft-picked musical notes.
-    pub const MAX_THRESHOLD_DB: f32 = -20.0;
+    /// Highest accepted threshold: `0.0 dBFS` — allows hot active humbuckers
+    /// to open the gate without chopping their signal.
+    pub const MAX_THRESHOLD_DB: f32 = 0.0;
 
     /// The canonical default: open at [`GateConfig::DEFAULT_OPEN_DB`] with the
     /// standard 10 dB hysteresis (`-80.0 dB` close threshold).
@@ -571,11 +588,13 @@ impl GateConfig {
 /// Noise gate algorithm selector from `--gate-mode`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GateMode {
-    /// Block-RMS hysteresis gate with CPU skip and silence trimming (`--record`).
-    #[default]
+    /// CPU-saving silence gate with fade and `should_skip_inference` (`EcoSilence`).
     Silence,
-    /// Continuous reference-compatible quadratic downward expander (pre-model detector, pre-IR gain).
+    /// Log-domain musical expander with sidechain HPF and linked stereo.
+    #[default]
     Musical,
+    /// Bit-exact reference quadratic expander (legacy parity).
+    Legacy,
 }
 
 impl GateMode {
@@ -585,18 +604,32 @@ impl GateMode {
         match self {
             Self::Silence => "silence",
             Self::Musical => "musical",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    /// Maps the CLI selector to the engine's unified gate personality.
+    #[must_use]
+    pub const fn engine_mode(self) -> neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode {
+        use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
+        match self {
+            Self::Silence => NoiseGateMode::EcoSilence,
+            Self::Musical => NoiseGateMode::ModernMusical,
+            Self::Legacy => NoiseGateMode::LegacyNamPlugin,
         }
     }
 }
 
-/// Parses `--gate-mode <silence|musical>` (`sil` / `mus` shorthands also accepted).
+/// Parses `--gate-mode <silence|musical|legacy>` (`sil` / `mus` / `leg`
+/// shorthands also accepted).
 pub(crate) fn parse_gate_selector(value: &str) -> Result<GateMode, String> {
     let normalized = value.trim().to_ascii_lowercase();
     match normalized.as_str() {
         "silence" | "sil" => Ok(GateMode::Silence),
         "musical" | "mus" => Ok(GateMode::Musical),
+        "legacy" | "leg" => Ok(GateMode::Legacy),
         _ => Err(format!(
-            "Invalid --gate-mode '{}'. Expected 'silence' or 'musical'.",
+            "Invalid --gate-mode '{}'. Expected 'silence', 'musical' or 'legacy'.",
             value
         )),
     }
@@ -640,9 +673,9 @@ pub(crate) fn parse_gate_mode(value: &str) -> Result<GateConfig, String> {
         _ => {
             return Err(format!(
                 "Invalid gate mode: '{trimmed}'. Expected 'on', 'off', 'false', '0', \
-                 or a dBFS threshold in [-{min:.0}, -{max:.0}] (e.g. -60, -45dB).",
-                min = GateConfig::MIN_THRESHOLD_DB.abs(),
-                max = GateConfig::MAX_THRESHOLD_DB.abs(),
+                 or a dBFS threshold in [{min:.0}, {max:.0}] (e.g. -60, -45dB).",
+                min = GateConfig::MIN_THRESHOLD_DB,
+                max = GateConfig::MAX_THRESHOLD_DB,
             ));
         }
     };
@@ -674,107 +707,43 @@ pub(crate) fn parse_gate_mode(value: &str) -> Result<GateConfig, String> {
 }
 
 /// Level policy applied to a cabinet impulse response before convolution.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum IrLevelPolicy {
-    /// Normalize the IR kernel so its absolute peak is 1.0 (0 dBFS).
-    #[default]
-    PeakNormalized,
-    /// Preserve the original WAV amplitude (1:1 gain, no peak normalization).
-    Preserved,
-    /// Apply the legacy C++ NeuralAmpModelerPlugin level scaling:
-    /// `10^(-18/20) * (48000 / target_rate)` on the unnormalized IR.
-    /// Preserves Rust polyphase sinc resampling and full IR length.
-    LegacyNamPlugin,
-}
-
-impl IrLevelPolicy {
-    /// Stable CLI/log identifier.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::PeakNormalized => "peak-normalized",
-            Self::Preserved => "preserved",
-            Self::LegacyNamPlugin => "legacy-nam-plugin",
-        }
-    }
-}
+///
+/// Re-exported from the engine so the standalone and the plugin share the
+/// exact same continuous K-weighted loudness, RMS, preserved and legacy
+/// policies.
+pub use neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy;
 
 /// Parses `--ir-level-policy <MODE>`.
 pub fn parse_ir_level_policy(val: &str) -> Result<IrLevelPolicy, String> {
     match val.to_ascii_lowercase().as_str() {
+        "loudness" | "loudness-normalized" | "lufs" | "default" => {
+            Ok(IrLevelPolicy::LoudnessNormalized)
+        }
+        "rms" | "rms-normalized" => Ok(IrLevelPolicy::RmsNormalized),
         "peak-normalized" | "peak" => Ok(IrLevelPolicy::PeakNormalized),
         "preserved" | "raw" | "unity" => Ok(IrLevelPolicy::Preserved),
         "legacy-nam-plugin" | "legacy" => Ok(IrLevelPolicy::LegacyNamPlugin),
         _ => Err(format!(
-            "Invalid --ir-level-policy: '{val}'. Use peak-normalized, preserved, or legacy-nam-plugin."
+            "Invalid --ir-level-policy: '{val}'. Use loudness-normalized, rms, peak-normalized, preserved, or legacy-nam-plugin."
         )),
     }
 }
 
-/// Optional hardware playback output limit policy.
+/// Hardware playback output limit policy.
 ///
-/// Explicitly distinguishes a stateless hard clamp from a dynamic limiter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum OutputLimitPolicy {
-    /// No output limiting (default): playback delivers raw f32 samples.
-    #[default]
-    Off,
-    /// Hard clamp playback samples to `[-1.0, 1.0]` (maps `NaN` to `0.0`).
-    /// This is a stateless hard clip, NOT a dynamic limiter; float WAV
-    /// recording (`--record`) is never clamped.
-    Clamp,
-}
-
-impl OutputLimitPolicy {
-    /// Stable CLI/log identifier.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Off => "off",
-            Self::Clamp => "clamp",
-        }
-    }
-}
+/// Re-exported from the engine: `Off`, `Clamp`, residual-ADAA `SoftClip`
+/// (default) and 4× look-ahead `TruePeak`.
+pub use neural_amp_modeler_rs::dsp::limiter::OutputLimitPolicy;
 
 /// Parses `--output-limit <MODE>`.
 pub fn parse_output_limit(val: &str) -> Result<OutputLimitPolicy, String> {
     match val.to_ascii_lowercase().as_str() {
         "off" | "none" => Ok(OutputLimitPolicy::Off),
         "clamp" | "hard-clamp" => Ok(OutputLimitPolicy::Clamp),
+        "soft-clip" | "softclip" | "soft" | "default" => Ok(OutputLimitPolicy::SoftClip),
+        "true-peak" | "truepeak" | "tp" => Ok(OutputLimitPolicy::TruePeak),
         _ => Err(format!(
-            "Invalid --output-limit: '{val}'. Use off or clamp."
+            "Invalid --output-limit: '{val}'. Use soft-clip, true-peak, clamp, or off."
         )),
-    }
-}
-
-/// Applies `policy` in-place to `samples` at `target_rate` Hz.
-///
-/// Returns the scalar gain factor applied (1.0 when unchanged or silent).
-pub fn apply_ir_level_policy(samples: &mut [f32], policy: IrLevelPolicy, target_rate: u32) -> f32 {
-    match policy {
-        IrLevelPolicy::PeakNormalized => {
-            let peak =
-                samples.iter().fold(
-                    0.0f32,
-                    |acc, &s| {
-                        if s.is_finite() { acc.max(s.abs()) } else { acc }
-                    },
-                );
-            if peak <= 0.0 || (peak - 1.0).abs() < f32::EPSILON {
-                return 1.0;
-            }
-            let gain = 1.0 / peak;
-            for s in samples.iter_mut() {
-                *s *= gain;
-            }
-            gain
-        }
-        IrLevelPolicy::Preserved => 1.0,
-        IrLevelPolicy::LegacyNamPlugin => {
-            let rate = f64::from(target_rate.max(1));
-            let gain = (10.0_f64.powf(-18.0 / 20.0) * (48_000.0 / rate)) as f32;
-            for s in samples.iter_mut() {
-                *s *= gain;
-            }
-            gain
-        }
     }
 }

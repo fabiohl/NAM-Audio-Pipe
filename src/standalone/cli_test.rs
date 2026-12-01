@@ -276,13 +276,16 @@ fn gate_numeric_thresholds_derive_schmitt_hysteresis() {
     // Domain edges remain valid (open == close at the very floor is allowed).
     assert!(parse_gate_mode("-20").is_ok());
     assert!(parse_gate_mode("-96").is_ok());
+    // Upper domain tail: hot pickups may request thresholds up to 0 dBFS.
+    assert!(parse_gate_mode("-10").is_ok());
+    assert!(parse_gate_mode("-5").is_ok());
 }
 
 #[test]
 fn gate_out_of_range_and_malformed_values_are_rejected() {
-    // Below the LUT floor and above the -20 dB safety ceiling (both as typed
-    // negatives and as auto-normalized positives).
-    for bad in ["-120", "-100", "-10", "-5", "10", "15"] {
+    // Below the LUT floor; positive values auto-normalize and a huge positive
+    // magnitude still lands below the floor.
+    for bad in ["-120", "-100", "-97", "1e9"] {
         let err = parse_gate_mode(bad).expect_err(&format!("'{bad}' must be rejected"));
         assert!(
             err.contains("Invalid gate mode") && err.contains("out of the accepted range"),
@@ -786,13 +789,15 @@ fn test_parse_gate_mode_selector_values() {
     assert_eq!(parse_gate_selector("SIL").unwrap(), GateMode::Silence);
     assert_eq!(parse_gate_selector("musical").unwrap(), GateMode::Musical);
     assert_eq!(parse_gate_selector("Mus").unwrap(), GateMode::Musical);
+    assert_eq!(parse_gate_selector("legacy").unwrap(), GateMode::Legacy);
+    assert_eq!(parse_gate_selector("LEG").unwrap(), GateMode::Legacy);
     assert!(parse_gate_selector("exp").is_err());
 }
 
 #[test]
 fn test_parse_args_gate_mode_flag() {
     let def = parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "-b", "256"]));
-    assert_eq!(def.gate_mode, GateMode::Silence);
+    assert_eq!(def.gate_mode, GateMode::Musical);
 
     let mus = parse_args_from(lexopt::Parser::from_iter([
         "nam-audio-pipe",

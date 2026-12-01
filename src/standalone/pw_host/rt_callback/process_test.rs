@@ -2081,7 +2081,7 @@ fn prologue_outcome_accessors() {
 #[test]
 fn test_silence_gate_closed_drains_neural_cabinet_tail() {
     use crate::standalone::cabinet::{CabAssetKind, build_cab_nam_slot};
-    use crate::standalone::cli::{GateConfig, GateMode};
+    use crate::standalone::cli::GateConfig;
     use neural_amp_modeler_rs::SystemSnapshot;
     use neural_amp_modeler_rs::common::spsc::{RT_STATUS_IS_SILENT, RtStatusFlags};
     use neural_amp_modeler_rs::dsp::oversample::OversampleFactor;
@@ -2168,8 +2168,12 @@ fn test_silence_gate_closed_drains_neural_cabinet_tail() {
             bufs,
             48_000,
             state.user_input_gain_mult,
-            GateMode::Silence,
-            &mut state.musical_gate,
+            &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, 48_000.0, 20.0),
+            &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, 48_000.0, 20.0),
+            &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, 48_000.0, 20.0),
+            &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, 48_000.0, 20.0),
+            &mut state.gate,
+            &mut state.dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
         )

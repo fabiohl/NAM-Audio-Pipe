@@ -163,6 +163,10 @@ pub fn setup_playback_stream<'c>(
 
     let mut last_bridge_gen: u64 = 0;
     let mut pb_callback_count: u32 = 0;
+    // Engine output limiter lives on the playback thread only; recording is
+    // tapped upstream in the capture stream, so `--record` stays raw.
+    let mut output_limiter =
+        neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(48_000, output_limit);
 
     let rt_status_for_params = rt_status_playback.clone();
     let backend_for_state = backend_status.clone();
@@ -222,7 +226,7 @@ pub fn setup_playback_stream<'c>(
                         &rt_status_playback,
                         &stream_status_playback,
                         pb_callback_count,
-                        output_limit,
+                        &mut output_limiter,
                     );
                 }),
             );

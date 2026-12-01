@@ -144,6 +144,7 @@ fn startup_validation_rejects_missing_explicit_metadata_and_warns_on_implicit_no
         &sys,
         CalibrationConfig::default(),
         false,
+        false,
         &mut ch.param_producer,
     );
     assert!(
@@ -164,44 +165,53 @@ fn startup_validation_rejects_missing_explicit_metadata_and_warns_on_implicit_no
         _ => panic!("unexpected ParamPayload (expected LoadModel)"),
     }
 
-    // 2. Explicit --output-mode normalized lacking loudness -> fatal error
-    let mut ch2 = setup_communication_channels().unwrap();
-    let err_norm = try_load_initial_model(
-        Some(&no_meta_path),
-        &sys,
-        CalibrationConfig::default(),
-        true,
-        &mut ch2.param_producer,
-    );
-    assert!(err_norm.is_err());
+    // 2–4. Explicit requests lacking metadata are resilient by default and
+    // fatal only under `--strict-calibration`.
+    for (idx, config, explicit) in [
+        (2, CalibrationConfig::default(), true),
+        (
+            3,
+            CalibrationConfig {
+                calibrate_input: true,
+                ..CalibrationConfig::default()
+            },
+            false,
+        ),
+        (
+            4,
+            CalibrationConfig {
+                output_mode: OutputMode::Calibrated,
+                ..CalibrationConfig::default()
+            },
+            true,
+        ),
+    ] {
+        let mut channels = setup_communication_channels().unwrap();
+        let resilient = try_load_initial_model(
+            Some(&no_meta_path),
+            &sys,
+            config,
+            explicit,
+            false,
+            &mut channels.param_producer,
+        );
+        assert!(
+            resilient.is_ok(),
+            "case {idx}: missing metadata must not block audio by default: {:?}",
+            resilient.err()
+        );
 
-    // 3. Explicit --calibrate-input on lacking input_level_dbu -> fatal error
-    let mut ch3 = setup_communication_channels().unwrap();
-    let err_cal_in = try_load_initial_model(
-        Some(&no_meta_path),
-        &sys,
-        CalibrationConfig {
-            calibrate_input: true,
-            ..CalibrationConfig::default()
-        },
-        false,
-        &mut ch3.param_producer,
-    );
-    assert!(err_cal_in.is_err());
-
-    // 4. Explicit --output-mode calibrated lacking output_level_dbu -> fatal error
-    let mut ch4 = setup_communication_channels().unwrap();
-    let err_cal_out = try_load_initial_model(
-        Some(&no_meta_path),
-        &sys,
-        CalibrationConfig {
-            output_mode: OutputMode::Calibrated,
-            ..CalibrationConfig::default()
-        },
-        true,
-        &mut ch4.param_producer,
-    );
-    assert!(err_cal_out.is_err());
+        let mut strict_channels = setup_communication_channels().unwrap();
+        let strict = try_load_initial_model(
+            Some(&no_meta_path),
+            &sys,
+            config,
+            explicit,
+            true,
+            &mut strict_channels.param_producer,
+        );
+        assert!(strict.is_err(), "case {idx}: strict mode must fail");
+    }
 
     // 5. Explicit --output-mode raw lacking metadata -> succeeds with (1.0, 1.0)
     let mut ch5 = setup_communication_channels().unwrap();
@@ -213,6 +223,7 @@ fn startup_validation_rejects_missing_explicit_metadata_and_warns_on_implicit_no
             ..CalibrationConfig::default()
         },
         true,
+        false,
         &mut ch5.param_producer,
     );
     assert!(raw_ok.is_ok());
@@ -250,7 +261,7 @@ fn pipe_oracle_parity_across_modes_namb_and_saturation() {
         },
     ] {
         let produced = drive_harness(&model, cal, GateConfig::Off, None, &stim);
-        let resolved = resolve_model_calibration(meta, cal, true).unwrap();
+        let resolved = resolve_model_calibration(meta, cal, true, false).unwrap();
         let expected =
             oracle_calibrated_f32(&model, &stim, resolved.input_mult, resolved.output_mult);
         let esr = compute_esr(&expected[BLOCK * 8..], &produced[BLOCK * 8..]);

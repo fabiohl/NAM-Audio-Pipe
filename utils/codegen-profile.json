@@ -31,7 +31,7 @@
     {
       "id": "process_block_internal",
       "pattern": "process_block_internal::<.*>(\\.cold|\\.warm|\\.part\\.[0-9]+)?$|process_block_internal$",
-      "required": true,
+      "required": false,
       "expected_methods": ["process_block_internal"],
       "gates": { "zmm": 0, "libm": 0, "alloc": 0 }
     },

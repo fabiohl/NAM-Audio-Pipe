@@ -7,37 +7,15 @@ use super::super::rt_callback::{handle_spa_pair_fail_closed, stamp_chunk};
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
 use pipewire as pw;
 
-/// Stateless hard-clamp for hardware playback (`[-1.0, 1.0]`, `NaN -> 0.0`).
-#[inline(always)]
-fn hard_clamp_playback_sample(s: f32) -> f32 {
-    if s.is_nan() { 0.0 } else { s.clamp(-1.0, 1.0) }
-}
-
-/// Copies `src` to `dst`, applying `output_limit` (`Off` = raw memcpy, `Clamp` = hard clamp to `[-1.0, 1.0]`).
+/// Copies `src` to `dst` (raw f32) without any limiting.
 ///
 /// # Safety
 /// `src` and `dst` must be valid, disjoint, non-overlapping buffers of at least `n_out` `f32` elements.
 #[inline(always)]
-unsafe fn copy_playback_channel(
-    src: *const f32,
-    dst: &mut [f32],
-    n_out: usize,
-    output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
-) {
-    match output_limit {
-        crate::standalone::cli_domain::OutputLimitPolicy::Off => {
-            // SAFETY: caller guarantees `src` and `dst` are valid, disjoint, non-overlapping of length `n_out`.
-            unsafe {
-                core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n_out);
-            }
-        }
-        crate::standalone::cli_domain::OutputLimitPolicy::Clamp => {
-            // SAFETY: caller guarantees `src` is valid for `n_out` reads and disjoint from `dst`.
-            let src_slice = unsafe { std::slice::from_raw_parts(src, n_out) };
-            for (d, &s) in dst.iter_mut().zip(src_slice.iter()) {
-                *d = hard_clamp_playback_sample(s);
-            }
-        }
+unsafe fn copy_playback_channel(src: *const f32, dst: &mut [f32], n_out: usize) {
+    // SAFETY: caller guarantees `src` and `dst` are valid, disjoint, non-overlapping of length `n_out`.
+    unsafe {
+        core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), n_out);
     }
 }
 
@@ -85,7 +63,10 @@ pub unsafe fn deliver_playback_pair_fail_closed(
             src_r,
             n_bytes,
             rt_status,
-            crate::standalone::cli_domain::OutputLimitPolicy::Off,
+            &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+                48_000,
+                neural_amp_modeler_rs::dsp::limiter::OutputLimitPolicy::Off,
+            ),
         )
     }
 }
@@ -113,7 +94,7 @@ pub unsafe fn deliver_playback_pair_fail_closed_with_limit(
     src_r: *const f32,
     n_bytes: usize,
     rt_status: &RtStatusFlags,
-    output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
+    output_limiter: &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter,
 ) -> Option<usize> {
     let (_n_bytes, n_out) = match handle_spa_pair_fail_closed(
         ptr_l, max_l, chunk_l, 0, n_bytes, ptr_r, max_r, chunk_r, 0, n_bytes, rt_status,
@@ -131,15 +112,20 @@ pub unsafe fn deliver_playback_pair_fail_closed_with_limit(
     let out_l = unsafe { std::slice::from_raw_parts_mut(ptr_l as *mut f32, n_out) };
     // SAFETY: `src_l` and `out_l` are valid, disjoint non-overlapping buffers of length `n_out`.
     unsafe {
-        copy_playback_channel(src_l, out_l, n_out, output_limit);
+        copy_playback_channel(src_l, out_l, n_out);
     }
     // SAFETY: `check_spa_buffer_pair` proved alignment, bounds, frame
     // symmetry and strict pointer disjunction, so `out_r` is well-formed.
     let out_r = unsafe { std::slice::from_raw_parts_mut(ptr_r as *mut f32, n_out) };
     // SAFETY: `src_r` and `out_r` are valid, disjoint non-overlapping buffers of length `n_out`.
     unsafe {
-        copy_playback_channel(src_r, out_r, n_out, output_limit);
+        copy_playback_channel(src_r, out_r, n_out);
     }
+
+    // Hardware playback limiting is applied here, after the recording tap:
+    // `--record` float WAV stays raw while the DAC receives the chosen safety
+    // policy. Linked stereo keeps the true-peak detector coherent across L/R.
+    output_limiter.process_block_stereo(&mut out_l[..n_out], &mut out_r[..n_out]);
 
     // Informs the hardware exactly how much sound was delivered this time.
     // SAFETY: both chunk pointers were validated non-null above; the chunk

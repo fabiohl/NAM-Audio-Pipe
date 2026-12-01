@@ -43,8 +43,12 @@ pub(crate) struct RtDspParts<'a> {
     pub stream_resample: &'a mut StreamingResampleBuffer,
     pub current_host_rate: u32,
     pub user_input_gain_mult: f32,
-    pub gate_mode: crate::standalone::cli::GateMode,
-    pub musical_gate: &'a mut crate::dsp::musical_gate::MusicalNoiseGate,
+    pub smoother_input_gain: &'a mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    pub smoother_output_gain: &'a mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    pub smoother_cal_in: &'a mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    pub smoother_cal_out: &'a mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    pub gate: &'a mut neural_amp_modeler_rs::dsp::noise_gate::UnifiedNoiseGate,
+    pub dc_blocker: &'a mut neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker,
     pub frame_count: &'a mut u32,
     pub rt_status: &'a RtStatusFlags,
     pub recording_meta_sent: &'a mut bool,
@@ -87,8 +91,12 @@ pub(crate) fn assemble_rt_dsp<'a>(
         process_mono,
         adaptive_compute,
         user_input_gain_mult,
-        gate_mode,
-        musical_gate,
+        smoother_input_gain,
+        smoother_output_gain,
+        smoother_cal_in,
+        smoother_cal_out,
+        gate,
+        dc_blocker,
         tail_hysteresis,
         tail_draining,
         frame_count,
@@ -102,12 +110,10 @@ pub(crate) fn assemble_rt_dsp<'a>(
     let nam_slot = active_cab_nam
         .as_mut()
         .filter(|slot| slot.host_rate == current_host_rate);
-    let (threshold_open_sq, threshold_close_sq) =
-        if gate_mode == crate::standalone::cli::GateMode::Musical {
-            (0.0, 0.0)
-        } else {
-            (threshold_open_sq, threshold_close_sq)
-        };
+    // Every topology is now evaluated by the unified engine gate; the legacy
+    // block-hysteresis path stays permanently open so it cannot pre-empt it.
+    let _ = (threshold_open_sq, threshold_close_sq);
+    let (threshold_open_sq, threshold_close_sq) = (0.0f32, 0.0f32);
 
     RtDspParts {
         context: DspPipelineContext {
@@ -151,8 +157,12 @@ pub(crate) fn assemble_rt_dsp<'a>(
         stream_resample: stream,
         current_host_rate,
         user_input_gain_mult,
-        gate_mode,
-        musical_gate,
+        smoother_input_gain,
+        smoother_output_gain,
+        smoother_cal_in,
+        smoother_cal_out,
+        gate,
+        dc_blocker,
         frame_count,
         rt_status,
         recording_meta_sent,
@@ -177,8 +187,12 @@ pub fn process_dsp_buffer(
         stream_resample,
         current_host_rate,
         user_input_gain_mult,
-        gate_mode,
-        musical_gate,
+        smoother_input_gain,
+        smoother_output_gain,
+        smoother_cal_in,
+        smoother_cal_out,
+        gate,
+        dc_blocker,
         frame_count,
         rt_status: rt_status_for_process,
         recording_meta_sent,
@@ -353,8 +367,12 @@ pub fn process_dsp_buffer(
             },
             current_host_rate,
             user_input_gain_mult,
-            gate_mode,
-            musical_gate,
+            smoother_input_gain,
+            smoother_output_gain,
+            smoother_cal_in,
+            smoother_cal_out,
+            gate,
+            dc_blocker,
             cab,
             t_cap_start,
         );

@@ -21,6 +21,7 @@ fn test_load_initial_model_none() {
         &sys,
         crate::standalone::calibration::CalibrationConfig::default(),
         false,
+        false,
         &mut channels.param_producer,
     );
     assert!(result.full_wavenet_model_l.is_none());

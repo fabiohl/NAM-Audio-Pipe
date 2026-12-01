@@ -35,6 +35,7 @@ pub(crate) fn run_control_housekeeping(
     nam_cab_source: Option<&(Vec<u8>, crate::standalone::cabinet::CabAssetKind, String)>,
     cab_nam_producer: Option<&mut Producer<crate::standalone::cabinet::PipeCabNamPayload>>,
     ir_raw_samples: Option<&[f32]>,
+    ir_raw_samples_r: Option<&[f32]>,
     ir_source_rate: u32,
     ir_level_policy: crate::standalone::cli_domain::IrLevelPolicy,
     cabsim_producer: &mut Producer<Box<neural_amp_modeler_rs::common::spsc::CabSimSwapPayload>>,
@@ -95,6 +96,7 @@ pub(crate) fn run_control_housekeeping(
         let _ = handlers::handle_cabsim_rebuild(
             rt_status,
             ir_raw_samples,
+            ir_raw_samples_r,
             ir_source_rate,
             ir_level_policy,
             sys,

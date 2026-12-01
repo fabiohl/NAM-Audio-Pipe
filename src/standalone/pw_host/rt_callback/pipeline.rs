@@ -20,9 +20,10 @@ pub(crate) struct PipelineResult {
     pub silence_frames: usize,
 }
 
-/// Executes the active capture DSP pipeline under either [`GateMode::Silence`] (legacy
-/// block-RMS hysteresis with CPU skip and post-IR fade) or [`GateMode::Musical`]
-/// (continuous reference-compatible quadratic expander with pre-model detector and pre-IR gain).
+/// Executes the active capture DSP pipeline with the engine's unified noise gate
+/// (EcoSilence CPU skip, ModernMusical log-domain expander or LegacyNamPlugin
+/// reference parity). The detector observes `user_input_gain`-scaled input and
+/// attenuation is applied post-model / pre-cabinet for every topology.
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -36,14 +37,19 @@ pub(crate) fn run_capture_dsp_pipeline(
     stream_resample: &mut StreamingResampleBuffer,
     bufs: StreamingDspBuffers<'_>,
     current_host_rate: u32,
-    user_input_gain_mult: f32,
-    gate_mode: crate::standalone::cli::GateMode,
-    musical_gate: &mut crate::dsp::musical_gate::MusicalNoiseGate,
+    _user_input_gain_mult: f32,
+    smoother_input_gain: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_output_gain: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_cal_in: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_cal_out: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    gate: &mut neural_amp_modeler_rs::dsp::noise_gate::UnifiedNoiseGate,
+    dc_blocker: &mut neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker,
     mut cab: PipeCabRuntime<'_>,
     capture_tsc: u64,
 ) -> PipelineResult {
     use neural_amp_modeler_rs::dsp::gate::GateState;
     use neural_amp_modeler_rs::dsp::gate_flags::report_gate_flags;
+    use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
     use neural_amp_modeler_rs::dsp::pipeline::{
         MAX_RESAMP_BUF, apply_input_stage, apply_output_stage, run_inference_streaming,
         write_bridge_stamped,
@@ -55,7 +61,7 @@ pub(crate) fn run_capture_dsp_pipeline(
         .min(MAX_RESAMP_BUF);
     if n != n_samples || bufs.resamp_out_l.len() < n || bufs.resamp_out_r.len() < n {
         ctx.rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
-        if gate_mode == crate::standalone::cli::GateMode::Musical {
+        if gate.mode() == NoiseGateMode::ModernMusical {
             ctx.rt_status.clear_flag(RT_STATUS_IS_SILENT);
         } else {
             let safe_l = bufs.resamp_out_l.len().min(n);
@@ -77,25 +83,42 @@ pub(crate) fn run_capture_dsp_pipeline(
         return PipelineResult::default();
     }
 
-    if gate_mode == crate::standalone::cli::GateMode::Musical {
-        musical_gate.ensure_sample_rate(current_host_rate);
-        // Musical Gate Detector: post user input gain, pre model input calibration (`cal_in`).
-        // Keep both channels updated continuously across mono <-> stereo transitions.
-        musical_gate.process_trigger_scaled(
-            samples_l,
-            samples_r,
-            n,
-            false,
-            user_input_gain_mult as f64,
-        );
+    let is_eco = gate.mode() == NoiseGateMode::EcoSilence;
+    gate.ensure_sample_rate(current_host_rate);
+
+    // Smoothed input trim first, so the gate detector sees the exact
+    // post-trim / pre-calibration signal (the threshold is defined there).
+    for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter_mut()) {
+        let gain = smoother_input_gain.tick();
+        *l *= gain;
+        *r *= gain;
     }
+    // Detector: post user input gain, pre model input calibration (`cal_in`).
+    gate.process_trigger(samples_l, samples_r, n, false, 1.0);
+    // Model input calibration is applied after detection, also per sample, so
+    // model swaps never click and calibration cannot move the gate threshold.
+    for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter_mut()) {
+        let gain = smoother_cal_in.tick();
+        *l *= gain;
+        *r *= gain;
+    }
+    ctx.input_gain_mult = 1.0;
 
     // Take `conv_pair` upfront so `ctx` can be borrowed freely by Stages 1-2.
     let mut wav_pair = ctx.conv_pair.take();
 
     // Stage 1: Sanitize, input gain (+ model `cal_in`), mono hysteresis, denormal dither.
-    let gate_state = apply_input_stage(samples_l, samples_r, n, &mut ctx);
-    if gate_mode == crate::standalone::cli::GateMode::Silence {
+    // The legacy `DynamicHysteresis` thresholds are zeroed by the RT assembler, so
+    // this stage only applies gain/mono detection; the unified gate owns gating.
+    let _ = apply_input_stage(samples_l, samples_r, n, &mut ctx);
+    if is_eco {
+        let gate_state = if gate.should_skip_inference() {
+            GateState::Closed
+        } else if gate.is_attenuating(false) {
+            GateState::FadingOut
+        } else {
+            GateState::Open
+        };
         report_gate_flags(ctx.rt_status, gate_state);
         if gate_state == GateState::Closed {
             stream_resample.reset();
@@ -201,15 +224,13 @@ pub(crate) fn run_capture_dsp_pipeline(
         bufs.crossfade_scratch_r,
     );
 
-    if gate_mode == crate::standalone::cli::GateMode::Musical {
-        // Musical Gate Gain: applied post-model, pre-cabinet so cabinet tails ring naturally.
-        musical_gate.apply_gain(
-            bufs.resamp_out_l,
-            bufs.resamp_out_r,
-            n_pw,
-            *ctx.process_mono,
-        );
-    }
+    // Unified gate gain: post-model, pre-cabinet so cabinet tails ring naturally.
+    gate.apply_gain(
+        bufs.resamp_out_l,
+        bufs.resamp_out_r,
+        n_pw,
+        *ctx.process_mono,
+    );
 
     // Stage 3: Exclusive Cabinet slot (WAV UPOLS or 1-in/1-out NAM/NAMB) + constant-latency bypass.
     cab.bypass_state.process_stage(
@@ -227,6 +248,28 @@ pub(crate) fn run_capture_dsp_pipeline(
         *ctx.process_mono,
         ctx.rt_status,
     );
+
+    // Post-IR DC blocker: removes speaker/room DC before the output trim so the
+    // limiter and meters observe a centered signal. `f64` TDF-II, 5 Hz.
+    if *ctx.process_mono {
+        dc_blocker.process_mono(&mut bufs.resamp_out_l[..n_pw]);
+    } else {
+        dc_blocker.process_stereo(
+            &mut bufs.resamp_out_l[..n_pw],
+            &mut bufs.resamp_out_r[..n_pw],
+        );
+    }
+
+    // Smoothed output trim and output calibration, ramped per sample.
+    for (l, r) in bufs.resamp_out_l[..n_pw]
+        .iter_mut()
+        .zip(bufs.resamp_out_r[..n_pw].iter_mut())
+    {
+        let gain = smoother_output_gain.tick() * smoother_cal_out.tick();
+        *l *= gain;
+        *r *= gain;
+    }
+    ctx.output_gain_mult = 1.0;
 
     // Stage 4: Output gain, clipping detection, and adaptive compute state.
     apply_output_stage(

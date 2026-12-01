@@ -50,7 +50,7 @@ pub(super) fn create_streams<'c>(
     let latency_str = format!("{}/48000", buffer_size);
     // SAFETY: both PipeWire loops are stopped here, so `state_ptr` is exclusive.
     let initial_latency_samples =
-        unsafe { snapshot_and_publish_initial_latencies(state_ptr, backend_status) };
+        unsafe { snapshot_and_publish_initial_latencies(state_ptr, backend_status, output_limit) };
     let playback_trigger = Arc::new(PlaybackTriggerSlot::new());
 
     let (cs, cl) = capture::setup_capture_stream(

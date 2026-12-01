@@ -76,6 +76,8 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
         <p>NAM-Audio-Pipe 1.3.0:</p>
         <ul>
           <li>Updated to NeuralAmpModeler-rs 4.1.0.</li>
+          <li>Per-sample gain/calibration smoothing, 5 Hz DC blocker, loudness/RMS IR policies with stereo WAV support and playback-only soft-clip/true-peak limiting while recording stays raw.</li>
+          <li>Musical gate by default, resilient calibration with --strict-calibration (exit 3) and a resolved signal-chain banner.</li>
         </ul>
       </description>
     </release>

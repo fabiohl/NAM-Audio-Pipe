@@ -56,9 +56,13 @@ pub struct PipewireHostConfig {
     pub sys: SystemSnapshot,
     /// Raw IR samples for adaptive partition rebuild (None if no IR loaded).
     pub ir_raw_samples: Option<Vec<f32>>,
+    /// Original right-channel IR samples when the WAV IR is stereo.
+    pub ir_raw_samples_r: Option<Vec<f32>>,
     /// Sample rate of `ir_raw_samples` (the IR file's native rate). Rebuilds
     /// resample the preserved original IR for the applied host output rate.
     pub ir_source_rate: u32,
+    /// Whether the post-IR 5 Hz DC blocker is inserted (`--dc-blocker`).
+    pub dc_blocker: bool,
     /// Full WaveNet model (L channel) stored for main-thread slimmable rebuild.
     pub full_wavenet_model_l: Option<Box<neural_amp_modeler_rs::models::StaticModel>>,
     /// Full WaveNet model (R channel) stored for main-thread slimmable rebuild.

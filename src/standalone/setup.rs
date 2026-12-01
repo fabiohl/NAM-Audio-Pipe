@@ -14,7 +14,6 @@ use neural_amp_modeler_rs::common::diagnostics::{
 use neural_amp_modeler_rs::common::spsc::{self, ParamPayload, SpscChannels};
 use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
-use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::loader;
 use neural_amp_modeler_rs::models::StaticModel;
@@ -44,6 +43,10 @@ pub struct InitialModelSetup {
     pub has_model_r: bool,
     /// Architecture name string (e.g. "WaveNet", "LSTM", "Linear").
     pub architecture: String,
+    /// Resolved input calibration gain in dB (0.0 when uncalibrated/missing).
+    pub input_cal_db: f32,
+    /// Resolved output calibration/normalization gain in dB.
+    pub output_cal_db: f32,
 }
 
 /// Maps a structured loader failure to an actionable remediation hint.
@@ -104,12 +107,14 @@ pub fn try_load_initial_model(
     sys: &SystemSnapshot,
     calibration: CalibrationConfig,
     output_mode_explicit: bool,
+    strict_calibration: bool,
     producer: &mut Producer<ParamPayload>,
 ) -> Result<InitialModelSetup, String> {
     let mut full_wavenet_model_l = None;
     let mut full_wavenet_model_r = None;
     let mut architecture = String::new();
     let mut has_model_r = false;
+    let mut resolved_cal_db = (0.0f32, 0.0f32);
 
     if let Some(path) = model_path {
         log::info!("{} Loading model...", "📂".cyan());
@@ -122,10 +127,19 @@ pub fn try_load_initial_model(
             input_level_dbu: loaded.input_level_dbu(),
             output_level_dbu: loaded.output_level_dbu(),
         };
-        let resolved_cal = resolve_model_calibration(cal_meta, calibration, output_mode_explicit)?;
+        let resolved_cal = resolve_model_calibration(
+            cal_meta,
+            calibration,
+            output_mode_explicit,
+            strict_calibration,
+        )?;
         if let Some(warn_msg) = &resolved_cal.warning {
             log::warn!("{} {warn_msg}", "⚠️".yellow());
         }
+        resolved_cal_db = (
+            20.0 * f64::from(resolved_cal.input_mult).log10() as f32,
+            20.0 * f64::from(resolved_cal.output_mult).log10() as f32,
+        );
 
         if let Ok(mut name) = ACTIVE_MODEL_NAME.write() {
             *name = path.to_string_lossy().into_owned();
@@ -189,11 +203,14 @@ pub fn try_load_initial_model(
         );
     }
 
+    let (input_cal_db, output_cal_db) = resolved_cal_db;
     Ok(InitialModelSetup {
         full_wavenet_model_l,
         full_wavenet_model_r,
         has_model_r,
         architecture,
+        input_cal_db,
+        output_cal_db,
     })
 }
 
@@ -203,9 +220,17 @@ pub fn load_initial_model(
     sys: &SystemSnapshot,
     calibration: CalibrationConfig,
     output_mode_explicit: bool,
+    strict_calibration: bool,
     producer: &mut Producer<ParamPayload>,
 ) -> InitialModelSetup {
-    match try_load_initial_model(model_path, sys, calibration, output_mode_explicit, producer) {
+    match try_load_initial_model(
+        model_path,
+        sys,
+        calibration,
+        output_mode_explicit,
+        strict_calibration,
+        producer,
+    ) {
         Ok(setup) => setup,
         Err(msg) => exit::exit_runtime_error(
             exit::ExitKind::Model,
@@ -219,8 +244,12 @@ pub fn load_initial_model(
 /// Preserved original cab-sim IR kept for rate-calibrated rebuilds:
 /// the raw samples and the rate they were recorded at.
 pub struct InitialCabSimIr {
-    /// Original (normalized) IR samples at `source_rate`.
+    /// Original left/mono IR samples at `source_rate`.
     pub raw_samples: Vec<f32>,
+    /// Scalar gain (dB) applied by the selected IR level policy.
+    pub policy_gain_db: f32,
+    /// Original right IR samples when the source WAV is stereo.
+    pub raw_samples_r: Option<Vec<f32>>,
     /// Sample rate of `raw_samples` (the IR file's native rate).
     pub source_rate: u32,
 }
@@ -272,26 +301,53 @@ pub fn load_initial_cabsim(
 
     let partition_size = initial_cabsim_partition_size(cabsim_partition);
 
-    match CabSimIr::load(cab_path, 0, false) {
-        Ok(cabsim) => {
-            let source_rate = cabsim.original_rate;
-            let raw_samples = cabsim.samples;
-            let mut kernel_samples = raw_samples.clone();
-            let _ = crate::standalone::cli_domain::apply_ir_level_policy(
-                &mut kernel_samples,
-                ir_level_policy,
-                source_rate,
-            );
-            let build_adapter = || {
-                ConvEngine::new(&kernel_samples, partition_size)
+    match neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr::load_from_path(
+        cab_path,
+        0,
+        neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy::Preserved,
+    ) {
+        Ok(loaded) => {
+            let source_rate = loaded.original_rate;
+            let raw_samples = loaded.samples_l;
+            let raw_samples_r = loaded.samples_r;
+            // Build policy-applied kernels from the preserved raw channels so
+            // later partition/rate rebuilds re-apply the policy exactly once.
+            let mut kernel_l = raw_samples.clone();
+            let mut kernel_r = raw_samples_r.clone();
+            let policy_gain_db = match kernel_r.as_mut() {
+                Some(right) => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy_stereo(
+                    &mut kernel_l,
+                    right,
+                    ir_level_policy,
+                    source_rate,
+                ),
+                None => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy(
+                    &mut kernel_l,
+                    ir_level_policy,
+                    source_rate,
+                ),
+            };
+            let build_adapter = |samples: &[f32]| {
+                ConvEngine::new(samples, partition_size)
                     .map_err(|e| anyhow::anyhow!("Cab-sim engine init: {e}"))
                     .and_then(|engine| {
                         CabSimAdapter::new(Box::new(engine))
                             .map_err(|e| anyhow::anyhow!("Cab-sim adapter init: {e:?}"))
                     })
             };
-            let l = build_adapter()?;
-            let r = build_adapter()?;
+            let l = build_adapter(&kernel_l)?;
+            let r = match kernel_r.as_deref() {
+                Some(right) => build_adapter(right)?,
+                None => build_adapter(&kernel_l)?,
+            };
+            log::info!(
+                "{} IR level policy {} applied: {:+.2} dB ({} channel{})",
+                "🎚️".cyan(),
+                ir_level_policy,
+                policy_gain_db,
+                if raw_samples_r.is_some() { 2 } else { 1 },
+                if raw_samples_r.is_some() { "s" } else { "" },
+            );
             // Publish the exact real latency of the cab-sim stage: the UPOLS
             // partition is causal, so the adapter stays silent for exactly
             // `partition_size` samples (`CabSimAdapter::latency_samples`).
@@ -324,6 +380,8 @@ pub fn load_initial_cabsim(
             ));
             Ok(Some(InitialCabSimIr {
                 raw_samples,
+                raw_samples_r,
+                policy_gain_db,
                 source_rate,
             }))
         }
@@ -381,6 +439,8 @@ pub fn load_initial_cabinet(
                 .ok_or_else(|| anyhow::anyhow!("WAV IR load returned None"))?;
                 Ok(InitialCabSetup::WavIr {
                     raw_samples: ir.raw_samples,
+                    raw_samples_r: ir.raw_samples_r,
+                    policy_gain_db: ir.policy_gain_db,
                     source_rate: ir.source_rate,
                     display_name: display_name.clone(),
                 })

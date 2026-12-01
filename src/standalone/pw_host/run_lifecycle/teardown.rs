@@ -145,6 +145,23 @@ pub(crate) fn finalize_host_shutdown(
             "{}",
             render_session_summary(&summary, color_enabled()).trim_end()
         );
+        let ss = backend_status.stream_status();
+        #[cfg(any(feature = "testing", feature = "heap-audit"))]
+        let peak_str = format!(
+            " peak={}",
+            f32::from_bits(ss.playback_peak_bits.load(Ordering::Relaxed))
+        );
+        #[cfg(not(any(feature = "testing", feature = "heap-audit")))]
+        let peak_str = "";
+        log::info!(
+            "Playback telemetry: quantums={} starvation={} early={} muted={} trigger_err={}{}",
+            ss.playback_quantums.load(Ordering::Relaxed),
+            ss.playback_bridge_starvation.load(Ordering::Relaxed),
+            ss.playback_early_callbacks.load(Ordering::Relaxed),
+            ss.playback_muted_callbacks.load(Ordering::Relaxed),
+            ss.playback_trigger_errors.load(Ordering::Relaxed),
+            peak_str,
+        );
     }
 
     backend_status.mark_terminated();

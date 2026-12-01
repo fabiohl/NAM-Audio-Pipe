@@ -148,6 +148,7 @@ fn t08_1_cli_parsing_banner_and_disambiguation() {
                     bypassed: false,
                 },
                 recording_dir: None,
+                ..Default::default()
             },
             sample_rate: 48_000,
             quantum: 128,
@@ -167,6 +168,7 @@ fn t08_1_cli_parsing_banner_and_disambiguation() {
                     bypassed: true,
                 },
                 recording_dir: None,
+                ..Default::default()
             },
             sample_rate: 48_000,
             quantum: 128,

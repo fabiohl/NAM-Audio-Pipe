@@ -144,13 +144,15 @@ pub fn compute_calibration_multipliers(
 
 /// Validates model metadata against `config` and resolves startup multipliers.
 ///
-/// Explicit calibration/output mode requests missing required model metadata return `Err`,
-/// whereas implicit default `Normalized` missing `loudness` returns a non-fatal warning
-/// and unity `0 dB` (`1.0x`) output gain.
+/// Missing metadata is non-fatal by default: the affected dimension falls
+/// back to unity and a startup warning is emitted, so recordings never stop
+/// because a model omitted optional metadata. `strict` (`--strict-calibration`)
+/// turns those warnings into errors (exit code 3, `ExitKind::Model`).
 pub fn resolve_model_calibration(
     meta: ModelCalibrationMeta,
     config: CalibrationConfig,
     output_mode_explicit: bool,
+    strict: bool,
 ) -> Result<ResolvedCalibration, String> {
     if !meta.has_model {
         return Ok(ResolvedCalibration {
@@ -170,36 +172,49 @@ pub fn resolve_model_calibration(
         ));
     }
 
-    if config.calibrate_input && meta.input_level_dbu.filter(|v| v.is_finite()).is_none() {
+    let missing_input =
+        config.calibrate_input && meta.input_level_dbu.filter(|v| v.is_finite()).is_none();
+    if missing_input && strict {
         return Err(
             "Cannot enable --calibrate-input on: loaded model metadata is missing 'input_level_dbu'."
                 .to_string(),
         );
     }
 
-    let mut warning = None;
+    let mut warning = if missing_input {
+        Some(
+            "Model metadata lacks 'input_level_dbu'; input calibration falls back to 0 dB (1.0x). Pass --strict-calibration to fail instead."
+                .to_string(),
+        )
+    } else {
+        None
+    };
     match config.output_mode {
         OutputMode::Raw => {}
         OutputMode::Calibrated => {
             if meta.output_level_dbu.filter(|v| v.is_finite()).is_none() {
-                return Err(
-                    "Cannot use --output-mode calibrated: loaded model metadata is missing 'output_level_dbu'."
-                        .to_string(),
-                );
+                if strict {
+                    return Err(
+                        "Cannot use --output-mode calibrated: loaded model metadata is missing 'output_level_dbu'."
+                            .to_string(),
+                    );
+                }
+                warning.get_or_insert_with(|| {
+                    "Model metadata lacks 'output_level_dbu'; calibrated output falls back to 0 dB (1.0x). Pass --strict-calibration to fail instead.".to_string()
+                });
             }
         }
         OutputMode::Normalized => {
             if meta.loudness.filter(|v| v.is_finite()).is_none() {
-                if output_mode_explicit {
+                if output_mode_explicit && strict {
                     return Err(
                         "Cannot use --output-mode normalized: loaded model metadata is missing 'loudness'."
                             .to_string(),
                     );
                 }
-                warning = Some(
-                    "Model metadata lacks 'loudness'; falling back to 0 dB (1.0x) output gain in implicit normalized mode."
-                        .to_string(),
-                );
+                warning.get_or_insert_with(|| {
+                    "Model metadata lacks 'loudness'; falling back to 0 dB (1.0x) output gain in normalized mode.".to_string()
+                });
             }
         }
     }
@@ -257,38 +272,34 @@ mod tests {
             output_level_dbu: None,
         };
 
-        let implicit =
-            resolve_model_calibration(no_meta, CalibrationConfig::new_project_default(), false)
-                .expect("implicit normalized without loudness warns and falls back");
+        let implicit = resolve_model_calibration(
+            no_meta,
+            CalibrationConfig::new_project_default(),
+            false,
+            false,
+        )
+        .expect("implicit normalized without loudness warns and falls back");
         assert_eq!((implicit.input_mult, implicit.output_mult), (1.0, 1.0));
         assert!(implicit.warning.is_some());
 
-        assert!(
-            resolve_model_calibration(no_meta, CalibrationConfig::new_project_default(), true)
-                .is_err()
-        );
-        assert!(
-            resolve_model_calibration(
-                no_meta,
-                CalibrationConfig {
-                    calibrate_input: true,
-                    ..CalibrationConfig::new_project_default()
-                },
-                false,
-            )
-            .is_err()
-        );
-        assert!(
-            resolve_model_calibration(
-                no_meta,
-                CalibrationConfig {
-                    output_mode: OutputMode::Calibrated,
-                    ..CalibrationConfig::new_project_default()
-                },
-                true,
-            )
-            .is_err()
-        );
+        // Explicit requests without metadata fall back with a warning by
+        // default; `--strict-calibration` upgrades them to errors (exit 3).
+        for config in [
+            CalibrationConfig {
+                calibrate_input: true,
+                ..CalibrationConfig::new_project_default()
+            },
+            CalibrationConfig {
+                output_mode: OutputMode::Calibrated,
+                ..CalibrationConfig::new_project_default()
+            },
+        ] {
+            let resolved = resolve_model_calibration(no_meta, config, true, false)
+                .expect("resilient default must not block audio on missing metadata");
+            assert_eq!((resolved.input_mult, resolved.output_mult), (1.0, 1.0));
+            assert!(resolved.warning.is_some());
+            assert!(resolve_model_calibration(no_meta, config, true, true).is_err());
+        }
     }
 
     #[test]

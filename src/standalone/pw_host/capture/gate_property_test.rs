@@ -14,7 +14,7 @@
 use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams, GateState};
 use neural_amp_modeler_rs::dsp::oversample::OversampleFactor;
-use neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut;
+use neural_amp_modeler_rs::math::dsp::gain_lut::db_to_linear_fast;
 use proptest::prelude::*;
 
 use super::{CaptureState, GateConfig};
@@ -62,9 +62,8 @@ fn capture_state_init_threshold_configures_db_and_quadratic_thresholds() {
     let config = GateConfig::from_open_db(-60.0);
     let state = CaptureState::init(&sys, OversampleFactor::Off, config);
 
-    let lut = get_gain_lut();
-    let expected_open = lut.db_to_linear(-60.0);
-    let expected_close = lut.db_to_linear(-70.0);
+    let expected_open = db_to_linear_fast(-60.0);
+    let expected_close = db_to_linear_fast(-70.0);
     assert_eq!(state.gate_params.threshold_open_db, -60.0);
     assert_eq!(state.gate_params.threshold_close_db, -70.0);
     assert!(
@@ -121,9 +120,8 @@ proptest! {
                 // Impossible by construction: from_open_db always yields Threshold.
                 GateConfig::Off => unreachable!(),
             };
-        let lut = get_gain_lut();
-        let open_lin = lut.db_to_linear(threshold_open_db);
-        let close_lin = lut.db_to_linear(threshold_close_db);
+        let open_lin = db_to_linear_fast(threshold_open_db);
+        let close_lin = db_to_linear_fast(threshold_close_db);
         let open_sq = open_lin * open_lin;
         let close_sq = close_lin * close_lin;
 

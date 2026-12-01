@@ -38,6 +38,8 @@ struct RecordingSetup {
 
 struct LoadedCabinet {
     ir_raw_samples: Option<Vec<f32>>,
+    ir_raw_samples_r: Option<Vec<f32>>,
+    ir_policy_gain_db: f32,
     ir_source_rate: u32,
     initial_nam_cab: Option<InitialCabSetup>,
     status: CabStatus,
@@ -101,10 +103,14 @@ fn load_cabinet_or_exit(
     ) {
         Ok(Some(InitialCabSetup::WavIr {
             raw_samples,
+            raw_samples_r,
+            policy_gain_db,
             source_rate,
             ..
         })) => LoadedCabinet {
             ir_raw_samples: Some(raw_samples),
+            ir_raw_samples_r: raw_samples_r,
+            ir_policy_gain_db: policy_gain_db,
             ir_source_rate: source_rate,
             initial_nam_cab: None,
             status: CabStatus::Asset {
@@ -114,6 +120,8 @@ fn load_cabinet_or_exit(
         },
         Ok(Some(setup @ InitialCabSetup::Nam { kind, .. })) => LoadedCabinet {
             ir_raw_samples: None,
+            ir_raw_samples_r: None,
+            ir_policy_gain_db: 0.0,
             ir_source_rate: 0,
             initial_nam_cab: Some(setup),
             status: CabStatus::Asset {
@@ -123,6 +131,8 @@ fn load_cabinet_or_exit(
         },
         Ok(None) => LoadedCabinet {
             ir_raw_samples: None,
+            ir_raw_samples_r: None,
+            ir_policy_gain_db: 0.0,
             ir_source_rate: 0,
             initial_nam_cab: None,
             status: if args.cab_path.is_some() {
@@ -155,14 +165,12 @@ fn push_initial_parameters(
 ) {
     if args.input_gain != 0.0 {
         let _ = producer.push(ParamPayload::InputGain(
-            neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut()
-                .db_to_linear(args.input_gain),
+            neural_amp_modeler_rs::math::dsp::gain_lut::db_to_linear_fast(args.input_gain),
         ));
     }
     if args.output_gain != 0.0 {
         let _ = producer.push(ParamPayload::OutputGain(
-            neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut()
-                .db_to_linear(args.output_gain),
+            neural_amp_modeler_rs::math::dsp::gain_lut::db_to_linear_fast(args.output_gain),
         ));
     }
 
@@ -384,6 +392,7 @@ fn main() -> anyhow::Result<()> {
         &sys,
         args.calibration_config(),
         args.output_mode_explicit,
+        args.strict_calibration,
         &mut producer,
     );
 
@@ -405,6 +414,20 @@ fn main() -> anyhow::Result<()> {
         },
         cab: cabinet.status,
         recording_dir: rec.banner_dir,
+        input_gain_db: args.input_gain,
+        output_gain_db: args.output_gain,
+        cal_in_db: model_setup.input_cal_db,
+        cal_out_db: model_setup.output_cal_db,
+        cab_policy_db: cabinet.ir_policy_gain_db,
+        gate_mode: args.gate_mode.as_str(),
+        gate_threshold_db: match args.gate {
+            cli::GateConfig::Off => None,
+            cli::GateConfig::Threshold {
+                threshold_open_db, ..
+            } => Some(threshold_open_db),
+        },
+        ir_policy: args.ir_level_policy.as_str(),
+        output_limit: args.output_limit.as_str(),
     };
     let res = pw_host::run_pipewire_host_with_cabinet(
         channels.param_consumer,
@@ -420,6 +443,7 @@ fn main() -> anyhow::Result<()> {
             cabsim_partition: args.cabsim_partition,
             sys,
             ir_raw_samples: cabinet.ir_raw_samples,
+            ir_raw_samples_r: cabinet.ir_raw_samples_r,
             ir_source_rate: cabinet.ir_source_rate,
             full_wavenet_model_l: model_setup.full_wavenet_model_l,
             full_wavenet_model_r: model_setup.full_wavenet_model_r,
@@ -440,6 +464,7 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or(neural_amp_modeler_rs::math::activations::ActivationPrecision::Standard),
             ir_level_policy: args.ir_level_policy,
             output_limit: args.output_limit,
+            dc_blocker: args.dc_blocker,
         },
         channels.gc_consumer,
         channels.slimmable_consumer,

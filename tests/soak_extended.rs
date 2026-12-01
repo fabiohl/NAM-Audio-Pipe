@@ -109,6 +109,8 @@ fn run_soak_blocks(
     sig_r: &[f32],
 ) -> SoakMetrics {
     let mut metrics = SoakMetrics::default();
+    let mut consecutive_silence = 0usize;
+    let cab_prime_blocks = common::swap::PARTITION / BLOCK;
     let mut validation_pending = false;
     let mut window_needed_retry = false;
     let mut retry_budget = MAX_VALIDATION_ATTEMPTS;
@@ -168,13 +170,20 @@ fn run_soak_blocks(
 
         // Exact-silence accounting: non-zero input, bit-exact zero output on
         // both channels (undue silence is a real integrity failure, not
-        // float-noise).
+        // float-noise). Exempt up to `cab_prime_blocks` consecutive silent
+        // blocks immediately following a CabSim swap (`CabSimAdapter` primes
+        // one `PARTITION` of silence for constant latency).
         if n_pw > 0
             && in_l.iter().any(|&s| s != 0.0)
             && h.out_l().iter().all(|&s| s == 0.0)
             && h.out_r().iter().all(|&s| s == 0.0)
         {
-            metrics.undue_silence += 1;
+            consecutive_silence += 1;
+            if consecutive_silence > cab_prime_blocks {
+                metrics.undue_silence += 1;
+            }
+        } else if n_pw > 0 {
+            consecutive_silence = 0;
         }
     }
 

@@ -12,6 +12,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - Unreleased
+
+### Added [1.3.0]
+
+- **Per-sample gain smoothing:** `ParamSmoother` ramps for input trim, output trim and model input/output calibration, removing clicks on runtime changes and model swaps.
+- **Engine signal conditioning integrated in the RT path:** 5 Hz post-IR `DcBlocker`, stereo-aware `IrLevelPolicy` (new `loudness-normalized` default and `rms`), and playback-only `OutputLimiter` (`soft-clip` default, `true-peak`, `clamp`, `off`). The recording tap remains upstream of the limiter, so `--record` stays raw float.
+- **Stereo WAV cabinet IRs:** left/right channels are resampled and level-policy-calibrated independently.
+- **`--strict-calibration`:** missing requested metadata fails with exit code 3; the default is now a warning plus unity fallback so missing metadata never blocks audio.
+
+### Changed [1.3.0]
+
+- **Scientific defaults:** `--gate-mode musical`, gate threshold `-70 dB`, `--ir-level-policy loudness-normalized`, `--output-limit soft-clip`.
+- **Banner signal chain:** startup banner prints `In … dB → Gate … → Model → Cab (IR: …) → DC 5 Hz → Out … dB → Limit …`.
+- **True-peak latency is published:** `OutputLimiter::latency_samples()` is added to SPA latency/PDC only for `--output-limit true-peak`.
+- **Help text and README** document the new policies, defaults and exit-code behavior.
+
+### Fixed [1.3.0]
+
+- **IR policy parity with the engine:** standalone and plugin now share the same continuous loudness/RMS/peak/preserved/legacy implementations.
+- **Missing calibration metadata no longer terminates startup** in the default configuration.
+
+
 ## [1.2.0] - 2026-11-24
 
 Version 1.2.0 integrates the `NeuralAmpModeler-rs` v4.0.0 core DSP engine, expands cabinet and gate capabilities (`.nam`/`.namb` cabinet slots, WaveNet head support, musical noise gate, input calibration, `--ir-level-policy`, and playback-only `--output-limit`), upgrades the Flatpak runtime to Freedesktop SDK 26.08, modularizes telemetry and host internals, and hardens the release certification and real-time QA pipeline.

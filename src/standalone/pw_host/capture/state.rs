@@ -18,11 +18,14 @@ use neural_amp_modeler_rs::common::params::AdaptiveComputeMode;
 use neural_amp_modeler_rs::common::spsc::{GcItem, GcOverflowBuffer, ParamPayload};
 use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
 use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
+use neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker;
 use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
+use neural_amp_modeler_rs::dsp::noise_gate::UnifiedNoiseGate;
 use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
+use neural_amp_modeler_rs::dsp::smoother::ParamSmoother;
 use neural_amp_modeler_rs::math::dsp::gain_lut;
 use rtrb::{Consumer, Producer};
 use std::sync::Arc;
@@ -81,19 +84,30 @@ pub struct CaptureState {
     pub xfd_scratch_r: Box<[f32; MAX_RESAMP_BUF]>,
     pub user_input_gain_mult: f32,
     pub user_output_gain_mult: f32,
+    /// Smooths the user input gain (20 Hz 1-pole, `f64` accumulator).
+    pub smoother_input_gain: ParamSmoother,
+    /// Smooths the user output gain.
+    pub smoother_output_gain: ParamSmoother,
+    /// Smooths the model input calibration multiplier across model swaps.
+    pub smoother_cal_in: ParamSmoother,
+    /// Smooths the model output calibration multiplier across model swaps.
+    pub smoother_cal_out: ParamSmoother,
     pub model_input_mult_adj: f32,
     pub model_output_mult_adj: f32,
     pub input_gain_mult: f32,
     pub output_gain_mult: f32,
     pub gate_params: GateParams,
     pub gate_mode: crate::standalone::cli::GateMode,
-    pub musical_gate: crate::dsp::musical_gate::MusicalNoiseGate,
+    pub gate_enabled: bool,
+    pub gate: UnifiedNoiseGate,
     pub silence_hysteresis: DynamicHysteresis,
     pub mono_hysteresis: DynamicHysteresis,
     /// Persistent hysteresis for the gate-closed cabinet tail path. Constructed
     /// off-RT and reset when a tail drain begins, so the RT callback never
     /// builds a fresh FSM per quantum.
     pub tail_hysteresis: DynamicHysteresis,
+    /// Post-IR DC blocker (5 Hz, `f64` TDF-II), always inserted.
+    pub dc_blocker: DcBlocker,
     /// Whether the previous quantum was draining the cabinet tail. Used to
     /// reset [`Self::tail_hysteresis`] exactly at the start of the tail.
     pub tail_draining: bool,
@@ -194,9 +208,13 @@ pub(crate) struct CaptureRtView<'a> {
     pub process_mono: &'a mut bool,
     pub adaptive_compute: &'a mut AdaptiveCompute,
     pub user_input_gain_mult: f32,
-    pub gate_mode: crate::standalone::cli::GateMode,
-    pub musical_gate: &'a mut crate::dsp::musical_gate::MusicalNoiseGate,
+    pub smoother_input_gain: &'a mut ParamSmoother,
+    pub smoother_output_gain: &'a mut ParamSmoother,
+    pub smoother_cal_in: &'a mut ParamSmoother,
+    pub smoother_cal_out: &'a mut ParamSmoother,
+    pub gate: &'a mut UnifiedNoiseGate,
     pub tail_hysteresis: &'a mut DynamicHysteresis,
+    pub dc_blocker: &'a mut DcBlocker,
     pub tail_draining: &'a mut bool,
     pub frame_count: &'a mut u32,
     pub recording_meta_sent: &'a mut bool,
@@ -252,7 +270,7 @@ impl CaptureState {
         // `threshold_open_sq` / `threshold_close_sq` squares below, keeping the
         // zero-allocation invariant.
         let mut gate_params = GateParams::default();
-        let lut = gain_lut::get_gain_lut();
+        let mut gate_enabled = false;
         let (open_lin, close_lin) = match gate_config {
             GateConfig::Off => {
                 log::info!("Noise gate disabled (--gate off) — pass-through mode.");
@@ -262,6 +280,7 @@ impl CaptureState {
                 threshold_open_db,
                 threshold_close_db,
             } => {
+                gate_enabled = true;
                 gate_params.threshold_open_db = threshold_open_db;
                 gate_params.threshold_close_db = threshold_close_db;
                 log::info!(
@@ -269,8 +288,8 @@ impl CaptureState {
                      close {threshold_close_db:.1} dBFS (Schmitt hysteresis)."
                 );
                 (
-                    lut.db_to_linear(threshold_open_db),
-                    lut.db_to_linear(threshold_close_db),
+                    gain_lut::db_to_linear_fast(threshold_open_db),
+                    gain_lut::db_to_linear_fast(threshold_close_db),
                 )
             }
         };
@@ -325,7 +344,7 @@ impl CaptureState {
             }),
         );
 
-        Self {
+        let mut state = Self {
             active_model_l: None,
             active_model_r: None,
             resampler: Box::new(resampler),
@@ -344,16 +363,25 @@ impl CaptureState {
             xfd_scratch_r: Box::new([0.0f32; MAX_RESAMP_BUF]),
             user_input_gain_mult: 1.0,
             user_output_gain_mult: 1.0,
+            smoother_input_gain: ParamSmoother::new(1.0, 48_000.0, 20.0),
+            smoother_output_gain: ParamSmoother::new(1.0, 48_000.0, 20.0),
+            smoother_cal_in: ParamSmoother::new(1.0, 48_000.0, 20.0),
+            smoother_cal_out: ParamSmoother::new(1.0, 48_000.0, 20.0),
             model_input_mult_adj: 1.0,
             model_output_mult_adj: 1.0,
             input_gain_mult: 1.0,
             output_gain_mult: 1.0,
             gate_params,
             gate_mode: crate::standalone::cli::GateMode::Silence,
-            musical_gate: crate::dsp::musical_gate::MusicalNoiseGate::new(48_000),
+            gate_enabled,
+            gate: UnifiedNoiseGate::new(
+                crate::standalone::cli::GateMode::Silence.engine_mode(),
+                48_000,
+            ),
             silence_hysteresis: DynamicHysteresis::new(),
             mono_hysteresis: DynamicHysteresis::new(),
             tail_hysteresis: DynamicHysteresis::new(),
+            dc_blocker: DcBlocker::with_params(48_000.0, 5.0),
             tail_draining: false,
             process_mono: false,
             adaptive_compute: AdaptiveCompute::new(AdaptiveComputeMode::Conservative),
@@ -382,7 +410,9 @@ impl CaptureState {
             cab_bypass: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cab_dry_delay: Box::new(crate::standalone::cabinet::CabDryDelay::new(0)),
             cab_bypass_state: crate::standalone::cabinet::CabBypassState::new(false),
-        }
+        };
+        state.apply_gate_resolution(gain_lut::get_gain_lut());
+        state
     }
 
     pub(crate) fn split_rt(&mut self) -> CaptureRtView<'_> {
@@ -416,9 +446,13 @@ impl CaptureState {
             process_mono: &mut self.process_mono,
             adaptive_compute: &mut self.adaptive_compute,
             user_input_gain_mult: self.user_input_gain_mult,
-            gate_mode: self.gate_mode,
-            musical_gate: &mut self.musical_gate,
+            smoother_input_gain: &mut self.smoother_input_gain,
+            smoother_output_gain: &mut self.smoother_output_gain,
+            smoother_cal_in: &mut self.smoother_cal_in,
+            smoother_cal_out: &mut self.smoother_cal_out,
+            gate: &mut self.gate,
             tail_hysteresis: &mut self.tail_hysteresis,
+            dc_blocker: &mut self.dc_blocker,
             tail_draining: &mut self.tail_draining,
             frame_count: &mut self.frame_count,
             recording_meta_sent: &mut self.recording_meta_sent,
@@ -426,39 +460,39 @@ impl CaptureState {
         }
     }
 
-    /// Configures the active gate topology (`Silence` vs `Musical`) and synchronizes thresholds.
+    /// Configures the active gate topology (`Silence`/`Musical`/`Legacy`) and
+    /// synchronizes thresholds with the engine's unified gate.
     pub fn configure_gate_mode(&mut self, gate_mode: crate::standalone::cli::GateMode) {
         self.gate_mode = gate_mode;
+        self.gate.set_mode(gate_mode.engine_mode());
         self.apply_gate_resolution(gain_lut::get_gain_lut());
     }
 
-    /// Synchronizes silence-hysteresis squares and musical expander settings after initialization
-    /// or runtime `GateParams` command updates.
-    pub fn apply_gate_resolution(&mut self, lut: &gain_lut::GainLUT) {
-        match self.gate_mode {
-            crate::standalone::cli::GateMode::Silence => {
-                let off = self.threshold_open_sq == 0.0 && self.threshold_close_sq == 0.0;
-                let (open_sq, close_sq) = if off {
-                    (0.0, 0.0)
-                } else {
-                    let open_lin = lut.db_to_linear(self.gate_params.threshold_open_db);
-                    let close_lin = lut.db_to_linear(self.gate_params.threshold_close_db);
-                    (open_lin * open_lin, close_lin * close_lin)
-                };
-                self.threshold_open_sq = open_sq;
-                self.threshold_close_sq = close_sq;
-                self.musical_gate
-                    .set_threshold(self.gate_params.threshold_open_db as f64, false);
-            }
-            crate::standalone::cli::GateMode::Musical => {
-                let threshold_configured =
-                    !(self.threshold_open_sq == 0.0 && self.threshold_close_sq == 0.0);
-                let enabled = threshold_configured && self.gate_params.threshold_open_db > -120.0;
-                self.silence_hysteresis.reset();
-                self.musical_gate
-                    .set_threshold(self.gate_params.threshold_open_db as f64, enabled);
-            }
+    /// Synchronizes the unified gate threshold after initialization or runtime
+    /// `GateParams` command updates. The legacy `DynamicHysteresis` squares stay
+    /// populated for inspection, but the RT pipeline no longer uses them: every
+    /// topology is evaluated by [`UnifiedNoiseGate`].
+    pub fn apply_gate_resolution(&mut self, _lut: &gain_lut::GainLUT) {
+        let off = self.threshold_open_sq == 0.0 && self.threshold_close_sq == 0.0;
+        if matches!(self.gate_mode, crate::standalone::cli::GateMode::Silence) {
+            let (open_sq, close_sq) = if off {
+                (0.0, 0.0)
+            } else {
+                let open_lin = gain_lut::db_to_linear_fast(self.gate_params.threshold_open_db);
+                let close_lin = gain_lut::db_to_linear_fast(self.gate_params.threshold_close_db);
+                (open_lin * open_lin, close_lin * close_lin)
+            };
+            self.threshold_open_sq = open_sq;
+            self.threshold_close_sq = close_sq;
         }
+        // A runtime `GateParams` push (after `--gate off`) configures the
+        // squares through the command handler, so either signal enables it.
+        let threshold_configured =
+            !(self.threshold_open_sq == 0.0 && self.threshold_close_sq == 0.0);
+        let enabled = (self.gate_enabled || threshold_configured)
+            && self.gate_params.threshold_open_db > -120.0;
+        self.gate
+            .set_threshold(self.gate_params.threshold_open_db, enabled);
     }
 }
 

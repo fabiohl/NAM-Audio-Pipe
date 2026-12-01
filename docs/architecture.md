@@ -314,8 +314,7 @@ RT Thread (Replaced Asset)
 
 The callback state is split into disjoint borrows by `CaptureState::split_rt` (`src/standalone/pw_host/capture/state.rs`), then assembled into the shared DSP context, buffers, and cabinet runtime for both the PipeWire callback and harness. After DSP processing, `rt_callback::capture_epilogue` performs clock sampling, adaptive cadence updates, and cabinet rebuild detection. `GateConfig` remains an initialization input; the active state keeps resolved parameters and thresholds without reconstructing the original configuration.
 
-The core processing pipeline executes neural simulation and cabinet filtering across incoming audio blocks in [`run_capture_dsp_pipeline`](../src/standalone/pw_host/rt_callback/pipeline.rs), branching on `GateMode`: in `Silence` mode (default), `apply_input_stage` evaluates block-RMS `DynamicHysteresis` with CPU-skipping, causal cabinet tail draining, and `--record` intentional-silence markers (continuous take duration); in `Musical` mode, [`MusicalNoiseGate`](../src/dsp/musical_gate.rs) evaluates triggers post user input gain / pre model calibration (`cal_in`), keeps neural inference continuous, and applies quadratic expansion post-model / pre-cabinet stage so decay tails ring naturally.
-
+The core processing pipeline executes neural simulation and cabinet filtering across incoming audio blocks in [`run_capture_dsp_pipeline`](../src/standalone/pw_host/rt_callback/pipeline.rs) with the engine's `UnifiedNoiseGate`. The trigger always observes `user_input_gain`-scaled input (pre model calibration `cal_in`), and attenuation is applied post-model / pre-cabinet so decay tails ring naturally. `--gate-mode silence` uses `EcoSilence` (CPU skip, causal cabinet tail draining and `--record` intentional-silence markers), `--gate-mode musical` uses `ModernMusical` (90 Hz sidechain HPF, linked stereo, soft-knee expander) and `--gate-mode legacy` uses `LegacyNamPlugin` for bit-exact reference parity. The legacy block-RMS `DynamicHysteresis` remains in the context with zeroed thresholds so it cannot pre-empt the unified gate.
 
 ```text
 Audio Input (PipeWire Host Buffer)
@@ -347,6 +346,49 @@ Audio Input (PipeWire Host Buffer)
        ▼
 [Stage 5: Final Delivery to DspBridge] ──► Audio Output (PipeWire Playback Stream)
 ```
+
+### 6.0 Signal Conditioning Chain and Output Protection
+
+The capture callback implements the engine contract per sample:
+
+```text
+input trim (ParamSmoother)
+  → gate detector (pre-calibration)
+  → input calibration (ParamSmoother)
+  → model → cabinet/IR (stereo-aware, engine IrLevelPolicy)
+  → DcBlocker (5 Hz, f64)
+  → output calibration/output trim (ParamSmoother)
+  → output stage / meters / recording tap
+playback delivery (separate thread)
+  → OutputLimiter (soft-clip default; true-peak adds latency to SPA PDC)
+  → PipeWire DAC
+```
+
+- **Recording invariance:** `--record` reads the float stream before the playback limiter, so peaks above 1.0 are preserved even when playback is limited.
+- **Latency:** only `--output-limit true-peak` contributes `OutputLimiter::latency_samples()` to the published SPA latency; all other policies are zero-latency.
+- **IR policies:** `--ir-level-policy loudness-normalized` (default), `rms-normalized`, `peak-normalized`, `preserved`, `legacy-nam-plugin`; stereo WAV channels are calibrated independently.
+- **DC blocker:** `--dc-blocker on` (default) or `off`, 5 Hz.
+
+#### Calibration quick guide (dBu)
+
+| Interface family | Typical 0 dBFS reference | CLI |
+| --- | --- | --- |
+| Generic / onboard | `12.0 dBu` | `--input-calibration-level 12.0` |
+| Focusrite Scarlett (3rd/4th gen) | `12.2 dBu` | `--input-calibration-level 12.2` |
+| Audient iD / EVO | `13.5 dBu` | `--input-calibration-level 13.5` |
+| RME / pro line-level | `18.0 dBu` | `--input-calibration-level 18.0` |
+
+Enable with `--calibrate-input on`; missing model metadata warns and falls back to `0.0 dB` unless `--strict-calibration` is passed.
+
+#### IR level policies
+
+| Policy | Meaning |
+| --- | --- |
+| `loudness-normalized` | continuous K-weighted energy target (default) |
+| `rms-normalized` | flat RMS target |
+| `peak-normalized` | peak → 0 dBFS |
+| `preserved` | 1:1 WAV amplitude |
+| `legacy-nam-plugin` | historical `-18 dB` C++ scaling |
 
 ### 6.1 Static Buffer Limits & Negotiation
 

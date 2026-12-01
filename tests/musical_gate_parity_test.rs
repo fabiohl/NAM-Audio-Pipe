@@ -162,10 +162,10 @@ fn t01_musical_gate_cpp_oracle_parity_across_rates() {
             sr,
             sr,
             GateConfig::from_open_db(-52.0),
-            GateMode::Musical,
+            GateMode::Legacy,
         )
         .expect("harness init");
-        assert_eq!(harness.gate_mode(), GateMode::Musical);
+        assert_eq!(harness.gate_mode(), GateMode::Legacy);
 
         let n_total = (sr as usize / 2) - ((sr as usize / 2) % BLOCK);
         let mut stim = Vec::with_capacity(n_total);
@@ -204,11 +204,11 @@ fn t01_musical_gate_cpp_oracle_parity_across_rates() {
             .fold(0.0_f32, f32::max);
         assert!(
             esr < 1e-11,
-            "Musical gate ESR vs C++ oracle too high at {sr} Hz: {esr:.3e}"
+            "Legacy gate ESR vs C++ oracle too high at {sr} Hz: {esr:.3e}"
         );
         assert!(
             max_err < 1e-5,
-            "Musical gate max_err too high at {sr} Hz: {max_err:.3e}"
+            "Legacy gate max_err too high at {sr} Hz: {max_err:.3e}"
         );
     }
 }
@@ -221,7 +221,7 @@ fn t02_detector_pre_cal_and_gain_pre_ir_preserve_ir_decay() {
         48_000,
         48_000,
         GateConfig::from_open_db(-45.0),
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("harness init");
     load_model_into_harness(
@@ -245,7 +245,7 @@ fn t02_detector_pre_cal_and_gain_pre_ir_preserve_ir_decay() {
     }
     assert!(
         !harness_cal.musical_gate_attenuating(),
-        "Musical gate must detect post user gain and PRE cal_in attenuation"
+        "Legacy gate must detect post user gain and PRE cal_in attenuation"
     );
 
     // 2. Pre-IR gain placement + natural CabSim IR tail:
@@ -256,7 +256,7 @@ fn t02_detector_pre_cal_and_gain_pre_ir_preserve_ir_decay() {
         48_000,
         48_000,
         GateConfig::from_open_db(-40.0),
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("harness init");
     load_model_into_harness(
@@ -305,12 +305,12 @@ fn t02_detector_pre_cal_and_gain_pre_ir_preserve_ir_decay() {
 
 #[test]
 fn t03_gate_off_bypasses_and_stereo_channels_are_independent() {
-    // GateConfig::Off + GateMode::Musical must be bit-exact 1.0x bypass.
+    // GateConfig::Off + GateMode::Legacy must be bit-exact 1.0x bypass.
     let mut off_harness = RtSwapHarness::new_with_gate_config_and_mode(
         48_000,
         48_000,
         GateConfig::Off,
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("off harness");
     let stim: Vec<f32> = (0..BLOCK)
@@ -335,7 +335,7 @@ fn t03_gate_off_bypasses_and_stereo_channels_are_independent() {
         48_000,
         48_000,
         GateConfig::from_open_db(-45.0),
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("stereo harness");
     for _ in 0..80 {
@@ -374,7 +374,7 @@ fn t04_continuous_output_without_silence_trim_and_status_flag() {
         48_000,
         48_000,
         GateConfig::from_open_db(-50.0),
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("musical harness");
 
@@ -400,7 +400,7 @@ fn t04_continuous_output_without_silence_trim_and_status_flag() {
     assert_eq!(
         musical_frames_written,
         total_blocks * BLOCK,
-        "Musical mode must run continuously without trimming blocks"
+        "Legacy mode must run continuously without trimming blocks"
     );
     assert!(!musical_harness.rt_status().check_flag(RT_STATUS_IS_SILENT));
 }
@@ -411,7 +411,7 @@ fn t05_runtime_gate_command_and_rt_zero_alloc_audit() {
         48_000,
         48_000,
         GateConfig::Off,
-        GateMode::Musical,
+        GateMode::Legacy,
     )
     .expect("harness init");
     load_model_into_harness(&mut harness, "lstm.nam", CalibrationConfig::default());
@@ -428,7 +428,7 @@ fn t05_runtime_gate_command_and_rt_zero_alloc_audit() {
     }
     assert!(
         harness.musical_gate_attenuating(),
-        "Runtime GateParams push must enable musical expander"
+        "Runtime GateParams push must enable legacy expander"
     );
     assert!(!harness.rt_status().check_flag(RT_STATUS_IS_SILENT));
 
@@ -450,7 +450,7 @@ fn t05_runtime_gate_command_and_rt_zero_alloc_audit() {
         assert_eq!(
             (allocs, deallocs, reallocs),
             (0, 0, 0),
-            "Musical gate RT path must allocate zero heap memory"
+            "Legacy gate RT path must allocate zero heap memory"
         );
     }
 }

@@ -25,7 +25,7 @@ pub fn playback_dsp_cycle(
     rt_status: &RtStatusFlags,
     stream_status: &StreamStatusFlags,
     pb_callback_count: u32,
-    output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
+    output_limiter: &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter,
 ) {
     let should_measure = (pb_callback_count & 0xF) == 0;
     let t_pb_start = if should_measure {
@@ -145,7 +145,7 @@ pub fn playback_dsp_cycle(
     // output blocks; the fail-closed harness validates the whole pair before any
     // slice is formed, so the call is sound for valid descriptors and returns `None`
     // (silencing) otherwise.
-    let Some(_n_out) = (unsafe {
+    let Some(n_out) = (unsafe {
         deliver_playback_pair_fail_closed_with_limit(
             ptr_l,
             max_l,
@@ -157,11 +157,26 @@ pub fn playback_dsp_cycle(
             src_r as *const f32,
             n_bytes,
             rt_status,
-            output_limit,
+            output_limiter,
         )
     }) else {
         return;
     };
+
+    #[cfg(not(any(feature = "testing", feature = "heap-audit")))]
+    let _ = n_out;
+    #[cfg(any(feature = "testing", feature = "heap-audit"))]
+    {
+        // SAFETY: `deliver_playback_pair_fail_closed_with_limit` validated `ptr_l` for `n_out` f32s.
+        let out_l = unsafe { std::slice::from_raw_parts(ptr_l as *const f32, n_out) };
+        let block_peak = out_l.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+        let prev = f32::from_bits(stream_status.playback_peak_bits.load(Ordering::Relaxed));
+        if block_peak > prev {
+            stream_status
+                .playback_peak_bits
+                .store(block_peak.to_bits(), Ordering::Relaxed);
+        }
+    }
 
     // 4. PLAYBACK TOTAL & 5. CAPTURE TO PLAYBACK (END-TO-END)
     // Measured: TSC overhead=~15ns per sample (LFENCE+RDTSC), total < 0.05% of 333µs quantum

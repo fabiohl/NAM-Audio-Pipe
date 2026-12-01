@@ -381,7 +381,7 @@ fn gate_numeric_thresholds_accepted_in_diagnose() {
     // E2E acceptance: numeric dBFS thresholds (and the positive
     // auto-normalized alias) must survive CLI parsing and reach --diagnose with
     // exit code 0 — before any live PipeWire stream is attempted.
-    for value in ["-60", "-65.5", "-50dB", "-45db", "60"] {
+    for value in ["-60", "-65.5", "-50dB", "-45db", "60", "-10"] {
         let output = binary()
             .args(["--gate", value, "--diagnose"])
             .output()
@@ -403,10 +403,10 @@ fn gate_numeric_thresholds_accepted_in_diagnose() {
 
 #[test]
 fn invalid_gate_threshold_exits_with_error_before_pipewire() {
-    // Out-of-domain thresholds (both as typed negatives and as positive values
-    // auto-normalized past the -20 dBFS safety ceiling) must fail fast with
-    // the usage exit code (2) and a didactic message BEFORE any PipeWire connection.
-    for value in ["-120", "-100", "-10", "10", "15"] {
+    // Out-of-domain thresholds (below the LUT floor, including positive values
+    // auto-normalized past it) must fail fast with the usage exit code (2) and a
+    // didactic message BEFORE any PipeWire connection.
+    for value in ["-120", "-100", "-97", "1e9"] {
         let output = binary()
             .args(["--gate", value])
             .output()

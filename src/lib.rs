@@ -6,6 +6,10 @@
 //! Provides real-time PipeWire node setup, lock-free SPSC channel communication,
 //! automatic resampler and CabSim management, and asynchronous WAV recording.
 
+// The engine's legacy `GainLUT` is deprecated in favour of
+// `db_to_linear_fast`; the host keeps the exact LUT path until the shared
+// migration lands, so the deprecation is acknowledged crate-wide.
+#![allow(deprecated)]
 // Non-test production code must not rely on `unwrap`/`expect`: every fallible
 // path returns a typed error, and RT-adjacent invariants are handled with
 // explicit `let ... else`/`debug_assert!` instead of panics. Modules

@@ -434,6 +434,7 @@ fn cabsim_push_full_keeps_needs_for_retry() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -449,6 +450,7 @@ fn cabsim_push_full_keeps_needs_for_retry() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -478,6 +480,7 @@ fn cabsim_rebuild_resamples_to_requested_host_rate() {
         handle_cabsim_rebuild(
             &flags,
             Some(&ir),
+            None,
             48000,
             Default::default(),
             &sys,
@@ -527,6 +530,7 @@ fn cabsim_rebuild_same_rate_no_resample() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -551,6 +555,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -572,6 +577,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -592,6 +598,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -614,6 +621,7 @@ fn cabsim_rebuild_failure_pushes_none_bypass() {
     handle_cabsim_rebuild(
         &flags,
         Some(&empty),
+        None,
         48000,
         Default::default(),
         &sys,
@@ -673,6 +681,7 @@ fn cabsim_full_protocol_installs_latest_and_gcs_retired_pair() {
     handle_cabsim_rebuild(
         &flags,
         Some(&ir),
+        None,
         48000,
         Default::default(),
         &sys,

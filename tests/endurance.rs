@@ -226,6 +226,8 @@ fn test_endurance_real_wall_clock_windows_fail_closed() {
 
             let mut blocks = 0usize;
             let mut undue_silence = 0usize;
+            let mut consecutive_silence = 0usize;
+            let cab_prime_blocks = common::swap::PARTITION / BLOCK;
             let mut skipped_blocks = 0usize;
 
             while !stop_rt.load(std::sync::atomic::Ordering::Acquire) {
@@ -264,7 +266,12 @@ fn test_endurance_real_wall_clock_windows_fail_closed() {
                     skipped_blocks += 1;
                 }
                 if is_silent {
-                    undue_silence += 1;
+                    consecutive_silence += 1;
+                    if consecutive_silence > cab_prime_blocks {
+                        undue_silence += 1;
+                    }
+                } else if !frames_diff {
+                    consecutive_silence = 0;
                 }
                 std::thread::yield_now();
             }

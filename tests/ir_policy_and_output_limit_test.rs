@@ -45,7 +45,15 @@ fn cli_parsers_accept_valid_modes_and_reject_invalid() {
     );
     assert!(parse_output_limit("limiter").is_err());
     assert_eq!(OutputLimitPolicy::default(), OutputLimitPolicy::Off);
-    assert_eq!(IrLevelPolicy::default(), IrLevelPolicy::PeakNormalized);
+    assert_eq!(IrLevelPolicy::default(), IrLevelPolicy::LoudnessNormalized);
+    assert_eq!(
+        parse_ir_level_policy("rms-normalized").unwrap(),
+        IrLevelPolicy::RmsNormalized
+    );
+    assert_eq!(
+        parse_output_limit("true-peak").unwrap(),
+        OutputLimitPolicy::TruePeak
+    );
 }
 
 #[test]
@@ -193,7 +201,10 @@ fn playback_output_limit_off_vs_clamp_handles_excursions_channels_and_non_finite
             src_r.as_ptr(),
             n_bytes,
             &rt_status,
-            OutputLimitPolicy::Off,
+            &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+                48_000,
+                OutputLimitPolicy::Off,
+            ),
         )
     };
     assert_eq!(res_off, Some(n_out));
@@ -216,10 +227,85 @@ fn playback_output_limit_off_vs_clamp_handles_excursions_channels_and_non_finite
             src_r.as_ptr(),
             n_bytes,
             &rt_status,
-            OutputLimitPolicy::Clamp,
+            &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+                48_000,
+                OutputLimitPolicy::Clamp,
+            ),
         )
     };
     assert_eq!(res_clamp, Some(n_out));
     assert_eq!(dst_l, [0.5, 1.0, -1.0, 1.0, -1.0, 0.0, -1.0, 1.0]);
     assert_eq!(dst_r, [-0.25, 1.0, -1.0, 0.0, 0.0, 1.0, 0.99, -0.99]);
+}
+
+#[test]
+fn soft_clip_protects_playback_while_source_float_stays_raw() {
+    const N: usize = 16;
+    let mut src_l = vec![0.0f32; N];
+    let mut src_r = vec![0.0f32; N];
+    src_l[1] = 1.5;
+    src_l[2] = -1.8;
+    src_r[1] = 2.25;
+    src_r[2] = -3.5;
+    let src_l_before = src_l.clone();
+    let src_r_before = src_r.clone();
+
+    let mut dst_l = vec![0.0f32; N];
+    let mut dst_r = vec![0.0f32; N];
+    let n_bytes = N * std::mem::size_of::<f32>();
+    let mut chunk_l = pw::spa::sys::spa_chunk {
+        offset: 0,
+        size: 0,
+        stride: 0,
+        flags: 0,
+    };
+    let mut chunk_r = pw::spa::sys::spa_chunk {
+        offset: 0,
+        size: 0,
+        stride: 0,
+        flags: 0,
+    };
+    let rt_status = RtStatusFlags::new();
+
+    let mut limiter = neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+        48_000,
+        OutputLimitPolicy::SoftClip,
+    );
+    assert_eq!(limiter.latency_samples(), 0, "soft clip is zero-latency");
+    // SAFETY: all buffers are valid, aligned, non-overlapping and `N * 4` bytes.
+    let delivered = unsafe {
+        deliver_playback_pair_fail_closed_with_limit(
+            dst_l.as_mut_ptr() as usize,
+            n_bytes,
+            &mut chunk_l,
+            dst_r.as_mut_ptr() as usize,
+            n_bytes,
+            &mut chunk_r,
+            src_l.as_ptr(),
+            src_r.as_ptr(),
+            n_bytes,
+            &rt_status,
+            &mut limiter,
+        )
+    };
+    assert_eq!(delivered, Some(N));
+    for &s in dst_l.iter().chain(dst_r.iter()) {
+        assert!(
+            s.abs() <= 0.999,
+            "playback must be bounded by the soft clip, got {s}"
+        );
+    }
+    // The capture/recording source is a separate float stream: it is untouched.
+    assert_eq!(src_l, src_l_before);
+    assert_eq!(src_r, src_r_before);
+    assert!(src_l_before[1] > 1.0 && src_r_before[1] > 1.0);
+
+    let tp = neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+        48_000,
+        OutputLimitPolicy::TruePeak,
+    );
+    assert!(
+        tp.latency_samples() > 0,
+        "true-peak must publish its look-ahead latency"
+    );
 }

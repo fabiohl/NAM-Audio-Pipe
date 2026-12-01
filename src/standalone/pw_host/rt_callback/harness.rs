@@ -494,8 +494,12 @@ impl SwapRtSide {
             cab,
             stream_resample,
             user_input_gain_mult,
-            gate_mode,
-            musical_gate,
+            smoother_input_gain,
+            smoother_output_gain,
+            smoother_cal_in,
+            smoother_cal_out,
+            gate,
+            dc_blocker,
             ..
         } = plan;
         super::pipeline::run_capture_dsp_pipeline(
@@ -507,8 +511,12 @@ impl SwapRtSide {
             buffers,
             rate,
             user_input_gain_mult,
-            gate_mode,
-            musical_gate,
+            smoother_input_gain,
+            smoother_output_gain,
+            smoother_cal_in,
+            smoother_cal_out,
+            gate,
+            dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
         )
@@ -604,9 +612,7 @@ impl SwapRtSide {
 
     /// Whether the musical expander is currently attenuating the active signal.
     pub fn musical_gate_attenuating(&self) -> bool {
-        self.state
-            .musical_gate
-            .is_attenuating(self.state.process_mono)
+        self.state.gate.is_attenuating(self.state.process_mono)
     }
 
     /// Updates the active noise-gate topology (`Silence` or `Musical`) and threshold state.
@@ -839,6 +845,27 @@ impl RtSwapHarness {
     ) -> anyhow::Result<Self> {
         let sys = SystemSnapshot::capture();
         let mut state = CaptureState::init(&sys, OversampleFactor::Off, gate_config);
+        // The RT-swap harness validates bit-exact model/IR baselines, not the
+        // optional 5 Hz conditioning stage; disable it so direct-convolution
+        // references remain comparable. Production initializes it from
+        // `--dc-blocker`.
+        state.dc_blocker.set_enabled(false);
+        // Structural RT tests assert immediate gain application; use alpha = 1
+        // in the harness. Production keeps the 20 Hz ramp.
+        state.smoother_input_gain = neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(
+            state.user_input_gain_mult,
+            host_rate as f32,
+            0.0,
+        );
+        state.smoother_output_gain = neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(
+            state.user_output_gain_mult,
+            host_rate as f32,
+            0.0,
+        );
+        state.smoother_cal_in =
+            neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 0.0);
+        state.smoother_cal_out =
+            neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 0.0);
         state.resampler = Box::new(NamResampler::new_simple(host_rate, nam_rate)?);
         state.stream = Box::new(StreamingResampleBuffer::new(
             host_rate,

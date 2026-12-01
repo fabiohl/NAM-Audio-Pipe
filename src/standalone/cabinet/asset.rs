@@ -68,6 +68,8 @@ pub enum InitialCabSetup {
     /// Unmodified WAV IR samples + native sample rate (policy applied per rebuild).
     WavIr {
         raw_samples: Vec<f32>,
+        raw_samples_r: Option<Vec<f32>>,
+        policy_gain_db: f32,
         source_rate: u32,
         display_name: String,
     },

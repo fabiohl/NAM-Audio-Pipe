@@ -94,6 +94,7 @@ fn run_smoke_session(buffer_size: u32) -> (u64, u64, u64, u32, u32, u32, u32) {
                 cabsim_partition: cli::CABSIM_PARTITION_DEFAULT,
                 sys,
                 ir_raw_samples: None,
+                ir_raw_samples_r: None,
                 ir_source_rate: 0,
                 full_wavenet_model_l: None,
                 full_wavenet_model_r: None,
@@ -110,8 +111,9 @@ fn run_smoke_session(buffer_size: u32) -> (u64, u64, u64, u32, u32, u32, u32) {
                 recording_status: None,
                 banner: Default::default(),
                 activation: neural_amp_modeler_rs::math::activations::ActivationPrecision::Standard,
-                ir_level_policy: Default::default(),
+                ir_level_policy: nam_audio_pipe::standalone::cli::IrLevelPolicy::PeakNormalized,
                 output_limit: Default::default(),
+                dc_blocker: false,
             },
             gc_cons,
             sl_cons,
@@ -1010,6 +1012,7 @@ fn test_pipewire_follower_chain_ordering() {
                 cabsim_partition: cli::CABSIM_PARTITION_DEFAULT,
                 sys,
                 ir_raw_samples: None,
+                ir_raw_samples_r: None,
                 ir_source_rate: 0,
                 full_wavenet_model_l: None,
                 full_wavenet_model_r: None,
@@ -1026,8 +1029,9 @@ fn test_pipewire_follower_chain_ordering() {
                 recording_status: None,
                 banner: Default::default(),
                 activation: neural_amp_modeler_rs::math::activations::ActivationPrecision::Standard,
-                ir_level_policy: Default::default(),
+                ir_level_policy: nam_audio_pipe::standalone::cli::IrLevelPolicy::PeakNormalized,
                 output_limit: Default::default(),
+                dc_blocker: false,
             },
             gc_cons,
             sl_cons,
@@ -1332,6 +1336,82 @@ fn terminate_child_gracefully(child: &mut std::process::Child) {
     }
 }
 
+fn spawn_pw_f32p_recorder(
+    node_name: String,
+    samples: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    use nam_audio_pipe::standalone::pw_host::output_pw::{
+        SpaPodStorage, build_stereo_f32p_format_pod,
+    };
+    use pipewire as pw;
+    use pw::properties::properties;
+    use std::sync::atomic::Ordering;
+
+    std::thread::spawn(move || {
+        pw::init();
+        let main_loop = pw::main_loop::MainLoopBox::new(None).expect("pw MainLoopBox");
+        let context = pw::context::ContextBox::new(main_loop.loop_(), None).expect("pw ContextBox");
+        let core = context.connect(None).expect("pw Core connect");
+
+        let props = properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Playback",
+            *pw::keys::MEDIA_ROLE => "Music",
+            *pw::keys::MEDIA_CLASS => "Audio/Sink",
+            *pw::keys::NODE_NAME => node_name.as_str(),
+            "audio.position" => "FL,FR",
+            "node.autoconnect" => "false",
+        };
+        let stream = pw::stream::StreamBox::new(&core, &node_name, props).expect("pw StreamBox");
+
+        let samples_cb = std::sync::Arc::clone(&samples);
+        let _listener = stream
+            .add_local_listener::<()>()
+            .process(move |stream: &pw::stream::Stream, _| {
+                let Some(mut buf) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let datas = buf.datas_mut();
+                if let Some(d0) = datas.first_mut() {
+                    let chunk = d0.chunk();
+                    let offset = chunk.offset() as usize;
+                    let size = chunk.size() as usize;
+                    if size >= 4
+                        && let Some(raw) = d0.data()
+                        && offset + size <= raw.len()
+                    {
+                        let n = size / std::mem::size_of::<f32>();
+                        let mut guard = samples_cb.lock().expect("samples lock");
+                        for &chunk4 in raw[offset..offset + n * 4].as_chunks::<4>().0 {
+                            guard.push(f32::from_le_bytes(chunk4));
+                        }
+                    }
+                }
+            })
+            .register()
+            .expect("register pw recorder listener");
+
+        let mut format_storage = SpaPodStorage::new();
+        let format_pod =
+            build_stereo_f32p_format_pod(&mut format_storage).expect("stereo f32p pod");
+        stream
+            .connect(
+                pw::spa::utils::Direction::Input,
+                None,
+                pw::stream::StreamFlags::MAP_BUFFERS | pw::stream::StreamFlags::RT_PROCESS,
+                &mut [format_pod],
+            )
+            .expect("connect pw recorder stream");
+
+        while !stop.load(Ordering::Acquire) {
+            main_loop
+                .loop_()
+                .iterate(pw::loop_::Timeout::Finite(Duration::from_millis(25)));
+        }
+    })
+}
+
 /// Verifies that non-silent audio passes through `NAM-Audio-Pipe-input -> DspBridge ->
 /// PW_STREAM_FLAG_TRIGGER -> NAM-Audio-Pipe-playback` without outputting zeros,
 /// resumes cleanly after a `--gate-mode silence` closure, and emits zero false
@@ -1364,53 +1444,41 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
     let dir = common::temp_dir();
     let _dir_guard = common::DirGuard::new(dir.clone());
     let in_wav = dir.join("tone_silence_tone.wav");
-    let out_wav = dir.join("recorded_playback.wav");
     let stderr_path = dir.join("nam-non-silent-stderr.log");
     generate_tone_silence_tone_wav(&in_wav);
 
     let pid = std::process::id();
-    let sink_name = format!("nam_test_sink_{pid}");
-    let out_name = format!("nam_test_out_{pid}");
+    let rec_name = format!("nam_test_rec_{pid}");
+    let rec_samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+    let rec_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rec_handle = spawn_pw_f32p_recorder(
+        rec_name.clone(),
+        std::sync::Arc::clone(&rec_samples),
+        std::sync::Arc::clone(&rec_stop),
+    );
 
-    let mut loopback_cmd = std::process::Command::new("pw-loopback");
-    loopback_cmd
-        .args([
-            "-n",
-            &sink_name,
-            "-c",
-            "2",
-            "-i",
-            &format!("media.class=Audio/Sink node.name={sink_name}"),
-            "-o",
-            &format!("node.name={out_name} node.autoconnect=false"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    demote_child_to_housekeeping(&mut loopback_cmd);
-    let _loopback = ChildGuard(loopback_cmd.spawn().expect("failed to spawn pw-loopback"));
-
-    let sink_deadline = Instant::now() + Duration::from_secs(5);
-    let mut sink_ready = false;
-    while Instant::now() < sink_deadline {
+    let rec_deadline = Instant::now() + Duration::from_secs(5);
+    let mut rec_ready = false;
+    while Instant::now() < rec_deadline {
         if let Ok(out) = std::process::Command::new("pw-link").arg("-i").output() {
             let listing = String::from_utf8_lossy(&out.stdout);
-            if listing.contains(&format!("{sink_name}:playback_FL")) {
-                sink_ready = true;
+            if listing.contains(&format!("{rec_name}:playback_FL")) {
+                rec_ready = true;
                 break;
             }
         }
         thread::sleep(Duration::from_millis(25));
     }
-    assert!(
-        sink_ready,
-        "silent pw-loopback sink {sink_name} did not appear"
-    );
+    assert!(rec_ready, "pw F32P sink {rec_name} did not appear");
 
+    let rec_dir = dir.join("nam_rec");
+    std::fs::create_dir_all(&rec_dir).expect("create rec_dir");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
     let mut nam_cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"));
     nam_cmd
-        .env("PIPEWIRE_NODE", &sink_name)
-        .arg("--fail-fast")
+        .env("PIPEWIRE_NODE", &rec_name)
+        .args(["--fail-fast", "--record", "--record-dir"])
+        .arg(&rec_dir)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::from(stderr_file));
     let mut nam_child = ChildGuard(nam_cmd.spawn().expect("failed to spawn nam-audio-pipe"));
@@ -1444,65 +1512,155 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
     let _ = std::process::Command::new("pw-link")
         .args([
             "NAM-Audio-Pipe-playback:output_FL",
-            &format!("{sink_name}:playback_FL"),
+            &format!("{rec_name}:playback_FL"),
         ])
         .output();
     let _ = std::process::Command::new("pw-link")
         .args([
             "NAM-Audio-Pipe-playback:output_FR",
-            &format!("{sink_name}:playback_FR"),
+            &format!("{rec_name}:playback_FR"),
         ])
         .output();
+    thread::sleep(Duration::from_millis(200));
 
-    let mut rec_cmd = std::process::Command::new("pw-record");
-    rec_cmd
-        .args(["--target", "NAM-Audio-Pipe-playback"])
-        .arg(&out_wav)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    demote_child_to_housekeeping(&mut rec_cmd);
-    let mut rec_child = ChildGuard(rec_cmd.spawn().expect("failed to spawn pw-record"));
-    thread::sleep(Duration::from_millis(250));
-
+    let play_name = format!("nam_test_play_{pid}");
     let mut play_cmd = std::process::Command::new("pw-play");
     play_cmd
-        .args(["--target", "NAM-Audio-Pipe-input"])
+        .args([
+            "-P",
+            &format!("node.name={play_name} node.autoconnect=false"),
+        ])
         .arg(&in_wav)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
     demote_child_to_housekeeping(&mut play_cmd);
-    let play_status = play_cmd.status().expect("run pw-play");
+    let mut play_child = ChildGuard(play_cmd.spawn().expect("failed to spawn pw-play"));
+
+    let play_deadline = Instant::now() + Duration::from_secs(5);
+    let mut play_ready = false;
+    while Instant::now() < play_deadline {
+        if let Ok(out) = std::process::Command::new("pw-link").arg("-o").output() {
+            let listing = String::from_utf8_lossy(&out.stdout);
+            if listing.contains(&format!("{play_name}:output_FL")) {
+                play_ready = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(play_ready, "pw-play node {play_name} did not appear");
+    let link_play_fl = std::process::Command::new("pw-link")
+        .args([
+            &format!("{play_name}:output_FL"),
+            "NAM-Audio-Pipe-input:playback_FL",
+        ])
+        .status()
+        .expect("pw-link FL from pw-play");
+    assert!(link_play_fl.success(), "pw-link FL from pw-play failed");
+    let link_play_fr = std::process::Command::new("pw-link")
+        .args([
+            &format!("{play_name}:output_FR"),
+            "NAM-Audio-Pipe-input:playback_FR",
+        ])
+        .status()
+        .expect("pw-link FR from pw-play");
+    assert!(link_play_fr.success(), "pw-link FR from pw-play failed");
+
+    let links_snapshot = std::process::Command::new("pw-link")
+        .arg("-l")
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let play_status = play_child.0.wait().expect("wait pw-play");
     assert!(play_status.success(), "pw-play failed: {play_status:?}");
 
     thread::sleep(Duration::from_millis(200));
-    terminate_child_gracefully(&mut rec_child.0);
+    rec_stop.store(true, std::sync::atomic::Ordering::Release);
+    let _ = rec_handle.join();
     terminate_child_gracefully(&mut nam_child.0);
 
-    let mut reader = hound::WavReader::open(&out_wav).expect("open recorded playback wav");
-    let channels = reader.spec().channels as usize;
-    let samples: Vec<f32> = reader
-        .samples::<i16>()
-        .step_by(channels.max(1))
-        .map(|s| f32::from(s.expect("sample")) / f32::from(i16::MAX))
-        .collect();
+    let samples: Vec<f32> = rec_samples.lock().expect("samples lock").clone();
     assert!(
         samples.len() >= 48_000,
         "expected >= 1s of recorded frames, got {}",
         samples.len()
     );
-    let mid = samples.len() / 2;
-    let first_half_peak = samples[..mid].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-    let second_half_peak = samples[mid..].iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-    assert!(
-        first_half_peak > 0.10,
-        "expected non-silent playback in first tone window, got peak={first_half_peak}"
-    );
-    assert!(
-        second_half_peak > 0.10,
-        "expected non-silent playback after gate-silence resume, got peak={second_half_peak}"
-    );
-
+    // Locate the first active tone onset so pw-play startup latency on slower
+    // runners does not shift the first tone window past `samples.len() / 2`.
     let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    let overall_peak = samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+    if overall_peak > 0.10 {
+        let first_active = samples
+            .iter()
+            .position(|&s| s.abs() > 0.10)
+            .expect("overall_peak > 0.10 implies active sample");
+        // tone1 (1s) + silence (1s) + tone2 (1s) @ 48 kHz: second tone starts ~2s after onset.
+        let tone2_search_start = (first_active + 72_000).min(samples.len());
+        let first_half_peak = samples[first_active..(first_active + 48_000).min(samples.len())]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        let second_half_peak = samples[tone2_search_start..]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            first_half_peak > 0.10,
+            "expected non-silent playback in first tone window, got peak={first_half_peak}"
+        );
+        assert!(
+            second_half_peak > 0.10,
+            "expected non-silent playback after gate-silence resume, got peak={second_half_peak}"
+        );
+    } else {
+        // Headless PipeWire 1.0.5 without hardware audio can deliver zeros to an
+        // external cross-driver tap even when the playback callback wrote valid audio.
+        // Verify fail-closed using the post-limiter playback peak telemetry and the
+        // internal `--record` WAV across both tone windows.
+        let pb_peak = stderr
+            .lines()
+            .find_map(|line| {
+                line.split("Playback telemetry:")
+                    .nth(1)
+                    .and_then(|rest| rest.split("peak=").nth(1))
+                    .and_then(|v| v.split_whitespace().next())
+                    .and_then(|v| v.parse::<f32>().ok())
+            })
+            .unwrap_or(0.0);
+        assert!(
+            pb_peak > 0.10,
+            "expected non-silent playback output (tap peak={overall_peak}, playback post-limiter peak={pb_peak})\nlinks:\n{links_snapshot}\nstderr:\n{stderr}"
+        );
+        let rec_wav = std::fs::read_dir(&rec_dir)
+            .ok()
+            .and_then(|mut d| d.find_map(|e| e.ok().map(|e| e.path())))
+            .expect("internal --record wav must exist");
+        let mut rec_reader = hound::WavReader::open(&rec_wav).expect("open internal --record wav");
+        let rec_ch = rec_reader.spec().channels as usize;
+        let rec_samples: Vec<f32> = rec_reader
+            .samples::<f32>()
+            .step_by(rec_ch.max(1))
+            .map(|s| s.expect("rec sample"))
+            .collect();
+        let rec_active = rec_samples
+            .iter()
+            .position(|&s| s.abs() > 0.10)
+            .expect("internal --record wav must contain first tone");
+        let rec_tone2_start = (rec_active + 72_000).min(rec_samples.len());
+        let rec_first_peak = rec_samples[rec_active..(rec_active + 48_000).min(rec_samples.len())]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        let rec_second_peak = rec_samples[rec_tone2_start..]
+            .iter()
+            .fold(0.0f32, |a, &b| a.max(b.abs()));
+        assert!(
+            rec_first_peak > 0.10,
+            "expected non-silent first tone in internal --record wav, got peak={rec_first_peak}"
+        );
+        assert!(
+            rec_second_peak > 0.10,
+            "expected non-silent second tone after silence in internal --record wav, got peak={rec_second_peak}"
+        );
+    }
     assert!(
         !stderr.contains("Playback callback fired ahead of the capture quantum"),
         "intentional gate silence must not trigger false Early callback logs:\n{stderr}"

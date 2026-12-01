@@ -122,6 +122,7 @@ pub fn run_pipewire_host_with_cabinet(
         cabsim_partition,
         sys,
         ir_raw_samples,
+        ir_raw_samples_r,
         ir_source_rate,
         full_wavenet_model_l,
         full_wavenet_model_r,
@@ -140,6 +141,7 @@ pub fn run_pipewire_host_with_cabinet(
         activation,
         ir_level_policy,
         output_limit,
+        dc_blocker,
     } = config;
 
     let reconnect_policy = if fail_fast {
@@ -160,6 +162,7 @@ pub fn run_pipewire_host_with_cabinet(
     unsafe { &mut *bridge_ptr.as_ptr() }.prime_silence(buffer_size.max(1) as usize);
 
     let mut rt_state = Box::new(CaptureState::init(&sys, oversample, gate_config));
+    rt_state.dc_blocker.set_enabled(dc_blocker);
     rt_state.configure_gate_mode(gate_mode);
     log::info!(
         "Gate topology: {} (threshold open: {}).",
@@ -400,6 +403,7 @@ pub fn run_pipewire_host_with_cabinet(
                 nam_cab_source.as_ref(),
                 cab_nam_producer.as_mut(),
                 ir_raw_samples.as_deref(),
+                ir_raw_samples_r.as_deref(),
                 ir_source_rate,
                 ir_level_policy,
                 &mut cabsim_producer,

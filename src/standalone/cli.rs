@@ -74,7 +74,7 @@ pub struct CliArgs {
     /// the exact algorithmic latency of the cab-sim stage, decoupled from the
     /// host quantum. Defaults to [`CABSIM_PARTITION_DEFAULT`].
     pub cabsim_partition: u32,
-    /// Cabinet IR level policy (`--ir-level-policy`, defaults to `PeakNormalized`).
+    /// Cabinet IR level policy (`--ir-level-policy`, defaults to `LoudnessNormalized`).
     pub ir_level_policy: IrLevelPolicy,
     /// Enable ADC-to-model input calibration (`--calibrate-input <on|off>`, default `off`).
     pub calibrate_input: bool,
@@ -84,7 +84,11 @@ pub struct CliArgs {
     pub output_mode: OutputMode,
     /// Tracks whether `--output-mode` was explicitly specified on the command line.
     pub output_mode_explicit: bool,
-    /// Optional hardware playback output limit (`--output-limit`, defaults to `Off`).
+    /// Fail startup (exit 3) when requested calibration metadata is missing.
+    pub strict_calibration: bool,
+    /// Post-IR DC blocker (`--dc-blocker`, default `true`, 5 Hz).
+    pub dc_blocker: bool,
+    /// Hardware playback output limit (`--output-limit`, defaults to `SoftClip`).
     pub output_limit: OutputLimitPolicy,
     /// Immediate diagnostic flag.
     pub diagnose: bool,
@@ -92,7 +96,7 @@ pub struct CliArgs {
     pub diagnose_full: bool,
     /// Manual slim override quality level.
     pub slim_override: SlimOverride,
-    /// Oversampling factor for the neural stage (off, 2x, 4x).
+    /// Oversampling factor for the neural stage (off, 2x experimental, 4x experimental).
     pub oversample: OversampleFactor,
     /// Activation precision mode (`Standard`, the universal default, or `Fast`).
     /// `None` means the user did not pass `--activation`; the library-level
@@ -117,7 +121,8 @@ pub struct CliArgs {
     /// Noise gate configuration: `Off`, or `Threshold { open, close }` in dBFS
     /// (defaults to [`GateConfig::default_on`] = open at `-70.0 dB`).
     pub gate: GateConfig,
-    /// Noise gate topology from `--gate-mode <silence|musical>` (defaults to [`GateMode::Silence`]).
+    /// Noise gate topology from `--gate-mode <silence|musical|legacy>`
+    /// (defaults to [`GateMode::Silence`]).
     pub gate_mode: GateMode,
     /// Terminal color policy from `--color` (defaults to [`ColorFlag::Auto`]).
     pub color: ColorFlag,
@@ -163,12 +168,14 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
     let mut output_gain = 0.0;
     let mut buffer_size = 256;
     let mut cabsim_partition = CABSIM_PARTITION_DEFAULT;
-    let mut ir_level_policy = IrLevelPolicy::default();
+    let mut ir_level_policy = IrLevelPolicy::LoudnessNormalized;
     let mut calibrate_input = false;
     let mut input_calibration_level_dbu = INPUT_CALIBRATION_LEVEL_DEFAULT_DBU;
     let mut output_mode = OutputMode::default();
     let mut output_mode_explicit = false;
-    let mut output_limit = OutputLimitPolicy::default();
+    let mut strict_calibration = false;
+    let mut dc_blocker = true;
+    let mut output_limit = OutputLimitPolicy::SoftClip;
     let mut diagnose = false;
     let mut diagnose_full = false;
     let mut slim_override = SlimOverride::Auto;
@@ -422,6 +429,13 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
                 ir_level_policy =
                     parse_ir_level_policy(&val_str).unwrap_or_else(|e| exit_with_error(e));
             }
+            Long("dc-blocker") => {
+                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val_str = val
+                    .into_string()
+                    .unwrap_or_else(|_| exit_with_error("Invalid --dc-blocker value."));
+                dc_blocker = parse_calibrate_input(&val_str).unwrap_or_else(|e| exit_with_error(e));
+            }
             Long("calibrate-input") => {
                 let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
                 let val_str = val
@@ -445,6 +459,9 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
                     .unwrap_or_else(|_| exit_with_error("Invalid --output-mode value."));
                 output_mode = parse_output_mode(&val_str).unwrap_or_else(|e| exit_with_error(e));
                 output_mode_explicit = true;
+            }
+            Long("strict-calibration") => {
+                strict_calibration = true;
             }
             Long("output-limit") => {
                 let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
@@ -476,6 +493,8 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
         input_calibration_level_dbu,
         output_mode,
         output_mode_explicit,
+        strict_calibration,
+        dc_blocker,
         output_limit,
         diagnose,
         diagnose_full,

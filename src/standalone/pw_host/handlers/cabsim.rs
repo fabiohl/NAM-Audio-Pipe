@@ -17,6 +17,7 @@ use std::sync::atomic::Ordering;
 pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
     rt_status: &RtStatusFlags,
     ir_raw_samples: Option<&[f32]>,
+    ir_raw_samples_r: Option<&[f32]>,
     ir_source_rate: u32,
     ir_level_policy: crate::standalone::cli_domain::IrLevelPolicy,
     _sys: &SystemSnapshot,
@@ -50,6 +51,7 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
 
     match build_cabsim_pair(
         raw_samples,
+        ir_raw_samples_r,
         ir_source_rate,
         target_host_rate,
         partition_size,
@@ -212,6 +214,7 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
 /// Builds a stereo-decoupled [`CabSimPair`] from the preserved original IR.
 fn build_cabsim_pair(
     raw_samples: &[f32],
+    raw_samples_r: Option<&[f32]>,
     ir_source_rate: u32,
     target_host_rate: u32,
     partition_size: usize,
@@ -220,29 +223,48 @@ fn build_cabsim_pair(
     if raw_samples.is_empty() {
         anyhow::bail!("IR has no samples");
     }
-    let mut samples: Vec<f32> = if ir_source_rate != 0 && ir_source_rate != target_host_rate {
-        CabSimIr::resample(raw_samples, ir_source_rate, target_host_rate).map_err(|e| {
-            anyhow::anyhow!("IR resample ({ir_source_rate} -> {target_host_rate} Hz): {e}")
-        })?
-    } else {
-        raw_samples.to_vec()
+    let resample_or_clone = |samples: &[f32]| -> anyhow::Result<Vec<f32>> {
+        if ir_source_rate != 0 && ir_source_rate != target_host_rate {
+            CabSimIr::resample(samples, ir_source_rate, target_host_rate).map_err(|e| {
+                anyhow::anyhow!("IR resample ({ir_source_rate} -> {target_host_rate} Hz): {e}")
+            })
+        } else {
+            Ok(samples.to_vec())
+        }
     };
-    let _ = crate::standalone::cli_domain::apply_ir_level_policy(
-        &mut samples,
-        policy,
-        target_host_rate,
-    );
+    let mut left = resample_or_clone(raw_samples)?;
+    let mut right = raw_samples_r.map(resample_or_clone).transpose()?;
+    match right.as_mut() {
+        Some(r) => {
+            let _ = neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy_stereo(
+                &mut left,
+                r,
+                policy,
+                target_host_rate,
+            );
+        }
+        None => {
+            let _ = neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy(
+                &mut left,
+                policy,
+                target_host_rate,
+            );
+        }
+    }
 
-    let build_adapter = || {
-        ConvEngine::new(&samples, partition_size)
+    let build_adapter = |samples: &[f32]| {
+        ConvEngine::new(samples, partition_size)
             .map_err(|e| anyhow::anyhow!("Cab-sim engine: {e}"))
             .and_then(|engine| {
                 CabSimAdapter::new(Box::new(engine))
                     .map_err(|e| anyhow::anyhow!("Cab-sim adapter: {e:?}"))
             })
     };
-    let l = build_adapter()?;
-    let r = build_adapter()?;
+    let l = build_adapter(&left)?;
+    let r = match right.as_deref() {
+        Some(right) => build_adapter(right)?,
+        None => build_adapter(&left)?,
+    };
     Ok(CabSimPair {
         l: Box::new(l),
         r: Box::new(r),

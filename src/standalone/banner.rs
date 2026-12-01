@@ -46,6 +46,24 @@ pub enum CabStatus {
 pub struct BannerRequest {
     /// Loaded model architecture (`None` = bypass, no model).
     pub model_arch: Option<String>,
+    /// User input trim in dB.
+    pub input_gain_db: f32,
+    /// User output trim in dB.
+    pub output_gain_db: f32,
+    /// Resolved input calibration gain in dB.
+    pub cal_in_db: f32,
+    /// Resolved output calibration/normalization gain in dB.
+    pub cal_out_db: f32,
+    /// Scalar gain applied by the cabinet IR level policy in dB.
+    pub cab_policy_db: f32,
+    /// Active gate topology label.
+    pub gate_mode: &'static str,
+    /// Gate opening threshold, `None` when the gate is off.
+    pub gate_threshold_db: Option<f32>,
+    /// Active IR level policy label.
+    pub ir_policy: &'static str,
+    /// Active playback output-limit policy label.
+    pub output_limit: &'static str,
     /// Cab-sim state.
     pub cab: CabStatus,
     /// Capture directory when `--record` is active.
@@ -170,6 +188,22 @@ pub fn render_banner(info: &BannerInfo, color: bool) -> String {
     );
     let _ = writeln!(out, "  Model     : {model}");
     let _ = writeln!(out, "  Cab-sim   : {cab}");
+    let gate = match info.request.gate_threshold_db {
+        Some(db) => format!("{} ({db:+.1} dB)", info.request.gate_mode),
+        None => "off".to_string(),
+    };
+    let _ = writeln!(
+        out,
+        "  Signal    : IN {:+.1} dB → CAL in {:+.1} / out {:+.1} dB → GATE {} → AMP → CAB ({} {:+.1} dB) → DC(5 Hz) → OUT {:+.1} dB → LIMIT {}",
+        info.request.input_gain_db,
+        info.request.cal_in_db,
+        info.request.cal_out_db,
+        gate,
+        info.request.ir_policy,
+        info.request.cab_policy_db,
+        info.request.output_gain_db,
+        info.request.output_limit,
+    );
     let _ = writeln!(
         out,
         "  Rate      : {rate} Hz | Quantum: {} samples ({quantum_ms:.2} ms)",

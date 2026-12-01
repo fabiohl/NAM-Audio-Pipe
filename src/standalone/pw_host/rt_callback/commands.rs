@@ -173,10 +173,14 @@ pub fn receive_commands(
     rt_status_for_process: &Arc<RtStatusFlags>,
     user_input_gain_mult: &mut f32,
     user_output_gain_mult: &mut f32,
+    smoother_input_gain: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_output_gain: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_cal_in: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_cal_out: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
     gate_params: &mut GateParams,
     threshold_open_sq: &mut f32,
     threshold_close_sq: &mut f32,
-    lut: &neural_amp_modeler_rs::math::dsp::gain_lut::GainLUT,
+    _lut: &neural_amp_modeler_rs::math::dsp::gain_lut::GainLUT,
     adaptive: &mut AdaptiveCompute,
 ) -> (bool, usize) {
     // Handler-side coalescing locals (canonical "handler owns scalar-coalescing
@@ -212,6 +216,8 @@ pub fn receive_commands(
                 payload,
                 model_input_mult_adj,
                 model_output_mult_adj,
+                smoother_cal_in,
+                smoother_cal_out,
                 current_nam_rate,
                 active_model_l,
                 active_model_r,
@@ -336,6 +342,8 @@ pub fn receive_commands(
                 payload,
                 model_input_mult_adj,
                 model_output_mult_adj,
+                smoother_cal_in,
+                smoother_cal_out,
                 current_nam_rate,
                 active_model_l,
                 active_model_r,
@@ -354,15 +362,20 @@ pub fn receive_commands(
     // after_drain — apply the coalesced scalar parameters (latest-wins).
     if let Some(mult) = pending_input_gain {
         *user_input_gain_mult = mult;
+        smoother_input_gain.set_target(mult);
         param_changed = true;
     }
     if let Some(mult) = pending_output_gain {
         *user_output_gain_mult = mult;
+        smoother_output_gain.set_target(mult);
         param_changed = true;
     }
     if let Some(params) = pending_gate {
-        let open_lin = lut.db_to_linear(params.threshold_open_db);
-        let close_lin = lut.db_to_linear(params.threshold_close_db);
+        let open_lin =
+            neural_amp_modeler_rs::math::dsp::gain_lut::db_to_linear_fast(params.threshold_open_db);
+        let close_lin = neural_amp_modeler_rs::math::dsp::gain_lut::db_to_linear_fast(
+            params.threshold_close_db,
+        );
         *threshold_open_sq = open_lin * open_lin;
         *threshold_close_sq = close_lin * close_lin;
         *gate_params = params;
@@ -409,6 +422,8 @@ fn install_load_model(
     payload: ParamPayload,
     model_input_mult_adj: &mut f32,
     model_output_mult_adj: &mut f32,
+    smoother_cal_in: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
+    smoother_cal_out: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
     current_nam_rate: &mut u32,
     active_model_l: &mut Option<Box<neural_amp_modeler_rs::models::StaticModel>>,
     active_model_r: &mut Option<Box<neural_amp_modeler_rs::models::StaticModel>>,
@@ -429,14 +444,25 @@ fn install_load_model(
         return;
     };
 
+    let initial_load = active_model_l.is_none() && active_model_r.is_none();
     if model_l.is_some() || model_r.is_some() {
         *model_input_mult_adj = input_mult_adj;
         *model_output_mult_adj = output_mult_adj;
+        smoother_cal_in.set_target(input_mult_adj);
+        smoother_cal_out.set_target(output_mult_adj);
         *current_nam_rate = sample_rate;
     } else {
         *model_input_mult_adj = 1.0;
         *model_output_mult_adj = 1.0;
+        smoother_cal_in.set_target(1.0);
+        smoother_cal_out.set_target(1.0);
         *current_nam_rate = 48_000;
+    }
+    if initial_load {
+        // The first model defines the startup calibration; snapping avoids an
+        // audible first-block fade from unity. Subsequent swaps keep ramping.
+        smoother_cal_in.snap_to_target();
+        smoother_cal_out.snap_to_target();
     }
 
     let old_l = std::mem::replace(active_model_l, model_l);

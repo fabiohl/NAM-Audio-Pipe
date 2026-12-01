@@ -174,6 +174,10 @@ pub struct StreamStatusFlags {
     /// Odd = write in progress; Even = clean snapshot.
     pub latency_sequence: AtomicU64,
 
+    /// Peak absolute output sample observed on the playback stream (`f32::to_bits`).
+    #[cfg(any(feature = "testing", feature = "heap-audit"))]
+    pub playback_peak_bits: AtomicU32,
+
     /// Coherent 64-bit atomic latency snapshot.
     /// High 32 bits: resampler latency in samples.
     /// Low 32 bits: cabsim latency in samples.
@@ -234,6 +238,8 @@ impl StreamStatusFlags {
             applied_oversample_latency: AtomicU32::new(0),
             applied_nam_rate: AtomicU32::new(0),
             latency_sequence: AtomicU64::new(0),
+            #[cfg(any(feature = "testing", feature = "heap-audit"))]
+            playback_peak_bits: AtomicU32::new(0),
             applied_latency_pair: AtomicU64::new(0),
             capture_host_now: AtomicI64::new(0),
             capture_host_ticks: AtomicU64::new(0),
