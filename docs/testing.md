@@ -234,7 +234,7 @@ Class A script. Budget: 110 lines. It runs the following steps in order and abor
 
 ### 3.2 Quick Discipline ([`utils/tests-quick.sh`](../utils/tests-quick.sh))
 
-Class A script with two invocations in the development profile: `cargo test --locked --features testing --no-fail-fast` (default `dual-mono`) and `cargo test --locked --no-default-features --features testing --no-fail-fast` (lean single-inference mono path). `#[ignore]` tests are skipped by construction; harnesses that assert per-channel `dual-mono` semantics are `#[cfg(feature = "dual-mono")]` and therefore absent from the lean run instead of producing false failures. Emits `scope=quick`, never builds release, never emits receipts, and must complete within 5 minutes with a warm cache.
+Class A script with two invocations in the development profile: `cargo test --locked --features testing --no-fail-fast` (default `dual-mono`) and `cargo test --locked --no-default-features --features testing --no-fail-fast` (lean single-inference mono path). `#[ignore]` tests are skipped by construction; harnesses that assert per-channel `dual-mono` semantics are `#[cfg(feature = "dual-mono")]` and therefore absent from the lean run instead of producing false failures. Emits `scope=full`, never builds release, never emits receipts, and must complete within 5 minutes with a warm cache.
 
 ### 3.3 Long Audit Suite ([`utils/tests-long.sh`](../utils/tests-long.sh))
 
@@ -261,7 +261,7 @@ Class B script, operator-only. It records every phase result instead of aborting
 
 Every phase writes `target/logs/long-<name>.log`. Each run appends its structured phases to the run-scoped staging receipt `target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl` (with the run-scoped `long-receipt.<NAM_RUN_ID>.partial.txt` text view). The canonical `target/logs/long-receipt.txt` and `target/logs/long-audit-receipt.jsonl` are replaced atomically only after `summary` and `validate` succeed on a complete run; a start, error, interruption or partial run never deletes or overwrites the previous canonical receipts.
 
-`--only <name>[,<name>]` accepts only canonical phase names. It sets `SCOPE=partial` and emits `MODE: partial`, preserving `target/long` and keeping the run-scoped staging files (`target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl`, the `long-receipt.<NAM_RUN_ID>.partial.txt` text view and the sibling partial fail-reasons file) without promoting them. Non-selected phases are recorded as `SKIPPED`. A partial receipt is audited cleanly but strictly rejected by `pipe_long_receipt certify`. Without `--only`, the receipt can be validated via `pipe_long_receipt validate [--strict]` and, only after success, certified for release.
+`--only <name>[,<name>]` (or `--only=<name>[,<name>]`) accepts only canonical non-empty phase names (missing, empty, or blank-component arguments fail before `lib_init` with exit code `2`). Any `kernel.perf_event_paranoid` adjustment via `sudo -n sysctl` occurs only after phase validation (so `--help` and invalid usage never alter the host), and every normal or post-init precondition exit restores it before `finish` so failure to restore `kernel.perf_event_paranoid` is recorded as `PHASE: paranoid-restore FAIL` and causes `RESULT: FAIL` with non-zero exit. It sets `SCOPE=partial` and emits `MODE: partial`, preserving `target/long` and keeping the run-scoped staging files (`target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl`, the `long-receipt.<NAM_RUN_ID>.partial.txt` text view and the sibling partial fail-reasons file) without promoting them. Non-selected phases are recorded as `SKIPPED`. A partial receipt is audited cleanly but strictly rejected by `pipe_long_receipt certify`. Without `--only`, the receipt can be validated via `pipe_long_receipt validate [--strict]` and, only after success, certified for release.
 
 #### 3.3.1 Hosted CI and Manual Long Workflow (GitHub Actions)
 
@@ -523,7 +523,16 @@ All automation scripts in `utils/` follow a lean, predictable contract designed 
 
 ---
 
-## 8. References
+## 8. Matriz de Cobertura (Higiene da Suíte — S8)
+
+Seguindo o critério *"sem testes para testes"*, a suíte de `NAM-Audio-Pipe` mantém apenas testes de produto, host PipeWire, DSP, gravação, CLI pública, empacotamento e integridade de fixtures (contagem quick padrão: `703 passed, 0 failed, 33 ignored`):
+
+- **Removidos (QA/receipts internos, 7 arquivos / 66 testes):** `src/bin/{pgo_workload,ab_opt_bench,pipe_long_receipt}_test.rs` e `src/receipt/{ab_opt,build,release,long}_test.rs`.
+- **Protegidos (mantidos):** pipeline RT/PipeWire, DSP, `recording`/`recording_fault_injection`, `e2e_cli`, `distribution_qa` e `fixtures_freshness`.
+
+---
+
+## 9. References
 
 - [NAM-Audio-Pipe Architecture](architecture.md) — Comprehensive threading model, host lifecycle, and memory layout.
 - [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) — Agnostic neural DSP engine.

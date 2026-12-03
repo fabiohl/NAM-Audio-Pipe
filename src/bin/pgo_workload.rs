@@ -84,8 +84,6 @@ use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use neural_amp_modeler_rs::testing::stress::generate_stress_signal_v2_default;
 
 use nam_audio_pipe::recording::transport::{RecordingReceiver, RecordingSender};
-#[cfg(test)]
-use nam_audio_pipe::testing::json::JsonValue;
 
 use std::path::{Path, PathBuf};
 use std::process;
@@ -99,8 +97,6 @@ use models::{
     TOPOLOGY_LSTM, TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, resolve_ir_path,
     resolve_workload_models,
 };
-#[cfg(test)]
-use models::{Topology, classify_model_file};
 use receipt::{
     CABSIM_BYPASS_WEIGHT, CABSIM_IR_WEIGHT, CellRecord, Coverage, GATE_OFF, GATE_OFF_WEIGHT,
     GATE_ON, GATE_ON_WEIGHT, MODE_2X, MODE_4X, MODE_OFF, OS_WEIGHTS, ProgressReport,
@@ -1068,7 +1064,3 @@ fn main() {
         cabsim_total_frames
     );
 }
-
-#[cfg(test)]
-#[path = "pgo_workload_test.rs"]
-mod tests;

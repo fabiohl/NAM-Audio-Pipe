@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # utils/_lib.sh — execução, logs e carrier tipado de NAM-Audio-Pipe (fases, gates, RESULT). Classe D (biblioteca). Sem cor, sem cópia pinada.
 # Uso: chamar lib_init após o parsing de help; concluir com trap_fail + finish.
-# Orçamento: 145          # wc -l + 10: lib_init com marcador RUN: de rodada local
+# Orçamento: 160          # wc -l + 10: lib_init com marcador RUN: e fecho de help/uso inválido via finish sem carrier (D4)
 LOG_DIR=target/logs
 NAM_RUN_ID="${NAM_RUN_ID:-}"
 PROJECT_DIR="$PWD"
@@ -38,6 +38,7 @@ gap() {
 # lib_quiet (filho dentro de fase do pai) só inibe summary/marker: o carrier obsoleto do
 # próprio filho continua sendo removido, então crash antes de finish nunca deixa veredito velho.
 lib_init() {
+    [ "${NO_CARRIER:-0}" = 1 ] && return 0
     mkdir -p "$LOG_DIR" || die "cannot create $LOG_DIR"
     local fresh=0
     if [ -z "$NAM_RUN_ID" ]; then NAM_RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"; fresh=1; fi
@@ -51,11 +52,19 @@ lib_init() {
     if [ "$fresh" = 1 ]; then emit "RUN: $NAM_RUN_ID"; fi
 }
 
-# usage_fail <msg> — flag inválida: exatamente um RESULT e exit 2, sem tocar em evidência.
-usage_fail() {
-    echo "RESULT: FAIL (0s) fails=uso gaps=none ($1)"
-    exit 2
+# Fecho sem persistência (D4): help e uso inválido emitem exatamente um RESULT
+# via finish, sem gravar carrier nem summary.txt; a evidência anterior fica intacta.
+NO_CARRIER=0
+usage_close() {
+    NO_CARRIER=1
+    case "$1" in
+        PASS) finish || true ;;
+        *)    FAILS+=("$2"); finish || true ;;
+    esac
+    return 0
 }
+usage_fail() { echo "ERROR: $1" >&2; usage_close FAIL uso; exit 2; }
+help_exit() { if [ $# -gt 0 ]; then printf '%s\n' "$*"; fi; usage_close PASS; exit 0; }
 
 # run_step <fase> <comando…> — Classe A: captura PIPESTATUS[0] e status do tee.
 run_step() {
@@ -119,10 +128,12 @@ finish() {
     [ ${#GAPS[@]} -gt 0 ] && s=PASS_WITH_GAPS
     { [ ${#FAILS[@]} -gt 0 ] || { [ "$STRICT" = 1 ] && [ ${#GAPS[@]} -gt 0 ]; }; } && s=FAIL
     [ "$EMIT_RC" -ne 0 ] && { FAILS+=("emit"); s=FAIL; }
-    carrier_write "$s" || s=FAIL
+    if [ "${NO_CARRIER:-0}" != 1 ]; then
+        carrier_write "$s" || s=FAIL
+    fi
     f_csv=$(IFS=,; printf '%s' "${FAILS[*]:-none}"); g_csv=$(IFS=,; printf '%s' "${GAPS[*]:-none}")
     line="RESULT: $s ($((SECONDS - T0))s) fails=$f_csv gaps=$g_csv scope=${SCOPE:-full}"
-    if [ "${lib_quiet:-}" != "1" ] && ! printf '%s\n' "$line" >> "$LOG_DIR/summary.txt" 2>/dev/null; then
+    if [ "${NO_CARRIER:-0}" != 1 ] && [ "${lib_quiet:-}" != "1" ] && ! printf '%s\n' "$line" >> "$LOG_DIR/summary.txt" 2>/dev/null; then
         e=1; echo "ERROR: cannot append summary.txt" >&2
         if [ "$s" != FAIL ]; then
             FAILS+=("emit"); s=FAIL; carrier_write "$s" || true

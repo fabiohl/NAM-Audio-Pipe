@@ -3,25 +3,13 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # tests-long.sh — long audit suite: soak, RT, live PipeWire, io_uring, offline parity and artifact certification. Classe B.
 # Uso: utils/tests-long.sh [--strict] [--artifact] [--only <nome>[,<nome>]] [-h|--help]
-# Orçamento: 380  # extração de evidências env + staging run-scoped e promoção atômica dos recibos
+# Orçamento: 405  # extração de evidências env + staging run-scoped, promoção atômica dos recibos e paranoid pós-validação
 # AI AGENTS MUST NEVER EXECUTE THIS SCRIPT DIRECTLY: execution is reserved for the human operator.
 # Structural validation is limited to --help.
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -o pipefail
 cd "$(dirname "$0")/.."
 . utils/_lib.sh
-PARANOID_ORIG=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)
-restore_paranoid() {
-    local cur
-    cur=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)
-    if [ -n "${PARANOID_ORIG:-}" ] && [ "$cur" != "$PARANOID_ORIG" ]; then
-        sudo -n sysctl -q -w kernel.perf_event_paranoid="$PARANOID_ORIG" 2>/dev/null || true
-    fi
-}
-trap restore_paranoid EXIT
-if [ "$PARANOID_ORIG" -gt 1 ]; then
-    sudo -n sysctl -q -w kernel.perf_event_paranoid=1 2>/dev/null || true
-fi
 LONG_TARGET_DIR="${CARGO_TARGET_DIR:-target/long}"
 CARGO_TARGET_DIR="$LONG_TARGET_DIR"
 export CARGO_TARGET_DIR
@@ -39,6 +27,8 @@ TGTS=()
 REQS=()
 NOT_RUN=0
 ONLY_PHASES=()
+ONLY_RAW=""
+HAS_ONLY=0
 # Fonte única da tabela de fases: nome canônico + descrição curta (usada por --help).
 PHASES=(
     "catch-all|Catch-all em release (suíte não-ignorada: e2e, distribution, stereo, --lib)"
@@ -68,12 +58,18 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --strict) STRICT=1; shift ;;
         --artifact) USE_ARTIFACT=1; shift ;;
-        --only) IFS=',' read -r -a ONLY_PHASES <<<"${2:?--only requer lista}"; shift 2 ;;
-        --only=*) IFS=',' read -r -a ONLY_PHASES <<<"${1#*=}"; shift ;;
-        -h|--help) usage; exit 0 ;;
+        --only) [ $# -ge 2 ] || usage_fail "tests-long.sh: --only requer ao menos uma fase"; ONLY_RAW="$2"; HAS_ONLY=1; shift 2 ;;
+        --only=*) ONLY_RAW="${1#*=}"; HAS_ONLY=1; shift ;;
+        -h|--help) usage; help_exit ;;
         *) usage_fail "tests-long.sh: flag não reconhecida '$1'" ;;
     esac
 done
+if [ "$HAS_ONLY" -eq 1 ]; then
+    [ -n "$ONLY_RAW" ] && [[ "$ONLY_RAW" != *, ]] || usage_fail "tests-long.sh: --only requer ao menos uma fase"
+    IFS=',' read -r -a ONLY_PHASES <<< "$ONLY_RAW"
+    [ "${#ONLY_PHASES[@]}" -ge 1 ] || usage_fail "tests-long.sh: --only requer ao menos uma fase"
+    for o in "${ONLY_PHASES[@]}"; do [ -n "$o" ] || usage_fail "tests-long.sh: --only requer ao menos uma fase"; done
+fi
 # Reuse the build run id so the independent build/long/certify processes
 # reconcile instead of each generating a different id.
 if [ -z "${NAM_RUN_ID:-}" ] && [ -s target/logs/build-run-id ]; then
@@ -86,6 +82,7 @@ lib_init; PHASE_NAME=phase-selection
 fail_precondition() {
     FAILS+=("${PHASE_NAME:-precondition}")
     emit "PHASE: ${PHASE_NAME:-precondition} FAIL rc=2 log=none ($1)"
+    if declare -F restore_paranoid >/dev/null; then restore_paranoid || true; fi
     finish || true
     exit 2
 }
@@ -94,6 +91,32 @@ for o in ${ONLY_PHASES[@]+"${ONLY_PHASES[@]}"}; do
     for p in "${PHASES[@]}"; do [ "${p%%|*}" = "$o" ] && valid=1; done
     [ "$valid" = 1 ] || fail_precondition "fase desconhecida: $o"
 done
+PARANOID_ORIG=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)
+restore_paranoid() {
+    local cur
+    cur=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)
+    if [ -n "${PARANOID_ORIG:-}" ] && [ "$cur" != "$PARANOID_ORIG" ]; then
+        if ! sudo -n sysctl -q -w kernel.perf_event_paranoid="$PARANOID_ORIG" 2>/dev/null; then
+            if [ "${FINISHED:-0}" != 1 ]; then
+                FAILS+=(paranoid-restore)
+                emit "PHASE: paranoid-restore FAIL"
+            else
+                echo "WARN: perf_event_paranoid not restored after RESULT" >&2
+            fi
+            return 1
+        fi
+    fi
+    return 0
+}
+on_exit_paranoid() {
+    local rc=$?
+    restore_paranoid || exit 1
+    exit "$rc"
+}
+trap on_exit_paranoid EXIT
+if [ "$PARANOID_ORIG" -gt 1 ]; then
+    sudo -n sysctl -q -w kernel.perf_event_paranoid=1 2>/dev/null || true
+fi
 # Seleção somente por nome canônico de fase.
 is_phase_selected() {
     local o
@@ -113,7 +136,11 @@ FAIL_REASONS="$LOG_DIR/long-audit-receipt.${NAM_RUN_ID}.partial.fail-reasons.jso
 [ ${#ONLY_PHASES[@]} -gt 0 ] && SCOPE="partial"
 if [ ${#ONLY_PHASES[@]} -eq 0 ] && [ "$LONG_TARGET_DIR" = "target/long" ]; then rm -rf target/long; fi
 rm -f "$RECEIPT" "$FAIL_REASONS" "$TEXT_RECEIPT"
-if [ "$USE_ARTIFACT" = 1 ]; then [ -f "$ARTIFACT_PATH" ] || fail_precondition "--artifact especificado mas $ARTIFACT_PATH não existe."; ARTIFACT_SHA256=$(sha256sum "$ARTIFACT_PATH" | awk '{print $1}'); fi
+if [ "$USE_ARTIFACT" = 1 ]; then
+    [ -f "$ARTIFACT_PATH" ] || fail_precondition "--artifact especificado mas $ARTIFACT_PATH não existe."
+    _hash_line=$(sha256sum "$ARTIFACT_PATH") || fail_precondition "sha256sum falhou em $ARTIFACT_PATH"
+    ARTIFACT_SHA256=${_hash_line%% *}
+fi
 HAS_CHRT_FIFO=0
 if command -v chrt >/dev/null 2>&1 && chrt -f 80 true >/dev/null 2>&1; then HAS_CHRT_FIFO=1; fi
 ensure_receipt_bin() {
@@ -349,6 +376,7 @@ if [ ${#ONLY_PHASES[@]} -eq 0 ] && [ "$LONG_RECEIPT_FAILED" -eq 0 ]; then
         || FAILS+=(receipt_validation)
 fi
 if [ ${#ONLY_PHASES[@]} -gt 0 ]; then SCOPE=partial; subset_tag=$(IFS=+; printf '%s' "${ONLY_PHASES[*]}"); emit "PHASE: phase-selection PASS only-subset:$subset_tag"; fi
+restore_paranoid || true
 for g in ${GAPS[@]+"${GAPS[@]}"}; do emit_text "GAP: $g"; done
 if [ ${#FAILS[@]} -gt 0 ]; then emit_text "OVERALL: FAILED"
 elif [ ${#ONLY_PHASES[@]} -gt 0 ]; then emit_text "OVERALL: PARTIAL (--only: recibo sem overall, não certificável)"

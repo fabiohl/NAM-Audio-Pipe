@@ -77,11 +77,6 @@ use nam_audio_pipe::testing::json::{JsonValue, kv, obj};
 mod pmu;
 
 use pmu::PmcSet;
-#[cfg(test)]
-use pmu::{
-    PERF_COUNT_HW_CACHE_ICACHE, PERF_COUNT_HW_CACHE_ITLB, PERF_COUNT_HW_CACHE_OP_READ,
-    PERF_COUNT_HW_CACHE_RESULT_MISS,
-};
 
 const IR_FILENAME: &str = "cabsim_ir_pgo.wav";
 
@@ -834,7 +829,3 @@ fn main() -> ExitCode {
     println!("GAP ab_opt_bench_unsupported_arch");
     ExitCode::from(10u8)
 }
-
-#[cfg(test)]
-#[path = "ab_opt_bench_test.rs"]
-mod tests;

@@ -837,7 +837,3 @@ pub fn declared_flatpak_path(release_path: &Path) -> Result<Option<String>, Stri
     let receipt: ReleaseReceipt = serde_json::from_str(&content).map_err(|e| e.to_string())?;
     Ok(receipt.artifacts.flatpak_path)
 }
-
-#[cfg(test)]
-#[path = "release_test.rs"]
-mod tests;

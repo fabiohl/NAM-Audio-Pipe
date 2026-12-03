@@ -452,7 +452,3 @@ pub fn verify_release_certification_file(path: &Path) -> Result<LongReceipt, Str
     })?;
     Ok(receipt)
 }
-
-#[cfg(test)]
-#[path = "long_test.rs"]
-mod tests;

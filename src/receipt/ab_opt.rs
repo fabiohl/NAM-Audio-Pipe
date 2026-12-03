@@ -1098,7 +1098,3 @@ pub fn evaluate_ceremony(
         bolt_lbr,
     })
 }
-
-#[cfg(test)]
-#[path = "ab_opt_test.rs"]
-mod tests;

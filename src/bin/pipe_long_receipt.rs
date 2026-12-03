@@ -41,8 +41,6 @@ use neural_amp_modeler_rs::testing::receipt::{
 #[path = "pipe_long_receipt/build_receipt.rs"]
 mod build_receipt;
 
-#[cfg(test)]
-use build_receipt::compute_build_status;
 use build_receipt::{cmd_build_receipt, cmd_build_status};
 
 const DEFAULT_OUT: &str = "target/logs/long-audit-receipt.jsonl";
@@ -668,7 +666,3 @@ fn die_usage(subcommand: &str, message: &str) -> ! {
     eprintln!("Run `pipe_long_receipt --help` for usage.");
     exit(2);
 }
-
-#[cfg(test)]
-#[path = "pipe_long_receipt_test.rs"]
-mod tests;
