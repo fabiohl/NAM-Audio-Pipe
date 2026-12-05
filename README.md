@@ -236,6 +236,8 @@ In live operation, `nam-audio-pipe` runs as a native PipeWire SPA client executi
 
 > **Why This Matters for Live Guitarists:** A complete standalone rig (WaveNet + CabSim + Noise Gate) executing within PipeWire uses only a fraction of a 64-sample quantum ($1.33\text{ ms}$ at 48 kHz). Musician players experience imperceptible latency indistinguishable from analog tube amplifiers, backed by ironclad real-time safety and zero audio dropouts.
 
+**Performance regression validation:** `benches/rt_gate.rs` is the relative Criterion suite for the Pipe-owned hot paths. `PIPE_Stage` covers SPA capture validation, `DspBridge` playback delivery, recording enqueue, saturated SPSC drain, and the RT log ring; `PIPE_Overhead` covers stress/production quanta, WAV/NAM cabinet-bypass crossfades, and the closed-gate CPU-skip path; `PIPE_FullCycle` anchors the full four-stage pipeline (SPA → A1/A2 + CabSim → recording → playback). All probes run outside the timed region. The hosted `long.yml` executes `cargo bench --features testing --bench rt_gate -- --test` as a functional smoke (no baseline, no latency assertion); relative `pipe-local` baselines and absolute `rt-deadline`/`rt-jitter` certification remain operator-only on an isolated core. `ab_opt_bench` drives the real four-stage pipeline for the PGO/BOLT ceremony.
+
 ---
 
 ## 🎛️ Musician's Playbook: Common CLI Recipes

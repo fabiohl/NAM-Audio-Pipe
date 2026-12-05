@@ -62,7 +62,7 @@ pub(crate) fn send_recording_metadata(
 ///
 /// The transport only accumulates the count (no zero copy on the RT thread);
 /// the I/O thread writes the zeros. Frames lost to a real transport overrun are
-/// deliberately **not** routed here — they go through [`record_overrun`] so
+/// deliberately **not** routed here — they go through `record_overrun` so
 /// intentional silence and loss stay distinguishable.
 #[inline(always)]
 pub fn send_recording_silence(

@@ -33,6 +33,8 @@ pub mod harness;
 #[cfg(test)]
 pub use cabsim_swap::drain_cabsims;
 pub use cabsim_swap::{CabSimSwapDrain, cabsim_swap_drain, drain_cabsims_with_slot_status};
+#[cfg(feature = "testing")]
+pub use commands::MAX_PARAM_BUDGET;
 pub use commands::{
     OsSwapDrain, STRUCTURAL_POPS_PER_CALLBACK, STRUCTURAL_SWAPS_PER_CALLBACK, SlimmableSwapDrain,
     drain_os_engines_with_status, drain_slimmable_models, os_swap_drain, receive_commands,
@@ -54,7 +56,7 @@ pub use process::process_dsp_buffer;
 pub use prologue::{PrologueOutcome, rt_quantum_prologue};
 pub use rate_sync::{RateSyncState, sync_rate};
 #[cfg(feature = "testing")]
-pub use recording_tx::send_recording_audio;
+pub use recording_tx::{send_recording_audio, send_recording_silence};
 #[cfg(test)]
 pub use resampler_swap::drain_resamplers;
 pub use resampler_swap::{ResamplerSwapDrain, drain_resamplers_with_status, resampler_swap_drain};

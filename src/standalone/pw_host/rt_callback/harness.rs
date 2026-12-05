@@ -761,6 +761,20 @@ impl SwapRtSide {
         unsafe { DspBridgeReader::new(self.bridge.as_ptr()) }
     }
 
+    /// Returns a capture-side writer for the harness's internal `DspBridge`.
+    ///
+    /// Intended for benchmarks that isolate the bridge publish/delivery stages:
+    /// the caller must remain single-threaded and must not invoke
+    /// [`Self::run_callback`] while the returned writer is alive, preserving
+    /// the single-producer SPSC contract.
+    pub fn bridge_writer(&self) -> DspBridgeWriter {
+        // SAFETY: `self.bridge` points to the harness-owned allocation that
+        // outlives this writer. No other writer exists while the caller owns
+        // this handle; `run_callback` must not run concurrently (documented
+        // single-producer contract).
+        unsafe { DspBridgeWriter::new(self.bridge.as_ptr()) }
+    }
+
     /// Changes the model's active NAM rate (drives `current_nam_rate`).
     pub fn set_nam_rate(&mut self, rate: u32) {
         self.state.current_nam_rate = rate;
@@ -1177,6 +1191,15 @@ impl RtSwapHarness {
     /// Returns a playback-side reader for the harness's internal `DspBridge`.
     pub fn bridge_reader(&self) -> DspBridgeReader {
         self.rt.bridge_reader()
+    }
+
+    /// Returns a capture-side writer for the harness's internal `DspBridge`.
+    ///
+    /// Benchmarks isolating the bridge publish/delivery stages must stay
+    /// single-threaded and must not invoke [`Self::run_callback`] while the
+    /// returned writer is alive (single-producer SPSC contract).
+    pub fn bridge_writer(&self) -> DspBridgeWriter {
+        self.rt.bridge_writer()
     }
 
     /// Configures the active gate topology (`Silence` vs `Musical`).

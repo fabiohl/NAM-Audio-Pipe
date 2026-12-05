@@ -197,6 +197,11 @@ jobs:
           sudo prlimit --memlock=unlimited:unlimited --pid "$$" || true
           ./utils/tests-long.sh --artifact --only \
             'catch-all,soak,heap-audit,concurrency,endurance,pw-resilience,pw-live,recording,offline-parity'
+      - name: Benchmark smoke (functional, non-RT)
+        # Functional only: runs every rt_gate preflight/post-bench assertion once
+        # without saving a Criterion baseline or asserting a latency statistic.
+        # Isolated-core timing comparisons stay operator-only.
+        run: cargo bench --locked --features testing --bench rt_gate -- --test
       - name: Write evidence manifest
         if: always()
         run: |

@@ -63,10 +63,11 @@ required-features = ["testing"]
 name = "pipe_ab_opt"
 path = "src/bin/pipe_ab_opt.rs"
 
-# RT regression gate Criterion harness: promotes the offline
-# rt_deadline real-load scenario to a per-scenario Criterion suite consumed by
-# the engine `nam_perf_gate` (coverage + machine verdict). Testing-only, because
-# the RT harness used to drive the callbacks is test-only.
+# RT regression gate Criterion harness: authoritative per-stage suite for the
+# Pipe-owned hot paths (four production stages, saturated command SPSC, cabinet
+# and gate paths). Diagnostic/comparative locally and a functional smoke in CI;
+# absolute RT deadline/jitter certification remains in tests/rt_metrics.rs
+# (pipe_long_receipt).
 [[bench]]
 name = "rt_gate"
 path = "benches/rt_gate.rs"

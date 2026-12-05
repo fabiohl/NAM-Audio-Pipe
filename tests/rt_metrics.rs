@@ -69,6 +69,21 @@
 //! condition to a hard assertion failure AND refuses to certify a PASS
 //! measured on an uncalibrated environment — a numeric pass below the limits
 //! on a non-calibrated host must fail, never emit a silent pass.
+//!
+//! # Scope boundary versus `benches/rt_gate.rs`
+//!
+//! This suite is the **absolute** certification gate run by Phase 3
+//! (`rt-deadline`) on an isolated core with `SCHED_FIFO`: it fails when the
+//! `p99`/`max` cycle exceeds 85% of the nominal quantum period.
+//! `rt_deadline_gate_10k_quantums` isolates the `RtSwapHarness` DSP loop, while
+//! `rt_deadline_full` measures all four production stages (SPA capture
+//! validation → DSP → recording enqueue → playback delivery) per cycle.
+//!
+//! `benches/rt_gate.rs` is the complementary **relative** Criterion regression
+//! suite for the Pipe-owned micro-stages (SPA capture, recording enqueue,
+//! `DspBridge` delivery, SPSC drain, cab/gate paths). It detects small
+//! regressions between commits that stay below the absolute 85% ceiling, so
+//! both mechanisms are intentional and neither replaces the other.
 
 mod common;
 
@@ -314,6 +329,11 @@ fn real_load_harness() -> RtSwapHarness {
 /// nanoseconds. Fails closed against the 85% budget; a miss on a noisy dev
 /// host is a typed `GAP:uncalibrated_environment`, on a calibrated RT
 /// machine a hard failure.
+///
+/// This gate isolates the `RtSwapHarness` DSP loop only. The complete
+/// four-stage cycle is certified by [`rt_deadline_full`] below; relative
+/// regression tracking between commits belongs to `benches/rt_gate.rs`, not
+/// to this absolute deadline ceiling.
 #[test]
 #[ignore = "RT deadline gate: 10k DSP quantums under an 85% nanosecond budget — long suite only (tests-long.sh Phase 3)"]
 fn rt_deadline_gate_10k_quantums() {
@@ -466,6 +486,11 @@ fn rt_deadline_gate_10k_quantums() {
 /// Fails closed against the budget:
 /// `TEST_RESULT[rt_deadline_full]=PASS max_ns=... budget_ns=... margin_pct=... {env_str}`
 /// or typed GAP on uncalibrated environment / missing SCHED_FIFO.
+///
+/// Absolute certification companion to [`rt_deadline_gate_10k_quantums`]:
+/// that gate isolates the DSP loop, this one charges the Pipe glue stages.
+/// Sub-ceiling regressions in those glue stages are tracked relatively by
+/// `benches/rt_gate.rs`.
 #[test]
 #[ignore = "RT deadline gate (full quantum): 10k complete pipeline cycles (capture + DSP + recording + playback) under 85% budget — long suite only (tests-long.sh Phase 3)"]
 fn rt_deadline_full() {

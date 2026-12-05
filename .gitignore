@@ -34,6 +34,8 @@ scratch.rs
 !tests/fixtures/**/*.json
 # Unified codegen symbol profile is JSON — do not ignore (T5.2)
 !utils/codegen-profile.json
+# Git-versioned performance contracts are JSON — do not ignore
+!docs/perf-contract_*.json
 
 # Proptest regression files (automatically generated)
 *.proptest-regressions

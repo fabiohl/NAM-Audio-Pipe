@@ -479,7 +479,13 @@ ticks() {
     fi
 }
 for model in "$@"; do
-    "$bin" -m "$model" -b 64 --gate off & pid=$!
+    extra=()
+    if [ -f tests/fixtures/models/cabsim_ir_pgo.wav ] && [[ "$model" == *wavenet_a1_standard.nam ]]; then
+        extra=(--cab tests/fixtures/models/cabsim_ir_pgo.wav)
+    elif [[ "$model" == *a2_example.nam ]]; then
+        extra=(--oversample 2x)
+    fi
+    "$bin" -m "$model" -b 64 --gate off "${extra[@]}" & pid=$!
     ready=0
     for _ in $(seq 1 40); do
         kill -0 "$pid" 2>/dev/null || break

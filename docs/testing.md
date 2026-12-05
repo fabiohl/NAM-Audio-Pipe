@@ -33,9 +33,9 @@ This document details the automated testing architecture, verification suites, r
   - `pgo_workload` (`src/bin/pgo_workload.rs`, `required-features = ["testing"]`): Synthetic training matrix generator for PGO.
   - `pipe_long_receipt` (`src/bin/pipe_long_receipt.rs`, `required-features = ["testing"]`): Receipt generator and validator for `tests-long.sh`.
   - `pipe_perf_gate` (`src/bin/pipe_perf_gate.rs`): CPU topology resolver for pinning RT and benchmark execution.
-  - `ab_opt_bench` (`src/bin/ab_opt_bench.rs`, `required-features = ["testing"]`): Microarchitectural DSP cycle evaluation harness.
+  - `ab_opt_bench` (`src/bin/ab_opt_bench.rs`, `required-features = ["testing"]`): Microarchitectural cycle evaluation harness driving the four production Pipe stages (SPA capture validation → `RtSwapHarness` DSP → recording pool → `DspBridge` playback delivery).
   - `pipe_ab_opt` (`src/bin/pipe_ab_opt.rs`): A/B optimization ceremony verdict evaluator.
-  - `rt_gate` (`benches/rt_gate.rs`, `required-features = ["testing"]`): Criterion benchmark for RT regression gates.
+  - `rt_gate` (`benches/rt_gate.rs`, `required-features = ["testing"]`): authoritative Criterion suite for the Pipe-owned RT hot paths (`PIPE_Stage`, `PIPE_Overhead`, `PIPE_FullCycle`).
 
 ---
 
@@ -250,7 +250,7 @@ Class B script, operator-only. It records every phase result instead of aborting
 | **`phase0`**       | `catch-all`      | `cargo test --locked --features testing --release --no-fail-fast` (non-ignored: `e2e_cli`, `distribution_qa`, `stereo_fidelity`, `activation_fidelity`, `fixtures_freshness`, `oversampling_latency`, `cabsim_partition_latency`, `calibration_modes_test`, `musical_gate_parity_test`, `cabinet_slot_and_bypass_test`, `ir_policy_and_output_limit_test`, `--lib`). | 900 s           | `target/logs/long-catch-all.log`      |
 | **`phase1`**       | `soak`           | `tests/soak_extended.rs` (320k blocks, compressed timeline) + `tests/swap_stress.rs`; asserts stable RSS.                                                                                                                                                                                                                                                            | 1800 s          | `target/logs/long-soak.log`           |
 | **`phase2`**       | `heap-audit`     | `cargo test --locked --features "testing heap-audit" --release` over `--lib` and `tests/swap_stress.rs`; asserts zero heap allocations on RT paths.                                                                                                                                                                                                                  | 1800 s          | `target/logs/long-heap-audit.log`     |
-| **`phase3`**       | `rt-deadline`    | `tests/rt_metrics.rs` (`deadline`, 10k quantums, DSP load < 85% of quantum budget; `SCHED_FIFO` when available).                                                                                                                                                                                                                                                     | 900 s           | `target/logs/long-rt-deadline.log`    |
+| **`phase3`**       | `rt-deadline`    | `tests/rt_metrics.rs` (`deadline`, 10k quantums): `rt_deadline_gate_10k_quantums` isolates the DSP loop and `rt_deadline_full` charges all four production stages; both fail above 85% of the quantum budget (`SCHED_FIFO` when available).                                                                                                                          | 900 s           | `target/logs/long-rt-deadline.log`    |
 | **`phase4`**       | `rt-jitter`      | `tests/rt_metrics.rs` (`jitter`, 10k callbacks under contention; tail jitter $p99.99 \le 0.75 \cdot T$ on isolated CPU).                                                                                                                                                                                                                                             | 900 s           | `target/logs/long-rt-jitter.log`      |
 | **`phase5`**       | `concurrency`    | `tests/rt_metrics.rs` (`concurrent`; 16 threads racing swap requests, stream transitions, and SPSC rings without deadlocks).                                                                                                                                                                                                                                         | 900 s           | `target/logs/long-concurrency.log`    |
 | **`phase6`**       | `endurance`      | `tests/endurance.rs` (real timeline at 48 kHz/64 frames, `NAM_ENDURANCE_SECONDS`; fail-closed validation windows, zero major faults, and `MAX_COMPACTION_MINOR_FAULTS` = 64 under `mlockall` + `compact_unevictable_allowed=1`).                                                                                                                                     | 1800 s          | `target/logs/long-endurance.log`      |
@@ -272,7 +272,7 @@ Every phase writes `target/logs/long-<name>.log`. Each run appends its structure
   - `linux-arm64-quick`: Blocking quick test gate on ARM64 (`ubuntu-26.04-arm`; bare-metal hardware and RT-deadline certification remain unperformed on ARM).
   - `msrv`: Enforces minimum supported Rust version (`1.99.0`) using `--locked --all-targets --all-features`.
   - **Deterministic Provenance**: Each job sources [`variables.env`](../variables.env) (`ENGINE_COMMIT`), writes `target/logs/ci-provenance.log`, and uploads `target/logs/**` (including `*-status.tsv` carriers).
-- **`long.yml`:** Operator-triggered manual workflow (`workflow_dispatch`, zero inputs, `timeout-minutes: 300`). Provisions the C++ parity oracle (`NAM_CORE_RENDER_BIN`), a private D-Bus session, and persistent PipeWire sink/source nodes (`ci-null-sink`, `ci-null-source`). Executes hosted-safe phases (`catch-all`, `soak`, `heap-audit`, `concurrency`, `endurance`, `pw-resilience`, `pw-live`, `recording`, `offline-parity`), leaving isolated hardware phases (`rt-deadline`, `rt-jitter`) for bare-metal operator execution.
+- **`long.yml`:** Operator-triggered manual workflow (`workflow_dispatch`, zero inputs, `timeout-minutes: 300`). Provisions the C++ parity oracle (`NAM_CORE_RENDER_BIN`), a private D-Bus session, and persistent PipeWire sink/source nodes (`ci-null-sink`, `ci-null-source`). Executes hosted-safe phases (`catch-all`, `soak`, `heap-audit`, `concurrency`, `endurance`, `pw-resilience`, `pw-live`, `recording`, `offline-parity`), leaving isolated hardware phases (`rt-deadline`, `rt-jitter`) for bare-metal operator execution. After the long QA phase, a dedicated `Benchmark smoke (functional, non-RT)` step runs `cargo bench --locked --features testing --bench rt_gate -- --test`, exercising every `rt_gate` preflight/post-bench assertion once without saving a baseline or asserting a latency statistic.
 
 ### 3.4 Integrated Scenario Matrix
 
@@ -346,7 +346,7 @@ The operator (or external release automation) runs exactly three sequential comm
 
 ### 4.2 A/B Optimization Ceremony & Promotion Policy
 
-The A/B optimization ceremony (`utils/ab-opt-ceremony.sh` and `pipe_ab_opt compare`) evaluates DSP cycles across all canonical topologies (`wavenet_a1`, `wavenet_a2`, `lstm`) over at least 3 measured runs. The promotion rule operates on median `p99` cycles per topology with an explicit 1.0% margin (`PROMOTION_MARGIN_PCT = 1.0%`):
+The A/B optimization ceremony (`utils/ab-opt-ceremony.sh` and `pipe_ab_opt compare`) evaluates DSP cycles across all canonical topologies (`wavenet_a1`, `wavenet_a2`, `lstm`) over at least 3 measured runs. `ab_opt_bench` drives the complete production cycle — SPA capture validation, `RtSwapHarness` DSP (`run_capture_dsp_pipeline` with smoothers/gate/CabSim/oversampling), recording pool enqueue and `DspBridge` playback delivery — while recycling recording slots outside the timed window, so PGO/BOLT profiles cover the Pipe-owned glue code rather than only the bare engine loop. The promotion rule operates on median `p99` cycles per topology with an explicit 1.0% margin (`PROMOTION_MARGIN_PCT = 1.0%`):
 
 - **`PGO-ONLY`**: Satisfied when, for **all** topologies $t$:
   $$\text{median}(p99_{\text{pgo}}[t]) \le \text{median}(p99_{\text{plain}}[t]) \times (1 - 0.010)$$
@@ -370,6 +370,59 @@ LLVM BOLT requires hardware branch sampling via Intel Last Branch Records (LBR, 
 3. **`PLAIN-ONLY` Fallback (`UNOPTIMIZED`)**: When PGO does not beat the plain baseline by $\ge 1.0\%$ across all topologies (`verdict_reason=pgo_margin_not_met`), the plain compiler release binary (`RUSTFLAGS="-C target-cpu=x86-64-v3"`) is proven to have lower latency and lower jitter (e.g. dense SIMD/AVX2 WaveNet loops without complex branching). `build-release.sh` skips PGO instrumentation/use cycles and skips BOLT, compiling directly in plain release mode. It records `bolt_status=skipped_unoptimized` and `bolt_proof=fallback_plain`.
 4. Under `--strict`, once a valid ceremony receipt passes the `env_verify` preflight, `build-release.sh` completes with `PASS` and delivers the certified binary without failure for all valid optimization verdicts (`PGO+BOLT`, `PGO-ONLY`, and `fallback_plain`).
 5. In `--certify`, `evaluate_certification` accepts proven `PGO-ONLY` (recording `verdict="PGO-ONLY"`) and proven plain fallback (recording `verdict="PLAIN-ONLY"`, `status="CERTIFIED"`), verifying that the release binary matches the proven optimal configuration.
+
+#### 4.2.1 Absolute deadline gates vs. relative Criterion gates
+
+`tests/rt_metrics.rs` and `benches/rt_gate.rs` are complementary, not redundant:
+
+- **`tests/rt_metrics.rs` (`rt-deadline`, Phase 3)** is the **absolute** certification gate. It runs on an isolated core with `SCHED_FIFO` and fails when `p99`/`max` exceeds 85% of the nominal quantum budget over 10,000 quantums. `rt_deadline_gate_10k_quantums` isolates the `RtSwapHarness` DSP loop, while `rt_deadline_full` charges all four production stages (SPA capture validation, DSP, recording enqueue, playback delivery) per cycle.
+- **`benches/rt_gate.rs`** is the **relative** Criterion regression suite for the Pipe-owned micro-stages. It detects small regressions between commits — including changes that remain below the absolute 85% ceiling — and is executed as a functional smoke in CI (`-- --test`), never as a jitter/deadline certification.
+
+Both mechanisms must be preserved: the deadline suite certifies the shipping artifact, and the Criterion suite localizes regressions in the Pipe glue code that the engine-only loop cannot see.
+
+#### 4.2.2 `rt_gate` groups and execution
+
+`benches/rt_gate.rs` uses a deterministic AC excitation (`sin(2π·440·t)` on L,
+`-0.7·L` on R) and three groups of surgical targets:
+
+| Group | Targets | Purpose |
+|:--|:--|:--|
+| **`PIPE_Stage`** | `SPA_Capture_Validate_64`, `Bridge_Playback_Deliver_64`, `Recording_Enqueue_Audio_64`, `Recording_Enqueue_Silence_64`, `SPSC_Drain_Saturated`, `RtLogRing_Push_64` | Pipe-owned micro-stages, batched 64×. Recording batches recycle all pool slots outside the timer; the log ring uses an isolated producer with no global install. |
+| **`PIPE_Overhead`** | `Passthrough_64`, `Passthrough_256`, `CabBypass_Crossfade_WAV_64`, `CabBypass_Crossfade_NAM_64`, `Gate_EcoSilence_Closed_64` | `RtSwapHarness` orchestration and Pipe-only resources: stress and production quanta, WAV/neural cabinet bypass crossfade, and the closed-gate CPU-skip path. |
+| **`PIPE_FullCycle`** | `RealLoad_4Stage_64`, `RealLoad_4Stage_256` | End-to-end anchors mirroring `rt_deadline_full`: SPA capture → A1/A2 + CabSim DSP → recording enqueue → playback delivery. |
+
+All preflight/post-bench invariants (finite samples, non-silent effect,
+`out_l != out_r` on stereo scenarios, zero recording overruns) run strictly
+outside the timed region; the measured loops contain no assertions, logging,
+allocations or pool recycling.
+
+Local relative measurement on the notebook uses the CPU topology resolver:
+
+```bash
+cargo build --locked --release --bin pipe_perf_gate
+./target/release/pipe_perf_gate pin -- cargo bench --locked --features testing --bench rt_gate -- --save-baseline pipe-local
+```
+
+The functional smoke is host-agnostic and is the only `rt_gate` form accepted
+in shared CI runners:
+
+```bash
+cargo bench --locked --features testing --bench rt_gate -- --test
+```
+
+The expected group prefixes are pinned 1:1 in `benches/rt_gate.manifest`. Local regression tracking against a versioned hardware-class contract (`docs/perf-contract_<hardware_class>.json`, tolerance $\max(\text{base} \times 1.1, \text{base} + 0.05\text{ µs})$ across all 13 `MICRO_BATCH = 64` targets) is executed via `utils/perf-contract.sh --check` / `--save` (`pipe_perf_gate contract`).
+
+**GitHub CI vs. notebook separation:** `long.yml` runs exactly the
+`-- --test` smoke above as a dedicated `Benchmark smoke (functional, non-RT)`
+step. It never passes `--save-baseline`, never compares timings, and never
+selects `rt-deadline`/`rt-jitter`; a shared hosted runner cannot produce a
+stable Criterion median. Relative `pipe-local` baselines and absolute
+`tests/rt_metrics.rs` certification are operator-only, executed on the
+notebook with an isolated core and `performance` governor. `ab_opt_bench`
+drives the real four-stage Pipe pipeline (SPA capture → `RtSwapHarness` DSP →
+recording pool → `DspBridge` delivery) for the PGO/BOLT ceremony and is not
+part of the hosted smoke.
+
 
 ### 4.3 PGO Workload Coverage Matrix
 
@@ -412,6 +465,7 @@ All test commands must be executed from the root of the `./NAM-Audio-Pipe/` repo
 | **`utils/lints.sh`**           | Class A: formatting applied (verified in CI), check/clippy matrix, doc, SPDX, packaging.                       | Continuous / Every commit        |
 | **`utils/tests-quick.sh`**     | Class A: dev-profile `cargo test` across `dual-mono` and lean mono, skipping `#[ignore]`.                      | Pre-merge / Fast testing         |
 | **`utils/tests-long.sh`**      | Class B: 11-phase comprehensive audit (catch-all, soak, zero-alloc, RT, endurance, live PipeWire, f64 parity). | Operator / Release qualification |
+| **`utils/perf-contract.sh`**   | Class A: versioned `rt_gate` Criterion contract (`--check`/`--save` against `docs/perf-contract_<hardware_class>.json`). | Operator regression verification |
 | **`utils/build-release.sh`**   | Class C: multi-stage PGO/BOLT compilation, packaging, artifact delivery, and certification.                    | Production releases              |
 | **`utils/ab-opt-ceremony.sh`** | Class D: plain vs PGO vs PGO+BOLT statistical A/B micro-benchmark ceremony for BOLT promotion proof.           | Operator / Pre-release BOLT gate |
 | **`utils/miri-audit.sh`**      | Class D: out-of-band formal aliasing and data-race audit for lock-free memory structures and the host's Box-derived raw-pointer lifecycle (`tests/aliasing_harness.rs`). | Maintenance / Unsafe code audit  |
@@ -493,7 +547,7 @@ All automation scripts in `utils/` follow a lean, predictable contract designed 
 
 | Class                         | Scripts                          | Error Handling                                                                                      | Rationale                                                             |
 |:----------------------------- |:-------------------------------- |:--------------------------------------------------------------------------------------------------- |:--------------------------------------------------------------------- |
-| **Class A — Interactive**     | `lints.sh`, `tests-quick.sh`     | `set -euo pipefail`; aborts on first failure; `ERR` trap emits `RESULT: FAIL`.                      | Real-time developer loops; immediate failure conserves cycles.        |
+| **Class A — Interactive**     | `lints.sh`, `tests-quick.sh`, `perf-contract.sh` | `set -euo pipefail`; aborts on first failure; `ERR` trap emits `RESULT: FAIL`.                      | Real-time developer loops; immediate failure conserves cycles.        |
 | **Class B — Decoupled Audit** | `tests-long.sh`                  | `set -o pipefail` (no `-e`, no `-u`); every phase records its status; exit `1` if any phase failed. | Pre-release audits collect all phase evidence without aborting early. |
 | **Class C — Build**           | `build-release.sh`               | `set -euo pipefail`; aborts on first failure.                                                       | An intermediate build failure invalidates all downstream artifacts.   |
 | **Class D — Manual Tool**     | `miri-audit.sh`, `mod-update.sh` | `set -euo pipefail`.                                                                                | Operator-supervised, opt-in tools.                                    |

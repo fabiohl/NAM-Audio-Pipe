@@ -9,8 +9,15 @@
 //! process before exec'ing the command.
 //!
 //! Usage:
-//!   pipe_perf_gate pick-core [--bench-core `<N>`]
-//!   pipe_perf_gate pin [--bench-core `<N>`] -- `<command>` [args...]
+//! ```text
+//! pipe_perf_gate pick-core [--bench-core <N>]
+//! pipe_perf_gate pin [--bench-core <N>] -- <command> [args...]
+//! pipe_perf_gate contract (--check|--save) [<contract.json>]
+//! ```
+
+#[cfg(all(target_os = "linux", feature = "testing"))]
+#[path = "pipe_perf_gate_contract.rs"]
+mod contract;
 
 #[cfg(target_os = "linux")]
 fn main() {
@@ -26,7 +33,8 @@ fn main() {
     fn print_usage() {
         eprintln!(
             "usage: pipe_perf_gate pick-core [--bench-core <N>]\n       \
-             pipe_perf_gate pin [--bench-core <N>] -- <command> [args...]"
+             pipe_perf_gate pin [--bench-core <N>] -- <command> [args...]\n       \
+             pipe_perf_gate contract (--check|--save) [<contract.json>]"
         );
     }
 
@@ -118,6 +126,17 @@ fn main() {
             let err = Command::new(command).args(&args[sep + 2..]).exec();
             eprintln!("pipe_perf_gate: cannot exec {command}: {err}");
             exit(127);
+        }
+        "contract" => {
+            #[cfg(feature = "testing")]
+            {
+                exit(contract::run(&args[1..]));
+            }
+            #[cfg(not(feature = "testing"))]
+            {
+                eprintln!("pipe_perf_gate: `contract` requires `--features testing`");
+                exit(2);
+            }
         }
         _ => usage(),
     }

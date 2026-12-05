@@ -138,9 +138,12 @@ pub const MAX_BRINGUP_SUPPRESSED_POLLS: u32 = 32;
 pub use rt_callback::harness::RtSwapHarness;
 #[cfg(feature = "testing")]
 pub use rt_callback::{
-    PrologueOutcome, RateSyncState, handle_spa_pair_fail_closed, resolve_capture_chunk_window,
-    send_recording_audio, try_slimmable_rebuild,
+    MAX_PARAM_BUDGET, PrologueOutcome, RateSyncState, handle_spa_pair_fail_closed,
+    resolve_capture_chunk_window, send_recording_audio, send_recording_silence,
+    try_slimmable_rebuild,
 };
+#[cfg(feature = "testing")]
+pub use rt_log_ring::TestingLogRingProbe;
 
 // Re-exports for test module compatibility (pw_host_test.rs).
 #[cfg(test)]

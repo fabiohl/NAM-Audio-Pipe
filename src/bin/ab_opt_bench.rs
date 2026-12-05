@@ -8,14 +8,19 @@
 //!
 //! # What it measures
 //!
-//! Runs a deterministic, fixed DSP workload (the same cell configuration across
-//! every measured binary) in a tight loop and retains, per run:
+//! Runs a deterministic, fixed workload (the same cell configuration across
+//! every measured binary) through the **four production stages of
+//! `NAM-Audio-Pipe`** in a tight loop and retains, per run:
 //!
-//! * **Production capture path:** the cell drives
-//!   [`capture_dsp_pipeline_streaming`] — the exact function the capture
-//!   `process()` callback uses in production — through the
-//!   `StreamingResampleBuffer` adapter, at the production quantum (256 frames).
-//!   The retired block-wise `capture_dsp_pipeline` is never measured.
+//! * **Full Pipe cycle:** capture SPA validation
+//!   (`resolve_capture_chunk_window` + `handle_spa_pair_fail_closed`) →
+//!   `RtSwapHarness::run_callback` (the real
+//!   `run_capture_dsp_pipeline` with `ParamSmoother`s, gate, CabSim and
+//!   oversampling) → recording pool enqueue (`send_recording_audio`) →
+//!   `DspBridge` playback delivery (`deliver_playback_pair_fail_closed`), at
+//!   the production quantum (256 frames). The retired block-wise
+//!   `capture_dsp_pipeline` and the bare `capture_dsp_pipeline_streaming`
+//!   shortcut are never measured.
 //! * **Per-block cycles** (serialized `RDTSC`) — min/mean/p50/p99/p999/max in
 //!   cycles and nanoseconds. The **p99 and max** are the tail latency the
 //!   promotion rule is judged on.
@@ -45,33 +50,33 @@
 //! > and pins to the optimal CPU (best-effort); the promotion rule still
 //! > requires a reproducible gain across all runs before BOLT is announced.
 
-use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use neural_amp_modeler_rs::common::params::AdaptiveComputeMode;
-use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
-use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
 use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
-use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
 use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
-use neural_amp_modeler_rs::dsp::pipeline::{
-    DspBridge, DspBridgeWriter, DspPipelineContext, MAX_RESAMP_BUF, StreamingDspBuffers,
-    capture_dsp_pipeline_streaming,
-};
-use neural_amp_modeler_rs::dsp::resampler::NamResampler;
-use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
+use neural_amp_modeler_rs::dsp::pipeline::{DspBridgeReader, MAX_RESAMP_BUF};
 use neural_amp_modeler_rs::loader::dispatcher::build_model;
 use neural_amp_modeler_rs::loader::nam_json::parse_nam_json;
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use neural_amp_modeler_rs::testing::stress::generate_stress_signal_v2_default;
 
+use nam_audio_pipe::recording::{
+    OVERRUN_COUNT, OVERRUN_FRAMES_COUNT, RecordingReceiver, RecordingSender,
+    create_recording_transport,
+};
+use nam_audio_pipe::standalone::pw_host::output_pw::deliver_playback_pair_fail_closed;
+use nam_audio_pipe::standalone::pw_host::{
+    RtSwapHarness, handle_spa_pair_fail_closed, resolve_capture_chunk_window, send_recording_audio,
+};
 use nam_audio_pipe::standalone::rt_setup::affinity::select_optimal_cpu;
 use nam_audio_pipe::testing::bench::{Stats, measure_freq_ghz_x1000, pin_thread, rdtsc_cycles};
 use nam_audio_pipe::testing::json::{JsonValue, kv, obj};
+use pipewire::spa::sys::spa_chunk;
 
 #[path = "ab_opt_bench/pmu.rs"]
 mod pmu;
@@ -205,14 +210,170 @@ struct CellCfg {
     cabsim_ir: bool,
 }
 
-/// Runs `blocks` DSP blocks for one `CellCfg`, returning the per-block
-/// serialized cycle counts.
+/// Owns every buffer/transport used by the four production Pipe stages so the
+/// warmup and measured loops share one preallocated, steady-state instance.
 ///
-/// Only the block loop is timed; the one-time machinery construction is
-/// outside the measured window (it would pollute the tail-latency envelope).
-/// Warmup and measurement run on the SAME instance: `warmup` blocks are run first
-/// without recording latency samples, and when `warmup` finishes, PMU counters are
-/// reset/enabled and the remaining `blocks` are measured directly on the warmed instance.
+/// Pointers are cached as `usize` (as the production SPA contract expects) and
+/// the backing `Vec`s are never resized, so they stay valid for the whole run.
+struct PipeRun {
+    harness: RtSwapHarness,
+    bridge_reader: DspBridgeReader,
+    recording_sender: RecordingSender,
+    recording_receiver: RecordingReceiver,
+    quantum: usize,
+    max_bytes: usize,
+    cap_l: Vec<f32>,
+    cap_r: Vec<f32>,
+    pb_l: Vec<f32>,
+    pb_r: Vec<f32>,
+    cap_chunk_l: spa_chunk,
+    cap_chunk_r: spa_chunk,
+    pb_chunk_l: spa_chunk,
+    pb_chunk_r: spa_chunk,
+    cap_ptr_l: usize,
+    cap_ptr_r: usize,
+    pb_ptr_l: usize,
+    pb_ptr_r: usize,
+    last_bridge_gen: u64,
+}
+
+/// Outcome of one complete four-stage cycle.
+struct StageResult {
+    n_pw: usize,
+    capture_ok: bool,
+    delivered: Option<usize>,
+}
+
+impl PipeRun {
+    /// Executes one complete production cycle:
+    /// `capture SPA validate → run_callback (DSP) → recording enqueue → playback
+    /// delivery`. No allocation and no logging occur in this function.
+    fn step(&mut self) -> StageResult {
+        // Stage 1: capture SPA validation (production fail-closed contract).
+        let cap_chunk_l_ptr = &raw mut self.cap_chunk_l;
+        let cap_chunk_r_ptr = &raw mut self.cap_chunk_r;
+        let rt_status = self.harness.rt_status();
+        let win_l = resolve_capture_chunk_window(
+            cap_chunk_l_ptr,
+            self.cap_ptr_l,
+            self.max_bytes,
+            self.cap_ptr_r,
+            self.max_bytes,
+            rt_status,
+        );
+        let win_r = resolve_capture_chunk_window(
+            cap_chunk_r_ptr,
+            self.cap_ptr_l,
+            self.max_bytes,
+            self.cap_ptr_r,
+            self.max_bytes,
+            rt_status,
+        );
+        let capture_ok = if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
+            handle_spa_pair_fail_closed(
+                self.cap_ptr_l,
+                self.max_bytes,
+                cap_chunk_l_ptr,
+                off_l,
+                sz_l,
+                self.cap_ptr_r,
+                self.max_bytes,
+                cap_chunk_r_ptr,
+                off_r,
+                sz_r,
+                rt_status,
+            )
+            .is_some()
+        } else {
+            false
+        };
+
+        // Stage 2: real DSP callback (prologue drains + run_capture_dsp_pipeline).
+        let n_pw = self
+            .harness
+            .run_callback(&mut self.cap_l, &mut self.cap_r, self.quantum);
+
+        // Stage 3: recording pool enqueue (real SPSC transport).
+        send_recording_audio(
+            &mut self.recording_sender,
+            n_pw,
+            &self.cap_l,
+            &self.cap_r,
+            None,
+        );
+
+        // Stage 4: DspBridge playback delivery through the SPA fail-closed path.
+        let pb_chunk_l_ptr = &raw mut self.pb_chunk_l;
+        let pb_chunk_r_ptr = &raw mut self.pb_chunk_r;
+        let (pb_ptr_l, pb_ptr_r, max_bytes) = (self.pb_ptr_l, self.pb_ptr_r, self.max_bytes);
+        let rt_status = self.harness.rt_status();
+        let delivered = self
+            .bridge_reader
+            .read_block(&mut self.last_bridge_gen, |src_l, src_r| {
+                let n_bytes = std::mem::size_of_val(src_l);
+                // SAFETY: the playback pointers/chunks are the live preallocated
+                // buffers of this run; the fail-closed helper validates the pair
+                // before forming any slice.
+                unsafe {
+                    deliver_playback_pair_fail_closed(
+                        pb_ptr_l,
+                        max_bytes,
+                        pb_chunk_l_ptr,
+                        pb_ptr_r,
+                        max_bytes,
+                        pb_chunk_r_ptr,
+                        src_l.as_ptr(),
+                        src_r.as_ptr(),
+                        n_bytes,
+                        rt_status,
+                    )
+                }
+            })
+            .flatten();
+
+        StageResult {
+            n_pw,
+            capture_ok,
+            delivered,
+        }
+    }
+
+    /// Returns every recording slot to the pool **outside** the timed window.
+    /// Without this recycling `POOL_CAPACITY = 256` saturates and every later
+    /// block degrades into a pure overrun counter increment.
+    fn recycle_recording(&mut self) {
+        while let Some(in_flight) = self.recording_receiver.pool_consumer_mut().try_pop() {
+            let _ = in_flight.release();
+        }
+    }
+}
+
+/// Fills `cap_l`/`cap_r` with the deterministic stress signal, keeping the two
+/// channels distinct (`stereo_offset > 0`) so the pipeline never collapses to
+/// mono during PGO/BOLT profile collection.
+fn fill_capture(
+    cap_l: &mut [f32],
+    cap_r: &mut [f32],
+    signal: &[f32],
+    signal_offset: &mut usize,
+    stereo_offset: usize,
+) {
+    for j in 0..cap_l.len() {
+        let idx = (*signal_offset + j) % signal.len();
+        cap_l[j] = signal[idx];
+        cap_r[j] = signal[(idx + stereo_offset) % signal.len()];
+    }
+    *signal_offset = (*signal_offset + cap_l.len()) % signal.len();
+}
+
+/// Runs `blocks` complete four-stage Pipe cycles for one `CellCfg`, returning
+/// the per-block serialized cycle counts.
+///
+/// Only the block loop is timed; the one-time machinery construction is outside
+/// the measured window (it would pollute the tail-latency envelope). Warmup and
+/// measurement run on the SAME harness instance: `warmup` blocks prime the
+/// models/cab/OS swaps and caches, then PMU counters are reset/enabled and the
+/// remaining `blocks` are measured directly on the warmed pipeline.
 fn run_measured(
     path: &Path,
     cfg: &CellCfg,
@@ -235,63 +396,28 @@ fn run_measured(
     });
     let model_sr = model_data.sample_rate.unwrap_or(48_000.0) as u32;
 
-    let mut opt_model_l: Option<Box<StaticModel>> = match build_model(&model_data) {
+    let model_l: Box<StaticModel> = match build_model(&model_data) {
         Ok(mut m) => {
             m.prewarm(2048);
-            Some(m)
+            m
         }
         Err(e) => {
             eprintln!("ab_opt_bench: FATAL: model L build failed: {e}");
             std::process::exit(1);
         }
     };
-    let mut opt_model_r: Option<Box<StaticModel>> = match build_model(&model_data) {
+    let model_r: Box<StaticModel> = match build_model(&model_data) {
         Ok(mut m) => {
             m.prewarm(2048);
-            Some(m)
+            m
         }
         Err(e) => {
             eprintln!("ab_opt_bench: FATAL: model R build failed: {e}");
             std::process::exit(1);
         }
     };
-
-    let mut resampler = NamResampler::new_simple(rate, model_sr).unwrap_or_else(|e| {
-        eprintln!("ab_opt_bench: FATAL: resampler {rate}→{model_sr} failed: {e}");
-        std::process::exit(1);
-    });
-    // Measure the production pipeline exactly — the capture callback
-    // drives the neural stage through the streaming resampler adapter
-    // (`capture_dsp_pipeline_streaming`), never the retired block-wise
-    // `capture_dsp_pipeline`. The buffer mirrors `CaptureState::init`
-    // (`StreamingResampleBuffer::new(host_rate, model_rate, MAX_RESAMP_BUF)`).
-    let mut stream_resample = StreamingResampleBuffer::new(rate, model_sr, MAX_RESAMP_BUF)
-        .unwrap_or_else(|e| {
-            eprintln!("ab_opt_bench: FATAL: streaming resampler {rate}→{model_sr} failed: {e}");
-            std::process::exit(1);
-        });
     let target_rate = model_sr.max(rate);
-    let mut conv = if cabsim_ir {
-        Some(build_cabsim_pair(ir_path, target_rate, quantum))
-    } else {
-        None
-    };
 
-    let gate_params = GateParams::default();
-    let mut silence_hysteresis = DynamicHysteresis::new();
-    let mut mono_hysteresis = DynamicHysteresis::new();
-    let mut process_mono = false;
-    let rt_status = RtStatusFlags::default();
-    let mut adaptive = AdaptiveCompute::new(AdaptiveComputeMode::Off);
-    let mut bridge = DspBridge::new_boxed();
-
-    let mut resamp_out_l = vec![0.0; MAX_RESAMP_BUF];
-    let mut resamp_out_r = vec![0.0; MAX_RESAMP_BUF];
-    // Resolve the oversample factor before the scratch sizing and size
-    // the oversample scratch exactly like the engine requires
-    // (`required_scratch_len`) — the streaming pipeline
-    // never reads `resamp_mid_l/r` / `model_out_l/r`, so the bench avoids
-    // allocating dead intermediate buffers.
     let os_factor = match os_mode {
         MODE_OFF => OversampleFactor::Off,
         MODE_2X => OversampleFactor::X2,
@@ -301,24 +427,63 @@ fn run_measured(
             std::process::exit(1);
         }
     };
-    let os_scratch_len = OversampleEngine::required_scratch_len(os_factor, MAX_RESAMP_BUF);
-    let mut os_in_l = vec![0.0f32; os_scratch_len];
-    let mut os_in_r = vec![0.0f32; os_scratch_len];
-    let mut os_model_l = vec![0.0f32; os_scratch_len];
-    let mut os_model_r = vec![0.0f32; os_scratch_len];
-    let mut xfd_l = vec![0.0f32; MAX_RESAMP_BUF];
-    let mut xfd_r = vec![0.0f32; MAX_RESAMP_BUF];
 
-    let (mut os_l, mut os_r) = (new_os(os_factor), new_os(os_factor));
-
-    let threshold_open_sq = gate_threshold_sq(-70.0).unwrap_or_else(|e| {
-        eprintln!("ab_opt_bench: FATAL: {e}");
+    // `RtSwapHarness` is the exact production swap-stress harness: it owns the
+    // SPSC drains, `CaptureState`, `ParamSmoother`s, gate and `DspBridge`.
+    let mut harness = RtSwapHarness::new(rate, model_sr).unwrap_or_else(|e| {
+        eprintln!("ab_opt_bench: FATAL: RtSwapHarness init failed ({rate}→{model_sr}): {e}");
         std::process::exit(1);
     });
-    let threshold_close_sq = gate_threshold_sq(-80.0).unwrap_or_else(|e| {
-        eprintln!("ab_opt_bench: FATAL: {e}");
-        std::process::exit(1);
-    });
+    harness.push_load_model(Some(model_l), Some(model_r), 1.0, 1.0, model_sr);
+    if cabsim_ir {
+        harness.push_cabsim(Some(Box::new(build_cabsim_pair(
+            ir_path,
+            target_rate,
+            quantum,
+        ))));
+    }
+    if os_factor != OversampleFactor::Off {
+        harness.push_os_pair(new_os(os_factor), new_os(os_factor));
+    }
+
+    let bridge_reader = harness.bridge_reader();
+    let (recording_sender, recording_receiver) = create_recording_transport();
+
+    let n_bytes = quantum * std::mem::size_of::<f32>();
+    let max_bytes = n_bytes;
+    let mut cap_l = vec![0.0f32; quantum];
+    let mut cap_r = vec![0.0f32; quantum];
+    let mut pb_l = vec![0.0f32; quantum];
+    let mut pb_r = vec![0.0f32; quantum];
+
+    let cap_chunk = spa_chunk {
+        offset: 0,
+        size: n_bytes as u32,
+        stride: std::mem::size_of::<f32>() as i32,
+        flags: 0,
+    };
+
+    let mut run = PipeRun {
+        harness,
+        bridge_reader,
+        recording_sender,
+        recording_receiver,
+        quantum,
+        max_bytes,
+        cap_ptr_l: cap_l.as_mut_ptr() as usize,
+        cap_ptr_r: cap_r.as_mut_ptr() as usize,
+        pb_ptr_l: pb_l.as_mut_ptr() as usize,
+        pb_ptr_r: pb_r.as_mut_ptr() as usize,
+        cap_l,
+        cap_r,
+        pb_l,
+        pb_r,
+        cap_chunk_l: cap_chunk,
+        cap_chunk_r: cap_chunk,
+        pb_chunk_l: cap_chunk,
+        pb_chunk_r: cap_chunk,
+        last_bridge_gen: 0,
+    };
 
     let stress_signal = generate_stress_signal_v2_default(model_sr);
     let stereo_offset = if (model_sr as usize).is_multiple_of(stress_signal.len()) {
@@ -327,60 +492,76 @@ fn run_measured(
         model_sr as usize % stress_signal.len()
     };
     let mut signal_offset: usize = 0;
-    let mut samples_l = vec![0.0f32; quantum];
-    let mut samples_r = vec![0.0f32; quantum];
 
-    let total = warmup + blocks;
+    // Warmup must also install the queued model/cab/OS swaps, so never run
+    // zero priming blocks even if the caller passes `--warmup 0`.
+    let warmup_blocks = warmup.max(16);
+    let overrun_before = OVERRUN_COUNT.load(Ordering::Relaxed);
+    let overrun_frames_before = OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed);
+
+    let mut capture_failures = 0u64;
+    let mut delivered_blocks = 0u64;
+    let mut lr_max_diff = 0.0f32;
+    let mut non_finite = false;
+
+    for _ in 0..warmup_blocks {
+        fill_capture(
+            &mut run.cap_l,
+            &mut run.cap_r,
+            &stress_signal,
+            &mut signal_offset,
+            stereo_offset,
+        );
+        let res = run.step();
+        if !res.capture_ok {
+            capture_failures += 1;
+        }
+        if let Some(n) = res.delivered {
+            delivered_blocks += 1;
+            for i in 0..n {
+                let (lo, ro) = (run.pb_l[i], run.pb_r[i]);
+                if !lo.is_finite() || !ro.is_finite() {
+                    non_finite = true;
+                }
+                lr_max_diff = lr_max_diff.max((lo - ro).abs());
+            }
+        }
+        run.recycle_recording();
+        run.harness.consume_gc();
+    }
+
+    if capture_failures > 0 {
+        eprintln!(
+            "ab_opt_bench: FATAL: {capture_failures} capture SPA validations failed during warmup"
+        );
+        std::process::exit(1);
+    }
+    if delivered_blocks == 0 {
+        eprintln!("ab_opt_bench: FATAL: DspBridge delivered no playback block during warmup");
+        std::process::exit(1);
+    }
+    if non_finite {
+        eprintln!("ab_opt_bench: FATAL: non-finite samples delivered during warmup");
+        std::process::exit(1);
+    }
+    if run.cap_l == run.cap_r {
+        eprintln!("ab_opt_bench: FATAL: stereo excitation collapsed to mono (L == R)");
+        std::process::exit(1);
+    }
+
     let mut cycle_samples = Vec::with_capacity(blocks as usize);
     let mut total_frames: u64 = 0;
 
-    for i in 0..total {
-        for j in 0..quantum {
-            let idx = (signal_offset + j) % stress_signal.len();
-            samples_l[j] = stress_signal[idx];
-            samples_r[j] = stress_signal[(idx + stereo_offset) % stress_signal.len()];
-        }
-        signal_offset = (signal_offset + quantum) % stress_signal.len();
+    for block in 0..blocks {
+        fill_capture(
+            &mut run.cap_l,
+            &mut run.cap_r,
+            &stress_signal,
+            &mut signal_offset,
+            stereo_offset,
+        );
 
-        // SAFETY: `bridge` is uniquely owned by this benchmarking thread; `bridge_writer`
-        // narrows writes strictly to the inactive back-buffer without reader conflicts.
-        let bridge_writer = unsafe { Some(DspBridgeWriter::new(&raw mut *bridge)) };
-        let ctx = DspPipelineContext {
-            resampler: &mut resampler,
-            os_l: &mut os_l,
-            os_r: &mut os_r,
-            active_model_l: &mut opt_model_l,
-            active_model_r: &mut opt_model_r,
-            input_gain_mult: 1.0,
-            output_gain_mult: 1.0,
-            gate_params: &gate_params,
-            silence_hysteresis: &mut silence_hysteresis,
-            mono_hysteresis: &mut mono_hysteresis,
-            threshold_open_sq,
-            threshold_close_sq,
-            process_mono: &mut process_mono,
-            rt_status: &rt_status,
-            adaptive: &mut adaptive,
-            bridge_writer,
-            conv: None,
-            conv_pair: conv.as_mut(),
-        };
-        // Streaming scratch set (`StreamingDspBuffers`) — the production
-        // capture path never reads `resamp_mid_l/r` / `model_out_l/r`,
-        // so the bench passes the 8-buffer streaming set and lets
-        // the engine's `Into<DspBuffers>` adapter zero-slice the intermediates.
-        let bufs = StreamingDspBuffers {
-            resamp_out_l: &mut resamp_out_l,
-            resamp_out_r: &mut resamp_out_r,
-            os_in_l: &mut os_in_l,
-            os_in_r: &mut os_in_r,
-            os_model_l: &mut os_model_l,
-            os_model_r: &mut os_model_r,
-            crossfade_scratch_l: &mut xfd_l,
-            crossfade_scratch_r: &mut xfd_r,
-        };
-
-        if i == warmup
+        if block == 0
             && let Some(p) = pmcs.as_mut()
         {
             p.reset();
@@ -388,44 +569,41 @@ fn run_measured(
         }
 
         let t0 = rdtsc_cycles();
-        let n_pw = capture_dsp_pipeline_streaming(
-            &mut samples_l,
-            &mut samples_r,
-            quantum,
-            ctx,
-            &mut stream_resample,
-            bufs,
-            model_sr,
-        );
+        let res = run.step();
         let t1 = rdtsc_cycles();
-        black_box(&samples_l);
-        black_box(&samples_r);
-        if i >= warmup {
-            total_frames += n_pw as u64;
-            cycle_samples.push(t1 - t0);
-        }
+
+        // Recycle the recording slot strictly outside the timed window while
+        // keeping `POOL_CAPACITY = 256` from ever saturating.
+        run.recycle_recording();
+
+        total_frames += res.n_pw as u64;
+        cycle_samples.push(t1 - t0);
     }
 
     if let Some(p) = pmcs.as_mut() {
         p.disable();
     }
 
-    black_box(&bridge);
-    (cycle_samples, total_frames)
-}
+    let overrun_after = OVERRUN_COUNT.load(Ordering::Relaxed);
+    let overrun_frames_after = OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed);
+    if overrun_after != overrun_before || overrun_frames_after != overrun_frames_before {
+        eprintln!(
+            "ab_opt_bench: FATAL: recording pool overrun (blocks {}→{}, frames {}→{})",
+            overrun_before, overrun_after, overrun_frames_before, overrun_frames_after
+        );
+        std::process::exit(1);
+    }
 
-fn gate_threshold_sq(db: f32) -> Result<f32, String> {
-    if !db.is_finite() {
-        return Err(format!("gate threshold {db} dBFS is not finite"));
-    }
-    let sq = 10.0_f32.powf(db / 10.0);
-    if sq.is_finite() {
-        Ok(sq)
-    } else {
-        Err(format!(
-            "gate threshold {db} dBFS squared to a non-finite value"
-        ))
-    }
+    eprintln!(
+        "  {}: {} blocks, stereo_lr_max_diff={:.6e}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("<model>"),
+        blocks,
+        lr_max_diff
+    );
+
+    (cycle_samples, total_frames)
 }
 
 fn new_os(factor: OversampleFactor) -> OversampleEngine {

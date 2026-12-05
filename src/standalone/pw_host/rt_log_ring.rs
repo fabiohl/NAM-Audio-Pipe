@@ -542,6 +542,54 @@ fn emit_rt_record(record: &RtLogRecord) {
     DRAINED_RECORDS.fetch_add(1, Ordering::Release);
 }
 
+/// Isolated log-ring probe for Criterion benchmarks.
+///
+/// Owns a private SPSC ring so the measured `push` path is exercised without
+/// installing the process-global producer, touching the `NAM_PW_LOG_SYNC`
+/// environment or emitting through the drainer. The consumer half is drained
+/// by the caller outside the timed region.
+#[cfg(feature = "testing")]
+pub struct TestingLogRingProbe {
+    producer: rtrb::Producer<RtLogRecord>,
+    consumer: rtrb::Consumer<RtLogRecord>,
+}
+
+#[cfg(feature = "testing")]
+impl Default for TestingLogRingProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "testing")]
+impl TestingLogRingProbe {
+    /// Builds a probe with the production ring capacity.
+    #[must_use]
+    pub fn new() -> Self {
+        let (producer, consumer) = rtrb::RingBuffer::new(RT_RING_CAPACITY);
+        Self { producer, consumer }
+    }
+
+    /// Captures and queues one representative record, returning `false` when
+    /// the private ring is full (same non-blocking discard contract as the
+    /// production producer).
+    pub fn push(&mut self, level: u32, line: i32, file: &str, msg: &str) -> bool {
+        self.producer
+            .push(RtLogRecord::capture(level, line, file, "", msg))
+            .is_ok()
+    }
+
+    /// Drains every queued record without replaying it through `log::*`.
+    /// Returns the number of records recycled.
+    pub fn drain(&mut self) -> usize {
+        let mut drained = 0;
+        while self.consumer.pop().is_ok() {
+            drained += 1;
+        }
+        drained
+    }
+}
+
 #[cfg(test)]
 #[path = "rt_log_ring_test.rs"]
 mod tests;
