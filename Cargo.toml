@@ -74,6 +74,14 @@ path = "benches/rt_gate.rs"
 harness = false
 required-features = ["testing"]
 
+# Supplementary Sprint 5 suite for the new standalone 1→2 amp/cabinet policies.
+# Not part of the certified rt_gate contract; evidence only.
+[[bench]]
+name = "multichannel_gate"
+path = "benches/multichannel_gate.rs"
+harness = false
+required-features = ["testing"]
+
 [dependencies]
 # `default-features = false` keeps the engine's `dual-mono` off unless this
 # crate's own `dual-mono` feature (enabled by default) forwards it. Without it,

@@ -37,6 +37,15 @@ pub static OVERRUN_FRAMES_COUNT: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static OVERRUN_COUNT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Test-only acquisition of [`OVERRUN_COUNT_LOCK`] that tolerates poisoning:
+/// a panicking assertion must not cascade `PoisonError` into every other
+/// test that serializes on the same lock. Every user of the counters resets
+/// them under the lock, so ignoring poisoning cannot mask a real regression.
+#[cfg(test)]
+pub(crate) fn overrun_count_lock() -> std::sync::MutexGuard<'static, ()> {
+    OVERRUN_COUNT_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Cache-line-aligned audio block to prevent cache line bouncing (False Sharing)
 /// between the DSP and I/O threads. Standard CPU cache lines are 64 bytes,
 /// but the 128-byte alignment (`align(128)`) prevents the hardware spatial prefetcher

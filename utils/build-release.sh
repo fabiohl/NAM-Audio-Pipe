@@ -352,8 +352,9 @@ elif [ -n "$LLVM_PROFDATA" ]; then
         ok "PGO profile merged: $MERGED_PROFILE"
         emit "PHASE: pgo_profile PASS log=$PGO_LOG"
     else
+        pst=("${PIPESTATUS[@]}")
         rm -rf "$PGO_DIR"
-        fail_phase pgo_profile "${PIPESTATUS[0]:-1}" "$PGO_LOG"
+        fail_phase pgo_profile "${pst[0]:-1}" "$PGO_LOG"
         finish
         exit 1
     fi
@@ -603,7 +604,7 @@ if [ -z "$BOLT_CAUSE" ]; then
     BOLT_VERSION=$("$LLVM_BOLT" --version 2>&1 | head -n1 || echo unknown)
     if "$LLVM_BOLT" "$PGO_BIN" -o target/pgo-build/dist/nam-audio-pipe.bolt \
         -data "$BOLT_DIR/perf.fdata" --reorder-blocks=ext-tsp --reorder-functions=hfsort \
-        --split-functions --split-all-cold -hugify --relocs --lite >> "$BOLT_LOG" 2>&1; then
+        --relocs --lite >> "$BOLT_LOG" 2>&1; then
         BOLT_APPLIED=true
         BOLT_PROFILE="$BOLT_DIR/perf.fdata"
         ok "BOLT applied"

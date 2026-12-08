@@ -252,7 +252,8 @@ if [ "$USE_PGO" = 1 ]; then
         fi
         if [ -z "$BOLT_CAUSE" ] && run_timed "$VARIANT_TIMEOUT_S" "$LLVM_BOLT" \
             "$AB_BUILD_DIR/release/ab_opt_bench" -o "$AB_BUILD_DIR/release/ab_opt_bench.bolt" \
-            -data "$PGO_DIR/perf.fdata" --reorder-blocks=ext-tsp --reorder-functions=hfsort --split-functions --split-all-cold -hugify --relocs --lite >"$PGO_DIR/llvm-bolt.log" 2>&1; then
+            -data "$PGO_DIR/perf.fdata" --reorder-blocks=ext-tsp --reorder-functions=hfsort \
+            --relocs --lite >"$PGO_DIR/llvm-bolt.log" 2>&1; then
             cat "$PGO_DIR/llvm-bolt.log" >>"$CUR_LOG" 2>/dev/null || true; BOLT_APPLIED=1
         elif [ -z "$BOLT_CAUSE" ]; then
             cat "$PGO_DIR/llvm-bolt.log" >>"$CUR_LOG" 2>/dev/null || true

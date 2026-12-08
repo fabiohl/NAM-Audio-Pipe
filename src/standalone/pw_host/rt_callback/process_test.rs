@@ -314,7 +314,7 @@ fn recording_metadata_not_pushed_when_worker_failed() {
 fn recording_audio_not_pushed_when_worker_failed() {
     // With the failure flag raised the audio block must be
     // dropped cleanly — no publish, no overrun accounting (the worker is gone).
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -368,7 +368,7 @@ fn recording_audio_oversized_block_dropped_and_counted() {
     // (16384 samples = 8192 stereo frames, the largest legal quantum) must be
     // dropped and accounted in BOTH the block counter and the frame counter —
     // on the pool path no slot is acquired for it.
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -421,7 +421,7 @@ fn recording_audio_normal_block_pushed() {
 
 #[test]
 fn recording_audio_full_channel_counted_as_overrun() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -460,7 +460,7 @@ fn recording_audio_full_channel_counted_as_overrun() {
 /// pool overrun, conversely, is counted and never padded with silence.
 #[test]
 fn recording_silence_is_not_overrun_and_loss_is_not_padded() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -517,7 +517,7 @@ fn recording_silence_is_not_overrun_and_loss_is_not_padded() {
 
 #[test]
 fn recording_silence_during_unconfirmed_metadata_is_preserved_in_order() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -664,7 +664,7 @@ fn recording_audio_boundary_2048_2049_8192_frames_pushed() {
 
 #[test]
 fn recording_audio_reconciliation_enqueued_plus_lost_equals_produced() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -702,7 +702,7 @@ fn recording_audio_reconciliation_enqueued_plus_lost_equals_produced() {
 
 #[test]
 fn recording_audio_publish_failure_accounts_overruns_and_leaked_slots() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 

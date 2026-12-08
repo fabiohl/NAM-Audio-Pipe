@@ -1433,7 +1433,7 @@ async fn intentional_silence_markers_preserve_wav_duration() {
 )]
 #[tokio::test(flavor = "current_thread")]
 async fn deferred_silence_rate_change_keeps_wav_durations_coherent() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     let local = tokio::task::LocalSet::new();
     local
         .run_until(async {

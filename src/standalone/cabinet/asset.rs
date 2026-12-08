@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
-//! Cabinet asset detection, 1-in/1-out neural model validation, and path labeling.
+//! Cabinet asset detection, `1 -> 1` / `1 -> 2` neural model validation, and path labeling.
 
 use anyhow::{Context, bail};
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
@@ -116,35 +116,133 @@ pub fn disambiguate_cab_path(path: &Path) -> String {
     }
 }
 
-fn config_tree_is_single_channel(data: &NamModelData) -> bool {
-    if data.config.in_channels.unwrap_or(1) != 1 || data.config.out_channels.unwrap_or(1) != 1 {
-        return false;
+const MAX_CAB_NESTING_DEPTH: usize = 16;
+
+fn resolve_cab_channel_geometry(
+    data: &NamModelData,
+    depth: usize,
+) -> anyhow::Result<(usize, usize)> {
+    if depth > MAX_CAB_NESTING_DEPTH {
+        bail!(
+            "Cabinet model nesting depth exceeds maximum supported limit ({MAX_CAB_NESTING_DEPTH})."
+        );
     }
-    if let Some(models) = &data.config.models {
-        for child in models {
-            if let Ok(sub) = serde_json::from_value::<NamModelData>(child.clone())
-                && !config_tree_is_single_channel(&sub)
-            {
-                return false;
+
+    match data.architecture.as_str() {
+        "Sequential" => {
+            let Some(models) = data.config.models.as_deref() else {
+                bail!("Cabinet Sequential model is missing 'config.models'.");
+            };
+            if models.is_empty() {
+                bail!("Cabinet Sequential model must declare at least one stage.");
             }
+            let mut first_in: Option<usize> = None;
+            let mut prev_out: Option<usize> = None;
+            for (idx, child) in models.iter().enumerate() {
+                let sub: NamModelData =
+                    serde_json::from_value(child.clone()).with_context(|| {
+                        format!("Cabinet Sequential stage[{idx}] is not a valid NAM model")
+                    })?;
+                let (child_in, child_out) = resolve_cab_channel_geometry(&sub, depth + 1)?;
+                if let Some(expected_in) = prev_out
+                    && expected_in != child_in
+                {
+                    bail!(
+                        "Cabinet Sequential stage[{idx}] channel mismatch: expected {expected_in} in_channels, found {child_in}."
+                    );
+                }
+                first_in.get_or_insert(child_in);
+                prev_out = Some(child_out);
+            }
+            Ok((first_in.unwrap_or(1), prev_out.unwrap_or(1)))
         }
+        "SlimmableContainer" => {
+            let Some(submodels) = data.config.submodels.as_deref() else {
+                bail!("Cabinet SlimmableContainer model is missing 'config.submodels'.");
+            };
+            if submodels.is_empty() {
+                bail!("Cabinet SlimmableContainer model must declare at least one submodel.");
+            }
+            let root_in = data.config.in_channels;
+            let root_out = data.config.out_channels;
+            let mut expected: Option<(usize, usize)> = match (root_in, root_out) {
+                (Some(ri), Some(ro)) => Some((ri, ro)),
+                _ => None,
+            };
+            for (idx, entry) in submodels.iter().enumerate() {
+                let model_val = entry.get("model").with_context(|| {
+                    format!("Cabinet SlimmableContainer submodel[{idx}] is missing 'model'")
+                })?;
+                let sub: NamModelData =
+                    serde_json::from_value(model_val.clone()).with_context(|| {
+                        format!(
+                            "Cabinet SlimmableContainer submodel[{idx}] is not a valid NAM model"
+                        )
+                    })?;
+                let (sub_in, sub_out) = resolve_cab_channel_geometry(&sub, depth + 1)?;
+                if let Some((exp_in, exp_out)) = expected {
+                    if sub_in != exp_in || sub_out != exp_out {
+                        bail!(
+                            "Cabinet neural container submodel[{idx}] geometry mismatch: expected {exp_in}x{exp_out}, found {sub_in}x{sub_out}."
+                        );
+                    }
+                } else {
+                    expected = Some((sub_in, sub_out));
+                }
+            }
+            let (in_ch, out_ch) = expected.unwrap_or((1, 1));
+            if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
+                bail!(
+                    "Cabinet neural models must be 1-in/1-out or 1-in/2-out (found {in_ch}x{out_ch})."
+                );
+            }
+            Ok((in_ch, out_ch))
+        }
+        _ => Ok((
+            data.config.in_channels.unwrap_or(1),
+            data.config.out_channels.unwrap_or(1),
+        )),
     }
-    true
 }
 
-/// Validates that a parsed neural model is a single-channel (1-in/1-out) cabinet candidate.
+/// Validates that a built `StaticModel` exposes `1 -> 1` or `1 -> 2` external
+/// channel geometry and uniform nested `Container` submodel channels.
+pub fn validate_supported_host_model_geometry(
+    model: &StaticModel,
+) -> Result<(usize, usize), (usize, usize)> {
+    let in_ch = model.in_channels();
+    let out_ch = model.num_output_channels();
+    if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
+        return Err((in_ch, out_ch));
+    }
+    if let StaticModel::Container(container) = model {
+        for (_, sub) in container.submodels() {
+            let sub_in = sub.in_channels();
+            let sub_out = sub.num_output_channels();
+            if sub_in != in_ch || sub_out != out_ch {
+                return Err((sub_in, sub_out));
+            }
+            validate_supported_host_model_geometry(sub)?;
+        }
+    }
+    Ok((in_ch, out_ch))
+}
+
+/// Validates that a parsed neural model is an externally `1 -> 1` or `1 -> 2` cabinet candidate.
+///
+/// Composite `Sequential` chains may traverse multi-channel interior stages
+/// (for example `1->2->1`) as long as every stage parses cleanly, adjacent
+/// channel counts match, and the outer input/output counts are `1x1` or `1x2`.
+/// `SlimmableContainer` candidates must additionally keep every submodel uniform.
 ///
 /// Post-stack WaveNet `config.head` (including the canonical multi-stage and
-/// legacy forms) is accepted here: the engine 3.0.0 loader builds and validates
+/// legacy forms) is accepted here: the engine loader builds and validates
 /// the `PostStackHead` fail-closed, so the cabinet slot only enforces the
 /// channel contract.
 pub fn validate_cab_nam_data(data: &NamModelData) -> anyhow::Result<()> {
-    if !config_tree_is_single_channel(data) {
-        bail!(
-            "Cabinet neural models must be strictly 1-in/1-out (found {}x{}).",
-            data.config.in_channels.unwrap_or(1),
-            data.config.out_channels.unwrap_or(1)
-        );
+    let (in_ch, out_ch) = resolve_cab_channel_geometry(data, 0)?;
+    if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
+        bail!("Cabinet neural models must be 1-in/1-out or 1-in/2-out (found {in_ch}x{out_ch}).");
     }
     Ok(())
 }

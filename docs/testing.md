@@ -203,7 +203,7 @@ Integration tests validate full-system behavior against real external interfaces
 | [`tests/pipe_offline_parity.rs`](../tests/pipe_offline_parity.rs)                         | Full numerical verification against f64 analytical oracle and C++ NAMCore oracle (`NAM_CORE_RENDER_BIN`).                                                                                                                                | `#[ignore]` / `phase10`                    |
 | [`tests/calibration_modes_test.rs`](../tests/calibration_modes_test.rs)                   | Input calibration / output modes parity, startup metadata policy, pre-nonlinearity saturation & gate isolation.                                                                                                                          | Fast Dev / `phase0`                        |
 | [`tests/musical_gate_parity_test.rs`](../tests/musical_gate_parity_test.rs)               | Legacy (`LegacyNamPlugin`) noise gate C++ `f64` oracle parity (`44.1/48/96 kHz`), pre-cal/pre-IR ordering, stereo isolation, continuous recording & RT `heap-audit`.                                                                                        | Fast Dev / `phase0`                        |
-| [`tests/cabinet_slot_and_bypass_test.rs`](../tests/cabinet_slot_and_bypass_test.rs)       | Single exclusive cabinet slot (`.wav`/`.nam`/`.namb`), fail-closed guards, `Linear`/`Sequential` `f64` oracle parity, `--cab-bypass` constant latency/crossfade across `44.1/48/96 kHz`, `testing,heap-audit` & `--no-default-features`. | Fast Dev / `phase0`                        |
+| [`tests/cabinet_slot_and_bypass_test.rs`](../tests/cabinet_slot_and_bypass_test.rs)       | Single exclusive cabinet slot (`.wav`/`.nam`/`.namb`, `1→1`/`1→2`, well-formed WaveNet post-stack `head` acceptance), fail-closed guards (unbuildable head weights, MIMO, inconsistent containers), `Linear`/`Sequential` (including `1→2→1` interior) `f64`/C++ oracle parity, `--cab-bypass` constant latency/crossfade across `44.1/48/96 kHz`, `testing,heap-audit` & `--no-default-features`. | Fast Dev / `phase0`                        |
 | [`tests/ir_policy_and_output_limit_test.rs`](../tests/ir_policy_and_output_limit_test.rs) | Cabinet IR level policies (`peak-normalized`, `preserved`, `legacy-nam-plugin`) and optional hardware playback output hard-clamp (`--output-limit off\|clamp`), preserving float WAV recording untouched.                                | Fast Dev / `phase0`                        |
 | [`tests/fixtures_freshness.rs`](../tests/fixtures_freshness.rs)                           | Cryptographic SHA-256 validation of committed test model fixtures against `.manifest.sha256`.                                                                                                                                            | Fast Dev / `phase0`                        |
 | [`tests/swap_stress.rs`](../tests/swap_stress.rs)                                         | Multi-producer concurrent swap flood (models, IRs, resamplers, gains) under live audio processing.                                                                                                                                       | `phase1`, `phase2`                         |
@@ -422,6 +422,27 @@ notebook with an isolated core and `performance` governor. `ab_opt_bench`
 drives the real four-stage Pipe pipeline (SPA capture → `RtSwapHarness` DSP →
 recording pool → `DspBridge` delivery) for the PGO/BOLT ceremony and is not
 part of the hosted smoke.
+
+#### 4.2.3 Supplementary `1→2` multichannel suite (Sprint 5)
+
+`benches/multichannel_gate.rs` (`cargo bench --locked --features testing --bench multichannel_gate`)
+is a supplementary evidence suite for the standalone `1→2` amp policy (`L + R`
+input, stereo output) and the `1→2` neural cabinet policy (`0.5 * (L + R)` input,
+stereo output) introduced by `T4.2`. It is **not** part of the `rt_gate`
+contract or its 13-target manifest. Measured on isolated `core 8` (`performance`
+governor, `rustc 1.100.1`, 64-sample block, 48 kHz, `MICRO_BATCH = 64`):
+
+| Target                  | Per-block latency | % of 1.33 ms budget |
+|:----------------------- | ----------------: | ------------------: |
+| `Amp_1x1_64`            | 1.817 µs          | 0.14%               |
+| `Amp_1x2_64`            | 2.107 µs          | 0.16%               |
+| `Amp_1x1_Cab_1x1_64`    | 1.917 µs          | 0.14%               |
+| `Amp_1x1_Cab_1x2_64`    | 2.255 µs          | 0.17%               |
+| `Amp_1x2_Cab_1x2_64`    | 2.589 µs          | 0.19%               |
+
+The full new chain stays below 0.20% of the real-time budget. The certified
+`rt_gate` results (`utils/perf-contract.sh --check`, 13/13 PASS) remain the
+regression gate; this suite only proves the new route was actually exercised.
 
 
 ### 4.3 PGO Workload Coverage Matrix

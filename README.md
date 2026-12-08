@@ -5,7 +5,7 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
 
 # NAM-Audio-Pipe
 
-![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg) ![Rust](https://img.shields.io/badge/Rust-1.99%2B-orange.svg) ![PipeWire](https://img.shields.io/badge/PipeWire-%E2%89%A5%200.3.41-brightgreen.svg) ![Arch](https://img.shields.io/badge/Arch-x86--64%20%7C%20ARM64-blue.svg) ![Latency](https://img.shields.io/badge/Latency-Sub--ms-red.svg) ![RT-Safe](https://img.shields.io/badge/RT--Safe-Zero--Alloc-brightgreen.svg) ![SIMD](https://img.shields.io/badge/SIMD-AVX2%20x86--64--v3-blueviolet.svg) ![Parity](https://img.shields.io/badge/Parity-Dual--Oracle%20%3E136dB%20SNR-success.svg) ![Recording](https://img.shields.io/badge/Recording-io__uring%2032bit%20WAV-yellow.svg)
+![License](https://img.shields.io/badge/License-GPL--3.0--or--later-blue.svg) ![Rust](https://img.shields.io/badge/Rust-1.99%2B-orange.svg) ![PipeWire](https://img.shields.io/badge/PipeWire-%E2%89%A5%200.3.41-brightgreen.svg) ![Arch](https://img.shields.io/badge/Arch-x86--64%20%7C%20ARM64-blue.svg) ![Latency](https://img.shields.io/badge/Latency-Sub--ms-red.svg) ![RT-Safe](https://img.shields.io/badge/RT--Safe-Zero--Alloc-brightgreen.svg) ![SIMD](https://img.shields.io/badge/SIMD-AVX2%20x86--64--v3-blueviolet.svg) ![Parity](https://img.shields.io/badge/Parity-Dual--Oracle%20110--150dB%20SNR-success.svg) ![Recording](https://img.shields.io/badge/Recording-io__uring%2032bit%20WAV-yellow.svg)
 
 **NAM-Audio-Pipe** is an ultra-low latency, real-time standalone PipeWire host application for [Neural Amp Modeler (NAM)](https://www.neuralampmodeler.com/) simulation on Linux.
 
@@ -19,14 +19,15 @@ Whether practicing at home, tracking live in the studio, or performing on stage,
 
 NAM-Audio-Pipe inherits the relentless engineering, mathematical precision, and raw performance of the [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) core engine, wrapping it in a standalone Linux application designed specifically for musicians and audio professionals:
 
-### 🎯 1. 100% Bit-Exact Numerical Parity with C++ NAMCore
+### 🎯 1. Dual-Oracle Numerical Parity with C++ NAMCore (Near-Bit-Exact)
 
-You get the exact, authentic tone of your favorite amp models. The underlying engine is verified under a continuous dual-oracle regression suite against both the reference C++ NAMCore ($f32$) and a double-precision $f64$ mathematical oracle tracking 52 model baselines in `NeuralAmpModeler-rs`:
+The underlying engine is verified under a continuous dual-oracle regression suite against both the reference C++ NAMCore (`v0.6.0`, $f32$) and a double-precision $f64$ mathematical oracle tracking 35 fidelity baselines in `NeuralAmpModeler-rs` (separate from PipeWire host parity tests in `tests/pipe_offline_parity.rs`):
 
-- **WaveNet A1/A2 Models**: Maintains Error-to-Signal Ratio (ESR) $< 2.31 \times 10^{-14}$ against NAMCore and $9.05 \times 10^{-15}$ against the $f64$ oracle ($136.4\text{ dB}$ SNR).
-- **ConvNet Models**: Achieves ESR $< 9.33 \times 10^{-16}$ ($150.3\text{ dB}$ SNR).
-- **Perceptual Metric Validation**: All models verify multi-resolution STFT distance (MR-STFT $< 6.5 \times 10^{-6}$), spectral convergence, and LUFS loudness constancy.
-- **Full Model Coverage**: Loads standard `.nam` (JSON) and lightning-fast pre-transposed `.namb` v2 (binary, Gate-Major LSTM / Interleaved-4 WaveNet with CRC32, $< 1\text{ ms}$ load time) models across all major architectures: WaveNet A1/A2, LSTM (1 & 2 layers, multi-I/O), ConvNet, Linear FIR/FFT, and Sequential compositions.
+- **WaveNet A1/A2 Fixtures**: Representative covered baselines such as `BossWN-standard` maintain ESR $2.31 \times 10^{-14}$ against NAMCore ($136.4\text{ dB}$ SNR) and $9.05 \times 10^{-15}$ against the $f64$ oracle.
+- **ConvNet Fixtures**: `convnet_relu` achieves ESR $9.33 \times 10^{-16}$ ($150.3\text{ dB}$ SNR).
+- **LSTM Fixtures**: Covered baselines achieve ESR $7.86 \times 10^{-13}$ ($121.0\text{ dB}$ SNR, `lstm` Official) to $8.51 \times 10^{-12}$ ($110.7\text{ dB}$ SNR, `BossLSTM-1×16`); 192 kHz LSTM sequences and post-`v0.6.0` Core commits (such as PR #352) are outside the pinned engine map.
+- **Perceptual Metric Validation**: Covered baseline fixtures verify multi-resolution STFT distance (e.g., `BossWN-standard` $6.46 \times 10^{-6}$, `BossLSTM-1×16` $2.82 \times 10^{-5}$), spectral convergence, and LUFS loudness constancy within floating-point tolerances (non-zero ESR).
+- **`1→1` / `1→2` Host Model Coverage**: Loads standard `.nam` (JSON) and pre-transposed `.namb` v2 (binary, Gate-Major LSTM / Interleaved-4 WaveNet with CRC32, $< 1\text{ ms}$ load time) models across WaveNet A1/A2, LSTM (1 & 2 layers), ConvNet, Linear FIR/FFT, and Sequential compositions (`1→1` and `1→2` external amp/cabinet geometries enforced off-RT; `Sequential 1→2→1` chains with internal multichannel stages are accepted, while multi-input, `>2`-out, and inconsistent-container MIMO models are rejected fail-closed).
 
 ### 🚀 2. Unmatched CPU Efficiency & Headroom
 
@@ -51,14 +52,14 @@ Engineered from the ground up for zero-dropout live playing:
 
 No external audio libraries or third-party wrappers needed:
 
-- **Zero-Latency Cabinet Simulation & SPA Delay Accounting**: Single exclusive cabinet slot (`--cab`) supporting Uniformly Partitioned Overlap-Save (UPOLS) FFT convolution for `.wav` impulse responses (**$1.24\text{ µs}$** for 2048-sample IRs, configurable `--cabsim-partition` `32`–`256` samples) **or** 1-in/1-out `.nam`/`.namb` neural cabinet models at strict unity gain (isolated from amp calibration and `--ir-level-policy`), plus independent `--cab-bypass` with 64-sample cosine crossfade. Algorithmic priming latency is strictly declared to the PipeWire graph scheduler via SPA latency properties (`SPA_PARAM_Latency`), preserving constant delay compensation even while cabinet bypass is engaged (see [`docs/latency-spa-adr.md`](docs/latency-spa-adr.md)).
+- **Zero-Latency Cabinet Simulation & SPA Delay Accounting**: Single exclusive cabinet slot (`--cab`) supporting Uniformly Partitioned Overlap-Save (UPOLS) FFT convolution for `.wav` impulse responses (**$1.24\text{ µs}$** for 2048-sample IRs, configurable `--cabsim-partition` `32`–`256` samples) **or** 1-in/1-out or 1-in/2-out `.nam`/`.namb` neural cabinet models at strict unity gain (isolated from amp calibration and `--ir-level-policy`), plus independent `--cab-bypass` with 64-sample cosine crossfade. Algorithmic priming latency is strictly declared to the PipeWire graph scheduler via SPA latency properties (`SPA_PARAM_Latency`), preserving constant delay compensation even while cabinet bypass is engaged (see [`docs/latency-spa-adr.md`](docs/latency-spa-adr.md)).
 - **Minimum-Phase Polyphase Sinc Resampling**: Native 256 phases × 64 taps Kaiser sinc resampler (Kaiser $\beta=12$, $>105\text{ dB}$ stopband attenuation, $< 0.05\text{ dB}$ passband ripple, zero pre-ringing, $0.65\text{–}1.30\text{ µs}$ execution) seamlessly adapts 48 kHz models to any host sample rate (44.1 kHz, 96 kHz, 192 kHz).
 - **Half-Band Anti-Aliasing Oversampling**: Multi-stage half-band polyphase FIR filters (`Off`, `2x`, `4x`, $>100\text{ dB}$ stopband attenuation) attenuate non-linear high-frequency foldover distortion on screaming high-gain leads. **Experimental until SRI:** fixed-rate models shift timbre when oversampled.
 - **Selectable Activation Precision**: Choose between `standard` (exact Taylor minimax, +89.5 dB SNR) and `fast` (Padé polynomial minimax approximation) to tailor math precision against CPU cycles.
 - **Selectable Noise Gate Topologies (`--gate-mode`)**: Choose between **`musical`** (default log-domain continuous expander triggering pre-calibration and attenuating post-model / pre-CabSim IR to preserve natural cabinet tails) and **`silence`** (dual-threshold Schmitt gate with CPU-skipping shutoff), plus the C++-parity `legacy` expander.
 - **Deliberate DSP Architectural Boundaries**:
   - **Omission of Integrated Tone Stack (EQ)**: Omitted by deliberate design to keep the standalone pipeline lean, deterministic, and modular. Equalization and tone shaping are best placed within the PipeWire graph via dedicated audio filter nodes or external visual patchbays (e.g. `qpwgraph` + Calf/LSP/Carla plugins).
-  - **Omission of Post-Cabinet DC Filter**: Omitted by deliberate design. While symmetrical dither and floating-point denormal armoring prevent hardware microcode slowdowns, **there is no claim of absolute immunity to DC offset** (which may arise from asymmetric non-linear models). Users requiring steep sub-bass DC filtering can route the stream through a high-pass filter in the audio graph. This decision remains open and may be reevaluated in future revisions based on user requirements.
+  - **Post-Cabinet DC Filter**: A 5 Hz DC blocker runs after the cabinet stage and before output trim, limiter and meters; it is enabled by default and can be disabled with the corresponding CLI option.
 
 ### 💾 5. High-Performance Asynchronous WAV Recording (`--record`)
 
@@ -157,12 +158,12 @@ You will hear your guitar processed with full neural simulation in real time!
 
 | Capability                       | Technical Implementation                                                                     | Practical Musician / Engineering Impact                                                      |
 |:-------------------------------- |:-------------------------------------------------------------------------------------------- |:-------------------------------------------------------------------------------------------- |
-| **Neural Amp Simulation**        | Full `NeuralAmpModeler-rs` engine (WaveNet A1/A2, LSTM, ConvNet, Linear, Sequential)         | Authentic tube amp tone with exact dynamic feel and pick-attack nuance                       |
+| **Neural Amp Simulation**        | `NeuralAmpModeler-rs` engine (WaveNet A1/A2, LSTM, ConvNet, Linear, Sequential — `1→1`/`1→2` external host routes) | Authentic tube amp tone with exact dynamic feel; multi-input, `>2`-out, and inconsistent-container MIMO models rejected fail-closed off-RT |
 | **Native PipeWire Routing**      | Direct Client API (`libpipewire-0.3-dev` $\ge 0.3.41$) via `pipewire` crate                 | Seamless integration with `qpwgraph`, `Helvum`, and system audio patchbays                   |
 | **Latency Benchmark**            | Native quantums down to 64 samples ($1.33\text{ ms}$ at 48 kHz)                              | Imperceptible latency matching real analog hardware amplifiers                               |
 | **SPA Latency Publication**      | Real-time `SPA_PARAM_Latency` synchronization based on active DSP stages and graph rate      | Exact host delay compensation preventing phase alignment errors in complex graphs            |
 | **Real-Time Safety**             | Strict zero heap allocations, zero mutex locks, zero blocking I/O                            | Absolute reliability on stage and in the studio—no audio glitches or xruns                   |
-| **Numerical Accuracy**           | Dual-oracle verified against C++ NAMCore $f32$ & $f64$ oracles (52 model baselines)          | Laboratory-grade fidelity ($>136.4\text{ dB}$ SNR on WaveNet, $>150.3\text{ dB}$ on ConvNet) |
+| **Numerical Accuracy**           | Core engine dual-oracle verified against C++ NAMCore `v0.6.0` $f32$ & $f64$ (35 fidelity baselines) | Covered baselines span $110\text{–}150\text{ dB}$ SNR (non-zero ESR; LSTM 192 kHz & post-tag Core excluded) |
 | **Const-Generic Profiles**       | 24 model variants (16 static compile-time profiles $CH=16, 12, 8, 4, 3$ + dynamic fallbacks) | Compile-time loop unrolling and optimal register allocation for canonical architectures      |
 | **Low-Latency Cabinet Slot**     | Exclusive slot for `.wav` IR (UPOLS FFT) or 1x1 `.nam`/`.namb` cabs + `--cab-bypass`         | Natural cabinet tone ($1.24\text{ µs}$ UPOLS for 2048-tap IRs) with constant-latency bypass  |
 | **Multi-Rate Resampling**        | 256-phase × 64-tap Kaiser sinc resampler (>105 dB stopband, <0.05 dB ripple)                 | Pristine 44.1/48/96/192 kHz rate conversion in 0.65–1.30 µs with zero pre-ringing            |
@@ -186,19 +187,20 @@ NAM-Audio-Pipe delivers world-class audio fidelity backed by the strict quality 
 
 ### Dual-Oracle Parity & Perceptual Validation
 
-Accuracy is validated against two co-equal reference oracles across 52 model baselines:
+Accuracy is validated in the core engine against two co-equal reference oracles across 35 fidelity baselines (distinct from host integration parity tests in `tests/pipe_offline_parity.rs`):
 
-1. **Canonical C++ NAMCore Reference ($f32$):** Verifies bit-exact behavioral parity across WaveNet A1/A2, LSTM, ConvNet, and Linear architectures.
-2. **Double-Precision Reference ($f64$):** Quantifies numerical ideality and eliminates floating-point rounding divergence.
+1. **Canonical C++ NAMCore Reference (`v0.6.0`, $f32$):** Verifies tolerance-bounded numerical parity (non-zero ESR) on covered WaveNet A1/A2, LSTM, ConvNet, and Linear fixtures (excludes LSTM 192 kHz and post-tag Core commits).
+2. **Double-Precision Reference ($f64$):** Quantifies numerical ideality and isolates floating-point rounding divergence where supported by the `f64` oracle.
 
-| Architecture / Model | Error-to-Signal Ratio (ESR) | Signal-to-Noise Ratio (SNR) | Multi-Resolution STFT  |
-|:-------------------- |:--------------------------- |:--------------------------- |:---------------------- |
-| **WaveNet Standard** | $< 2.31 \times 10^{-14}$    | $> 136.4\text{ dB}$         | $< 6.5 \times 10^{-6}$ |
-| **WaveNet A2**       | $< 2.10 \times 10^{-14}$    | $> 136.8\text{ dB}$         | $< 5.8 \times 10^{-6}$ |
-| **ConvNet ReLU**     | $< 9.33 \times 10^{-16}$    | $> 150.3\text{ dB}$         | $< 1.2 \times 10^{-6}$ |
-| **LSTM 1-Layer**     | $< 1.45 \times 10^{-14}$    | $> 138.2\text{ dB}$         | $< 4.1 \times 10^{-6}$ |
+| Covered Baseline Fixture | Error-to-Signal Ratio (ESR) | Signal-to-Noise Ratio (SNR) | Multi-Resolution STFT  |
+|:-------------------------|:--------------------------- |:--------------------------- |:---------------------- |
+| **`BossWN-standard`**    | $2.31 \times 10^{-14}$      | $136.4\text{ dB}$           | $6.46 \times 10^{-6}$  |
+| **`WaveNet A2-FiLM-Full`** | $1.20 \times 10^{-14}$    | $139.2\text{ dB}$           | $7.13 \times 10^{-6}$  |
+| **`convnet_relu`**       | $9.33 \times 10^{-16}$      | $150.3\text{ dB}$           | $8.14 \times 10^{-7}$  |
+| **`lstm` (Official 1×3)**| $7.86 \times 10^{-13}$      | $121.0\text{ dB}$           | $3.08 \times 10^{-5}$  |
+| **`BossLSTM-1×16`**      | $8.51 \times 10^{-12}$      | $110.7\text{ dB}$           | $2.82 \times 10^{-5}$  |
 
-All models satisfy spectral convergence and LUFS loudness constancy invariants.
+Covered baseline fixtures satisfy spectral convergence and LUFS loudness constancy tolerances within floating-point precision; this is not a universal guarantee across all community topologies or post-`v0.6.0` Core changes.
 
 ### 1. Bare DSP Engine Core Microbenchmarks (`NeuralAmpModeler-rs`)
 
@@ -231,7 +233,7 @@ In live operation, `nam-audio-pipe` runs as a native PipeWire SPA client executi
 | **Full Rig CPU Budget Used (64 samp)** | **$< 8\%$** (WaveNet Standard + CabSim)                             | Over **$> 92\%$** CPU headroom preserved for system and desktop UI  |
 | **Real-Time Memory Allocations**       | **0 heap allocations**                                              | Enforced via `CountingAllocator` in RT processing loop              |
 | **Lock-Free Concurrency**              | SPSC lock-free atomic queues                                        | Zero mutexes, zero blocking system calls in audio callback          |
-| **Full-Chain Parity vs $f64$ Oracle**  | WaveNet ESR $< 1.05 \times 10^{-12}$, LSTM $< 2.71 \times 10^{-11}$ | Bit-exact perceptual accuracy validated in `pipe_offline_parity.rs` |
+| **Full-Chain Parity vs $f64$ Oracle**  | WaveNet ESR $< 1.05 \times 10^{-12}$, LSTM $< 2.71 \times 10^{-11}$ | Near-bit-exact full-chain parity on covered 44.1/48 kHz fixtures (`pipe_offline_parity.rs`) |
 | **Thread Priority & Stability**        | `SCHED_FIFO` (priority 80–95) with PM QoS $0\text{ µs}$             | Deterministic audio deadlines with zero xruns under system load     |
 
 > **Why This Matters for Live Guitarists:** A complete standalone rig (WaveNet + CabSim + Noise Gate) executing within PipeWire uses only a fraction of a 64-sample quantum ($1.33\text{ ms}$ at 48 kHz). Musician players experience imperceptible latency indistinguishable from analog tube amplifiers, backed by ironclad real-time safety and zero audio dropouts.
@@ -427,7 +429,7 @@ nam-audio-pipe [OPTIONS]
 | Flag / Option                     | Parameter Domain / Values                           | Default                                                                 | Operational Description                                                                                                                                                                                         |
 |:--------------------------------- |:--------------------------------------------------- |:----------------------------------------------------------------------- |:--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-m, --model <FILE>`              | Filepath (`.nam`, `.namb`)                          | *None (Bypass)*                                                         | Path to neural amplifier model file. Invalid path fails fast before PipeWire initialization.                                                                                                                    |
-| `-c, --cab <FILE>`                | Filepath (`.wav`, `.nam`, `.namb`)                  | *None (Bypass)*                                                         | Path to cabinet asset (`.wav` IR or 1-in/1-out neural cabinet). Invalid asset fails with code 4 unless `--cab-optional`.                                                                                        |
+| `-c, --cab <FILE>`                | Filepath (`.wav`, `.nam`, `.namb`)                  | *None (Bypass)*                                                         | Path to cabinet asset (`.wav` IR or 1-in/1-out / 1-in/2-out neural cabinet). Invalid asset fails with code 4 unless `--cab-optional`.                                                                                        |
 | `--cab-optional`                  | Flag                                                | `false`                                                                 | Missing or unreadable `--cab` warns and continues without cabinet simulation.                                                                                                                                   |
 | `--cab-bypass`                    | Flag                                                | `false`                                                                 | Starts with cabinet slot bypassed at constant SPA latency (crossfade & dry-delay aligned).                                                                                                                      |
 | `-i, --input-gain <DB>`           | Float (`-96.0` to `+30.0` dB)                       | `0.0`                                                                   | Input gain adjustment prior to neural inference.                                                                                                                                                                |

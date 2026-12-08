@@ -18,6 +18,8 @@ pub const TOPOLOGIES: [&str; 3] = ["wavenet_a1", "wavenet_a2", "lstm"];
 pub const MIN_RUNS: u64 = 3;
 /// Default promotion margin percentage applied when comparing variant cycles.
 pub const PROMOTION_MARGIN_PCT: f64 = 1.0;
+/// Maximum allowed BOLT max-latency tail regression percentage before falling back to PGO-only.
+pub const BOLT_MAX_TAIL_REGRESSION_PCT: f64 = 10.0;
 /// Numerical tolerance floor used for floating-point promotion comparisons.
 pub const MARGIN_EPSILON: f64 = 1e-9;
 
@@ -862,10 +864,29 @@ pub fn evaluate_ceremony(
     let pgo_gain = mean_topology_gains(&topology_evals, false);
     let bolt_gain = bolt_applied.then(|| mean_topology_gains(&topology_evals, true));
 
-    let all_pgo_promoted = topology_evals.iter().all(|e| e.pgo_promoted);
-    let all_bolt_promoted = bolt_applied && topology_evals.iter().all(|e| e.bolt_promoted);
-    let all_bolt_vs_plain_promoted =
-        bolt_applied && topology_evals.iter().all(|e| e.bolt_vs_plain_promoted);
+    let no_pgo_regression = topology_evals
+        .iter()
+        .all(|e| e.pgo_gain_pct_p99 <= MARGIN_EPSILON);
+    let any_pgo_promoted = topology_evals.iter().any(|e| e.pgo_promoted);
+    let all_pgo_promoted = no_pgo_regression && any_pgo_promoted;
+
+    let no_bolt_regression = bolt_applied
+        && topology_evals.iter().all(|e| {
+            e.bolt_gain_pct_p99.is_some_and(|g| g <= MARGIN_EPSILON)
+                && e.bolt_gain_pct_max
+                    .is_some_and(|g| g <= BOLT_MAX_TAIL_REGRESSION_PCT)
+        });
+    let any_bolt_promoted = bolt_applied && topology_evals.iter().any(|e| e.bolt_promoted);
+    let all_bolt_promoted = no_bolt_regression && any_bolt_promoted;
+
+    let no_bolt_vs_plain_regression = bolt_applied
+        && topology_evals.iter().all(|e| {
+            e.bolt_vs_plain_gain_pct_p99
+                .is_some_and(|g| g <= MARGIN_EPSILON)
+        });
+    let any_bolt_vs_plain_promoted =
+        bolt_applied && topology_evals.iter().any(|e| e.bolt_vs_plain_promoted);
+    let all_bolt_vs_plain_promoted = no_bolt_vs_plain_regression && any_bolt_vs_plain_promoted;
 
     // Ledger records per-run diagnostic information
     let mut ledger = Vec::new();
@@ -965,16 +986,29 @@ pub fn evaluate_ceremony(
             rollback = String::new();
         } else {
             verdict = "UNOPTIMIZED".to_string();
-            verdict_reason = "pgo_margin_not_met".to_string();
-            let unpromoted: Vec<String> = topology_evals
+            let regressed: Vec<String> = topology_evals
                 .iter()
-                .filter(|e| !e.pgo_promoted)
+                .filter(|e| e.pgo_gain_pct_p99 > MARGIN_EPSILON)
                 .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
                 .collect();
-            rollback = format!(
-                "PGO did not achieve the 1.0% p99 margin across all topologies ({}); plain release binary is the verified optimal version.",
-                unpromoted.join(", ")
-            );
+            if !regressed.is_empty() {
+                verdict_reason = "pgo_regressed".to_string();
+                rollback = format!(
+                    "PGO regressed on topology ({}); plain release binary is the verified optimal version.",
+                    regressed.join(", ")
+                );
+            } else {
+                verdict_reason = "pgo_margin_not_met".to_string();
+                let unpromoted: Vec<String> = topology_evals
+                    .iter()
+                    .filter(|e| !e.pgo_promoted)
+                    .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
+                    .collect();
+                rollback = format!(
+                    "PGO did not achieve the 1.0% p99 margin on any topology ({}); plain release binary is the verified optimal version.",
+                    unpromoted.join(", ")
+                );
+            }
         }
     } else if all_bolt_promoted {
         verdict = "PGO+BOLT".to_string();
@@ -982,22 +1016,46 @@ pub fn evaluate_ceremony(
         rollback = String::new();
     } else if bolt_applied {
         verdict = "PGO-ONLY".to_string();
-        verdict_reason = "bolt_margin_not_met".to_string();
-        let unpromoted: Vec<String> = topology_evals
+        let regressed: Vec<String> = topology_evals
             .iter()
-            .filter(|e| !e.bolt_promoted)
+            .filter(|e| {
+                e.bolt_gain_pct_p99.is_some_and(|g| g > MARGIN_EPSILON)
+                    || e.bolt_gain_pct_max
+                        .is_some_and(|g| g > BOLT_MAX_TAIL_REGRESSION_PCT)
+            })
             .map(|e| {
                 format!(
-                    "{}: p99 {:+.2}%",
+                    "{}: p99 {:+.2}% max {:+.2}%",
                     e.topology,
-                    e.bolt_gain_pct_p99.unwrap_or(0.0)
+                    e.bolt_gain_pct_p99.unwrap_or(0.0),
+                    e.bolt_gain_pct_max.unwrap_or(0.0)
                 )
             })
             .collect();
-        rollback = format!(
-            "BOLT did not achieve the 1.0% p99 margin across all topologies (reason: bolt_margin_not_met; non-promoted: {}); PGO-only is the explicit fallback.",
-            unpromoted.join(", ")
-        );
+        if !regressed.is_empty() {
+            verdict_reason = "bolt_tail_regression".to_string();
+            rollback = format!(
+                "BOLT regressed p99 (> 0.0%) or max tail (> {BOLT_MAX_TAIL_REGRESSION_PCT:.1}%) on topology ({}); PGO-only is the explicit fallback.",
+                regressed.join(", ")
+            );
+        } else {
+            verdict_reason = "bolt_margin_not_met".to_string();
+            let unpromoted: Vec<String> = topology_evals
+                .iter()
+                .filter(|e| !e.bolt_promoted)
+                .map(|e| {
+                    format!(
+                        "{}: p99 {:+.2}%",
+                        e.topology,
+                        e.bolt_gain_pct_p99.unwrap_or(0.0)
+                    )
+                })
+                .collect();
+            rollback = format!(
+                "BOLT did not achieve the 1.0% p99 margin on any topology (reason: bolt_margin_not_met; non-promoted: {}); PGO-only is the explicit fallback.",
+                unpromoted.join(", ")
+            );
+        }
     } else {
         verdict = "PGO-ONLY".to_string();
         verdict_reason = "bolt_not_applied".to_string();

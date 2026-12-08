@@ -3,12 +3,16 @@
 
 //! Neural cabinet RT runtime slot, off-RT builder, and SPSC swap payload.
 
-use super::asset::{CabAssetKind, parse_and_validate_cab_nam, prewarm_cab_model};
+use super::asset::{
+    CabAssetKind, parse_and_validate_cab_nam, prewarm_cab_model,
+    validate_supported_host_model_geometry,
+};
+#[cfg(feature = "dual-mono")]
 use anyhow::bail;
 use neural_amp_modeler_rs::SystemSnapshot;
 use neural_amp_modeler_rs::common::spsc::{GcItem, GcSink};
 use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
-use neural_amp_modeler_rs::dsp::cabsim::{compute_nam_tail_budget, validate_single_channel_model};
+use neural_amp_modeler_rs::dsp::cabsim::compute_nam_tail_budget;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model_from_bytes_named};
@@ -43,6 +47,12 @@ pub struct CabNamSlot {
 }
 
 impl CabNamSlot {
+    /// Returns `true` when this cabinet slot wraps a coupled `1 -> 2` model.
+    #[must_use]
+    #[inline]
+    pub fn is_stereo_out(&self) -> bool {
+        self.model_l.num_output_channels() == 2
+    }
     /// Algorithmic latency introduced by the cabinet streaming resampler in host samples.
     #[must_use]
     #[inline]
@@ -106,6 +116,7 @@ impl CabNamSlot {
         let model_l = &mut self.model_l;
         #[cfg(feature = "dual-mono")]
         let model_r = &mut self.model_r;
+        let is_one_to_two = model_l.in_channels() == 1 && model_l.num_output_channels() == 2;
 
         self.resampler.process(
             &samples_l[..n],
@@ -114,6 +125,36 @@ impl CabNamSlot {
             &mut scratch_r[..n],
             |in_l, in_r, out_l, out_r| {
                 let len = in_l.len().min(out_l.len());
+                if is_one_to_two {
+                    if process_mono {
+                        let in_ptrs = [in_l.as_ptr()];
+                        let out_ptrs = [out_l.as_mut_ptr(), out_r.as_mut_ptr()];
+                        // SAFETY: `in_ptrs` holds 1 valid mono slice and `out_ptrs` holds
+                        // 2 disjoint output planes covering `len` frames.
+                        unsafe {
+                            model_l.process_raw(in_ptrs.as_ptr(), out_ptrs.as_ptr(), len);
+                        }
+                    } else {
+                        const MIX_CHUNK: usize = 512;
+                        let mut mix = [0.0f32; MIX_CHUNK];
+                        let total = len.min(in_r.len()).min(out_r.len());
+                        let mut pos = 0usize;
+                        while pos < total {
+                            let c = (total - pos).min(MIX_CHUNK);
+                            for i in 0..c {
+                                mix[i] = 0.5 * (in_l[pos + i] + in_r[pos + i]);
+                            }
+                            let in_ptrs = [mix.as_ptr()];
+                            let out_ptrs = [out_l[pos..].as_mut_ptr(), out_r[pos..].as_mut_ptr()];
+                            // SAFETY: `mix` is disjoint from `out_l`/`out_r` and each covers `c` frames.
+                            unsafe {
+                                model_l.process_raw(in_ptrs.as_ptr(), out_ptrs.as_ptr(), c);
+                            }
+                            pos += c;
+                        }
+                    }
+                    return len;
+                }
                 model_l.process(&in_l[..len], &mut out_l[..len]);
                 if !process_mono {
                     #[cfg(feature = "dual-mono")]
@@ -130,7 +171,7 @@ impl CabNamSlot {
             },
         );
         samples_l[..n].copy_from_slice(&scratch_l[..n]);
-        if process_mono {
+        if process_mono && !is_one_to_two {
             samples_r[..n].copy_from_slice(&scratch_l[..n]);
         } else {
             samples_r[..n].copy_from_slice(&scratch_r[..n]);
@@ -205,19 +246,32 @@ pub fn build_cab_nam_slot(
     let mut model_l = loaded
         .model_l
         .ok_or_else(|| anyhow::anyhow!("Cabinet model loader produced no left channel"))?;
-    if let Err((in_ch, out_ch)) = validate_single_channel_model(&model_l) {
-        bail!("Cabinet neural models must be strictly 1-in/1-out (built {in_ch}x{out_ch}).");
-    }
+    let (_cab_in_ch, _cab_out_ch) =
+        validate_supported_host_model_geometry(&model_l).map_err(|(in_ch, out_ch)| {
+            anyhow::anyhow!(
+                "Cabinet neural models must be 1-in/1-out or 1-in/2-out (built {in_ch}x{out_ch})."
+            )
+        })?;
     model_l
         .set_max_buffer_size(MAX_RESAMP_BUF)
         .map_err(|e| anyhow::anyhow!("Cabinet model_l max buffer init failed: {e}"))?;
     prewarm_cab_model(&mut model_l);
 
     #[cfg(feature = "dual-mono")]
-    let model_r = {
+    let model_r = if _cab_out_ch == 2 {
+        None
+    } else {
         let mut mr = loaded.model_r;
         if let Some(ref mut model_r) = mr {
-            if let Err((in_ch, out_ch)) = validate_single_channel_model(model_r) {
+            if let Err((in_ch, out_ch)) =
+                validate_supported_host_model_geometry(model_r).and_then(|(ri, ro)| {
+                    if ri == _cab_in_ch && ro == _cab_out_ch {
+                        Ok((ri, ro))
+                    } else {
+                        Err((ri, ro))
+                    }
+                })
+            {
                 bail!(
                     "Cabinet right model channel must be strictly 1-in/1-out (built {in_ch}x{out_ch})."
                 );

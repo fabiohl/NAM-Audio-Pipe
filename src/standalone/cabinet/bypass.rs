@@ -174,6 +174,7 @@ impl CabBypassState {
         let has_active_wav = wav_pair.is_some();
         let mut wav_pair = wav_pair;
         let mut nam_slot = nam_slot;
+        let nam_is_stereo_out = nam_slot.as_deref().is_some_and(CabNamSlot::is_stereo_out);
 
         dry_delay.process_block(&wet_l[..n], &wet_r[..n], dry_l, dry_r, n, process_mono);
 
@@ -228,6 +229,7 @@ impl CabBypassState {
         } else {
             CAB_BYPASS_CROSSFADE_SAMPLES
         };
+        let out_mono = process_mono && !nam_is_stereo_out;
         if self.step != target_step {
             for i in 0..n {
                 if self.step < target_step {
@@ -237,14 +239,16 @@ impl CabBypassState {
                 }
                 let g_wet = self.curve[self.step];
                 let g_dry = 1.0 - g_wet;
-                wet_l[i] = wet_l[i] * g_wet + dry_l[i] * g_dry;
-                wet_r[i] = if process_mono {
+                let d_l = dry_l[i];
+                let d_r = if process_mono { d_l } else { dry_r[i] };
+                wet_l[i] = wet_l[i] * g_wet + d_l * g_dry;
+                wet_r[i] = if out_mono {
                     wet_l[i]
                 } else {
-                    wet_r[i] * g_wet + dry_r[i] * g_dry
+                    wet_r[i] * g_wet + d_r * g_dry
                 };
             }
-        } else if !has_active_wav && process_mono {
+        } else if !has_active_wav && out_mono {
             wet_r[..n].copy_from_slice(&wet_l[..n]);
         }
 

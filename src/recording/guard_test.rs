@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::recording::buffer::{
-    AudioMetadata, ControlPayload, OVERRUN_COUNT, OVERRUN_COUNT_LOCK, OVERRUN_FRAMES_COUNT,
+    AudioMetadata, ControlPayload, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT, overrun_count_lock,
 };
 use crate::recording::transport::{RecordingReceiver, RecordingSender, create_recording_transport};
 use crate::standalone::exit::ExitKind;
@@ -20,7 +20,7 @@ use std::time::Duration;
 /// assertions on `Success` vs `SuccessWithLoss` are deterministic regardless of
 /// parallel overrun-accounting tests in the same `--lib` binary.
 fn with_zeroed_overruns<R>(f: impl FnOnce() -> R) -> R {
-    let _guard = OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
     let result = f();

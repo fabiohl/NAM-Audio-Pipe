@@ -256,7 +256,7 @@ fn long_silence_is_split_into_maximal_markers() {
 /// counted once at stream stop and never published to the previous segment.
 #[test]
 fn deferred_silence_without_confirmed_header_is_counted_as_loss_on_stop() {
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
 
@@ -388,7 +388,7 @@ fn deferred_silence_same_rate_is_promoted_behind_barrier() {
 fn deferred_silence_across_rate_change_is_counted_as_loss() {
     use std::sync::atomic::Ordering;
 
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
@@ -443,7 +443,7 @@ fn deferred_silence_across_rate_change_is_counted_as_loss() {
 fn deferred_silence_rate_change_keeps_new_batch() {
     use std::sync::atomic::Ordering;
 
-    let _guard = crate::recording::buffer::OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = crate::recording::buffer::overrun_count_lock();
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 

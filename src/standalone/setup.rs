@@ -16,8 +16,8 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::loader;
-use neural_amp_modeler_rs::models::StaticModel;
 use neural_amp_modeler_rs::models::slimmable::clone_wavenet_for_slimmable_storage;
+use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use rtrb::Producer;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -81,6 +81,11 @@ fn model_load_hint(e: &loader::LoadError) -> &'static str {
             "A nested submodel sample rate does not match the parent model sample rate. \
              Re-export the model with consistent sample rates."
         }
+        NamErrorCode::SequentialSampleRateMismatch => {
+            "The model declares conflicting sample rates across its nested \
+             submodels and has no root sample rate to reconcile them. \
+             Re-export the model with consistent sample rates (e.g. all 48000 Hz)."
+        }
         NamErrorCode::WeightCountMismatch | NamErrorCode::LinearWeightCountMismatch => {
             "The number of weights in the file does not match the declared topology. \
              Re-export or verify the model weights."
@@ -94,6 +99,66 @@ fn model_load_hint(e: &loader::LoadError) -> &'static str {
              if it was produced by another tool."
         }
     }
+}
+
+/// Validates that a constructed amp `LoadedModelPair` exposes `1 -> 1` (mono or
+/// dual-mono) or `1 -> 2` (mono-in / stereo-out) external channel geometry before
+/// publishing diagnostics or pushing `LoadModel`.
+///
+/// Composite `Sequential` chains with internal multichannel hops (`1 -> 2 -> 1`)
+/// are accepted when their outer face is `1 -> 1` or `1 -> 2`; MIMO (`>= 2 in`),
+/// `> 2` output channels, `0`-channel, and mismatched `Container` submodels are
+/// rejected fail-closed before activation.
+fn validate_loaded_amp_pair_geometry(loaded: &loader::LoadedModelPair) -> Result<(), String> {
+    use neural_amp_modeler_rs::common::diagnostics::NamErrorCode;
+
+    let Some(ref model_l) = loaded.model_l else {
+        return Err("Model load failed: model loader produced no left channel.".to_string());
+    };
+
+    let (l_in, l_out) =
+        crate::standalone::cabinet::validate_supported_host_model_geometry(model_l).map_err(
+            |(in_ch, out_ch)| {
+                let err = loader::LoadError::InvalidTopology {
+                    code: NamErrorCode::InvalidModelTopology,
+                    reason: format!(
+                        "unsupported amp model channel geometry (left: {in_ch}-in/{out_ch}-out; \
+                         only 1-in/1-out and 1-in/2-out external models are supported)"
+                    ),
+                };
+                format!(
+                    "Model load failed: {err}\nHint: Only 1-in/1-out and 1-in/2-out external amp models \
+                     are supported; multi-input, >2-channel, or mismatched container models are rejected before activation."
+                )
+            },
+        )?;
+
+    if l_out == 1
+        && let Some(model_r) = loaded.model_r.as_deref()
+        && let Err((in_ch, out_ch)) =
+            crate::standalone::cabinet::validate_supported_host_model_geometry(model_r).and_then(
+                |(ri, ro)| {
+                    if ri == l_in && ro == l_out {
+                        Ok((ri, ro))
+                    } else {
+                        Err((ri, ro))
+                    }
+                },
+            )
+    {
+        let err = loader::LoadError::InvalidTopology {
+            code: NamErrorCode::InvalidModelTopology,
+            reason: format!(
+                "unsupported amp model channel geometry (right: {in_ch}-in/{out_ch}-out; \
+                 only 1-in/1-out right dual-mono clones are supported)"
+            ),
+        };
+        return Err(format!(
+            "Model load failed: {err}\nHint: Right dual-mono amp instance must match left 1-in/1-out geometry."
+        ));
+    }
+
+    Ok(())
 }
 
 /// Encapsulates neural model loading, calibration validation, diagnostics updates, and SPSC dispatch.
@@ -118,8 +183,32 @@ pub fn try_load_initial_model(
 
     if let Some(path) = model_path {
         log::info!("{} Loading model...", "📂".cyan());
-        let loaded = loader::load_and_build_model(path, sys, true, loader::LoadOptions::default())
-            .map_err(|e| format!("Model load failed: {e}\nHint: {}", model_load_hint(&e)))?;
+        let mut loaded =
+            loader::load_and_build_model(path, sys, true, loader::LoadOptions::default())
+                .map_err(|e| format!("Model load failed: {e}\nHint: {}", model_load_hint(&e)))?;
+
+        validate_loaded_amp_pair_geometry(&loaded)?;
+
+        // Coupled 1 -> 2 models generate independent stereo outputs from a single instance;
+        // drop any redundant right-channel clone and size fixed-scratch stages off-RT for 4x OS.
+        let amp_max_frames =
+            neural_amp_modeler_rs::dsp::oversample::OversampleEngine::required_scratch_len(
+                neural_amp_modeler_rs::dsp::oversample::OversampleFactor::X4,
+                neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF,
+            );
+        let is_coupled_stereo_out = loaded
+            .model_l
+            .as_deref()
+            .is_some_and(|m| m.num_output_channels() > 1);
+        if is_coupled_stereo_out {
+            loaded.model_r = None;
+        }
+        if let Some(ref mut ml) = loaded.model_l {
+            let _ = ml.set_max_buffer_size(amp_max_frames);
+        }
+        if let Some(ref mut mr) = loaded.model_r {
+            let _ = mr.set_max_buffer_size(amp_max_frames);
+        }
 
         let cal_meta = ModelCalibrationMeta {
             has_model: true,

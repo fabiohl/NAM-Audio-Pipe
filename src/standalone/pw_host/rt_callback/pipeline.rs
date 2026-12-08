@@ -51,8 +51,8 @@ pub(crate) fn run_capture_dsp_pipeline(
     use neural_amp_modeler_rs::dsp::gate_flags::report_gate_flags;
     use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
     use neural_amp_modeler_rs::dsp::pipeline::{
-        MAX_RESAMP_BUF, apply_input_stage, apply_output_stage, run_inference_streaming,
-        write_bridge_stamped,
+        MAX_RESAMP_BUF, apply_input_stage, apply_input_stage_mono, apply_output_stage,
+        run_inference_streaming, write_bridge_stamped,
     };
 
     let n = n_samples
@@ -107,10 +107,34 @@ pub(crate) fn run_capture_dsp_pipeline(
     // Take `conv_pair` upfront so `ctx` can be borrowed freely by Stages 1-2.
     let mut wav_pair = ctx.conv_pair.take();
 
+    // Determine amp model external topology upfront for standalone routing:
+    // - 1 -> 1 preserves dual-mono L/R (or mono mirror when L == R / !dual-mono).
+    // - 1 -> 2 sums L + R (standalone APP_API rule) into left input while emitting stereo L/R.
+    let (amp_in_ch, amp_out_ch) = ctx
+        .active_model_l
+        .as_deref()
+        .map_or((1, 1), |m| (m.in_channels(), m.num_output_channels()));
+    let amp_is_1to2 = amp_in_ch == 1 && amp_out_ch == 2;
+    let cab_is_stereo_nam = cab
+        .nam_slot
+        .as_deref()
+        .is_some_and(|nam| nam.is_stereo_out())
+        && (!cab.target_bypass || !cab.bypass_state.was_steady_bypassed());
+
     // Stage 1: Sanitize, input gain (+ model `cal_in`), mono hysteresis, denormal dither.
     // The legacy `DynamicHysteresis` thresholds are zeroed by the RT assembler, so
     // this stage only applies gain/mono detection; the unified gate owns gating.
-    let _ = apply_input_stage(samples_l, samples_r, n, &mut ctx);
+    let saved_process_mono = *ctx.process_mono;
+    if amp_is_1to2 {
+        #[cfg(feature = "dual-mono")]
+        for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter()) {
+            *l += *r;
+        }
+        *ctx.process_mono = true;
+        let _ = apply_input_stage_mono(samples_l, n, &mut ctx);
+    } else {
+        let _ = apply_input_stage(samples_l, samples_r, n, &mut ctx);
+    }
     if is_eco {
         let gate_state = if gate.should_skip_inference() {
             GateState::Closed
@@ -121,10 +145,15 @@ pub(crate) fn run_capture_dsp_pipeline(
         };
         report_gate_flags(ctx.rt_status, gate_state);
         if gate_state == GateState::Closed {
+            if amp_is_1to2 {
+                *ctx.process_mono = saved_process_mono;
+            }
+            let drain_mono = *ctx.process_mono && amp_out_ch <= 1;
+            let tail_out_mono = drain_mono && !cab_is_stereo_nam;
             stream_resample.reset();
             bufs.os_in_l[..n].fill(0.0);
             cab.dry_delay
-                .process_zeros(bufs.os_in_l, bufs.os_model_l, n, *ctx.process_mono);
+                .process_zeros(bufs.os_in_l, bufs.os_model_l, n, drain_mono);
             // Ring out the active cabinet (WAV IR or neural .nam/.namb) while its tail
             // budget remains; the two sources are mutually exclusive.
             let tail_active = !cab.target_bypass && !cab.bypass_state.was_steady_bypassed();
@@ -139,7 +168,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                     &mut bufs.resamp_out_r[..n],
                     Some(ctx.rt_status),
                 );
-                if *ctx.process_mono {
+                if drain_mono {
                     bufs.resamp_out_r[..n].copy_from_slice(&bufs.resamp_out_l[..n]);
                 }
                 true
@@ -155,7 +184,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                     bufs.resamp_out_l,
                     bufs.resamp_out_r,
                     n,
-                    *ctx.process_mono,
+                    drain_mono,
                     bufs.os_model_l,
                     bufs.os_model_r,
                 );
@@ -176,7 +205,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                     ctx.output_gain_mult,
                     cab.tail_hysteresis,
                     ctx.rt_status,
-                    *ctx.process_mono,
+                    tail_out_mono,
                     ctx.adaptive,
                     current_host_rate,
                 );
@@ -185,7 +214,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                     bufs.resamp_out_r,
                     n,
                     ctx.bridge_writer.as_ref(),
-                    *ctx.process_mono,
+                    tail_out_mono,
                     capture_tsc,
                 );
                 return PipelineResult {
@@ -224,15 +253,15 @@ pub(crate) fn run_capture_dsp_pipeline(
         bufs.crossfade_scratch_r,
     );
 
-    // Unified gate gain: post-model, pre-cabinet so cabinet tails ring naturally.
-    gate.apply_gain(
-        bufs.resamp_out_l,
-        bufs.resamp_out_r,
-        n_pw,
-        *ctx.process_mono,
-    );
+    let amp_out_mono = *ctx.process_mono && amp_out_ch <= 1;
+    if amp_is_1to2 {
+        *ctx.process_mono = saved_process_mono;
+    }
 
-    // Stage 3: Exclusive Cabinet slot (WAV UPOLS or 1-in/1-out NAM/NAMB) + constant-latency bypass.
+    // Unified gate gain: post-model, pre-cabinet so cabinet tails ring naturally.
+    gate.apply_gain(bufs.resamp_out_l, bufs.resamp_out_r, n_pw, amp_out_mono);
+
+    // Stage 3: Exclusive Cabinet slot (WAV UPOLS or 1-in/1-out / 1-in/2-out NAM/NAMB) + constant-latency bypass.
     cab.bypass_state.process_stage(
         cab.target_bypass,
         wav_pair,
@@ -245,13 +274,15 @@ pub(crate) fn run_capture_dsp_pipeline(
         bufs.os_model_l,
         bufs.os_model_r,
         n_pw,
-        *ctx.process_mono,
+        amp_out_mono,
         ctx.rt_status,
     );
 
+    let out_mono = amp_out_mono && !cab_is_stereo_nam;
+
     // Post-IR DC blocker: removes speaker/room DC before the output trim so the
     // limiter and meters observe a centered signal. `f64` TDF-II, 5 Hz.
-    if *ctx.process_mono {
+    if out_mono {
         dc_blocker.process_mono(&mut bufs.resamp_out_l[..n_pw]);
     } else {
         dc_blocker.process_stereo(
@@ -279,7 +310,7 @@ pub(crate) fn run_capture_dsp_pipeline(
         ctx.output_gain_mult,
         ctx.silence_hysteresis,
         ctx.rt_status,
-        *ctx.process_mono,
+        out_mono,
         ctx.adaptive,
         current_host_rate,
     );
@@ -290,7 +321,7 @@ pub(crate) fn run_capture_dsp_pipeline(
         bufs.resamp_out_r,
         n_pw,
         ctx.bridge_writer.as_ref(),
-        *ctx.process_mono,
+        out_mono,
         capture_tsc,
     );
 

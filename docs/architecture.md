@@ -329,13 +329,14 @@ Audio Input (PipeWire Host Buffer)
        ▼
 [Stage 2: Neural Inference & Streaming Resampler]
   - Polyphase Resampling (if host_rate != model_rate)
-  - Polyphase Half-Band Oversampling (Off / 2× / 4×)
-  - Core Neural Network Inference (WaveNet, LSTM, ConvNet, Linear)
+  - Polyphase Half-Band Oversampling (Off / 2× / 4×; off-RT amp sizing for `MAX_RESAMP_BUF * 4`)
+  - Core Neural Network Inference (WaveNet, LSTM, ConvNet, Linear, Sequential, Container — `1→1` and `1→2` external amp geometries enforced off-RT; `Sequential 1→2→1` interior accepted; MIMO/`>2`-ch/container-mismatch fail closed `E1305`)
+  - Standalone `APP_API` Amp Rule: `1→1` preserves dual-mono/mono fast-path; `1→2` sums `L + R` into the mono input channel (distinct from DAW `0.5 * (L + R)`) and emits independent stereo L/R outputs
   - Downsampling Decimation stages
        │
        ▼
 [Stage 3: Single Exclusive Cabinet Slot & Bypass Crossfader]
-  - WavIr (`CabSimPair` UPOLS FFT at host sample rate, `--cabsim-partition` 32..256) OR NamModel (`CabNamSlot` 1-in/1-out `.nam`/`.namb` — including WaveNet with canonical `config.head` — at unity gain with dedicated `StreamingResampleBuffer`, `tail_budget`/`remaining_tail` ring-out, off-RT `PipeCabNamPayload` swap & GC retirement)
+  - WavIr (`CabSimPair` UPOLS FFT at host sample rate, `--cabsim-partition` 32..256) OR NamModel (`CabNamSlot` `1→1` or `1→2` external `.nam`/`.namb` — averaging `0.5 * (amp_L + amp_R)` for `1→2` when fed stereo amp output, including WaveNet with canonical `config.head` and `Sequential` chains — at unity gain with dedicated `StreamingResampleBuffer`, `tail_budget`/`remaining_tail` ring-out, off-RT `PipeCabNamPayload` swap & GC retirement)
   - Independent `--cab-bypass` via `CabDryDelay` (constant SPA latency), 64-sample cosine crossfade, lazy `reset()` on re-engage, and steady-state DSP skip
        │
        ▼
@@ -667,7 +668,27 @@ flatpak run io.github.fabiohl.NAMAudioPipe --diagnose
 
 ---
 
-## 10. References
+## 10. Support, Evidence & Provenance Matrix (Sprint 6)
+
+The standalone host owns its routing policy (`APP_API`); the engine stays
+host-agnostic. "Verified" means a repository test actually ran in debug or
+release, not universal model parity.
+
+| Area | Behavior | Evidence | Limits / GAP |
+|:--- |:--- |:--- |:--- |
+| Amp `1→1` | Mono or dual-mono fast path preserved | `tests/pipe_offline_parity.rs`, `tests/stereo_fidelity.rs`, C++/`f64` oracle suites | Near-bit-exact only on covered fixtures. |
+| Amp `1→2` | `L + R` into the mono input (standalone policy, distinct from DAW `0.5*(L+R)`), stereo L/R output | `tests/cabinet_slot_and_bypass_test.rs::standalone_1to2_cab_averages_stereo_preserves_mono_bypasses_and_drains_tail`; `benches/multichannel_gate.rs` | Formal artifact certification needs operator Sprint 5/6 gates. |
+| Amp `2→1`, `2→2`, `>=2`-in, `>2`-out, inconsistent `Container` | Fail-closed off-RT `InvalidModelTopology` (`E1305`), prior state preserved | `src/standalone/setup_test.rs` containment, state/swap tests | Arbitrary MIMO is not a host contract. |
+| Cabinet WAV IR / neural `1→1` / `1→2` | UPOLS IR, or neural cabinet at unity gain (including well-formed WaveNet post-stack `head`; unbuildable head weights fail closed); `1→2` fed by stereo averages `0.5*(L+R)`; tail drain + bypass crossfade | `tests/cabinet_slot_and_bypass_test.rs` (`t08_2` head accept/reject, `t08_4`, `standalone_1to2...`), `f64`/C++ oracle parity, `heap-audit` | `1→2` performance certification remains a Sprint 5 GAP. |
+| `Sequential 1→2→1` interior | Accepted as external `1→1`; broken links/containers fail closed | `tests/cabinet_slot_and_bypass_test.rs::t08_4_sequential_multichannel_interior_cabinet_contract` | Multichannel LSTM `f64` oracle still missing (engine GAP). |
+| PipeWire latency / SPA | Algorithmic latency published through `SPA_PARAM_Latency`; constant under cabinet bypass | `docs/latency-spa-adr.md`, `tests/rt_metrics.rs` (operator) | Long/strict certification not executed by AI. |
+| RT safety | Zero allocation/deallocation/locks in callback | `heap-audit` features, static RT lints, `tests-long.sh` phases (operator) | Planar `1→2` deadline/jitter under contention remains a GAP. |
+| Engine provenance | `ENGINE_COMMIT` pin `380e06e` (published `origin/main`); `[patch.crates-io]` points at the local sibling tree | `target/logs/build-release-build_receipt.log`: `BUILD_RECEIPT: FAIL gaps=engine_unpinned` | Not release-certifiable until engine dev commits are published and pin/lock updated (operator authorization). |
+| Platform | Ubuntu Linux x86-64-v3 reference | CI + local gates | macOS/ARM native execution is not evidenced here. |
+
+---
+
+## 11. References
 
 - [NAM-Audio-Pipe Testing Architecture](testing.md) — Comprehensive test suite layout and verification gates.
 - [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) — Core neural amplifier DSP inference engine.

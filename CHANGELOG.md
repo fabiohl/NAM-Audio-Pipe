@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed [Unreleased]
+
+- **Cabinet post-stack `head` coverage corrected:** integration tests now use a well-formed `1→1` WaveNet head fixture (accepted) and separately assert fail-closed rejection of an unbuildable head weight stream, replacing a malformed fixture that made the old rejection assertion pass for the wrong reason.
+- **Global model-state test isolation:** `test_load_initial_model_none` now takes `GLOBAL_MODEL_STATE_TEST_LOCK`, preventing parallel `--lib` tests from zeroing `ACTIVE_MODEL_MEMORY_BYTES` while `amp_geometry_setup_and_callback_containment` asserts preservation.
+
+### Changed [Unreleased]
+
+- **Loader error hint for E1309 (`SequentialSampleRateMismatch`):** `model_load_hint` in `src/standalone/setup.rs` now maps this code to a dedicated remediation hint (re-export with consistent sample rates across nested submodels) instead of falling through to the generic message. Unknown codes still fall back to the generic hint; no change to the audio path or to any other hint.
+
 ## [1.3.0] - Unreleased
 
 ### Added [1.3.0]

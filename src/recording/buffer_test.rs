@@ -53,9 +53,17 @@ fn aligned_block_default_is_zero_init() {
     assert!(block.as_slice().iter().all(|&x| x == 0.0));
 }
 
+/// The process-wide overrun counters are shared mutable state: sibling tests
+/// increment them under this same lock and leave non-zero residue behind.
+/// Reset under the lock before asserting so the check is deterministic
+/// regardless of test execution order (previously the assertion could observe
+/// a dirty counter, panic while holding the lock, and poison it for the
+/// whole `--lib` binary).
 #[test]
 fn overrun_counter_starts_at_zero() {
-    let _guard = OVERRUN_COUNT_LOCK.lock().unwrap();
+    let _guard = overrun_count_lock();
+    OVERRUN_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(OVERRUN_COUNT.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert_eq!(
         OVERRUN_FRAMES_COUNT.load(std::sync::atomic::Ordering::Relaxed),

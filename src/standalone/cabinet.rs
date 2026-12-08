@@ -14,7 +14,7 @@ mod slot;
 
 pub use asset::{
     CabAssetKind, CabNamMeta, InitialCabSetup, disambiguate_cab_path, parse_and_validate_cab_nam,
-    validate_cab_nam_data,
+    validate_cab_nam_data, validate_supported_host_model_geometry,
 };
 pub use bypass::{
     CAB_BYPASS_CROSSFADE_SAMPLES, CAB_DRY_DELAY_MAX_EXTRA, CabBypassState, CabDryDelay,
