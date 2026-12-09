@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "schema_notes": "All 13 rt_gate targets batch 64 iterations per Criterion sample (batch_factor=64); persisted values are per-iteration median latencies in microseconds. Envelope: curr_us <= max(base_us * 1.1, base_us + 0.05).",
-  "generated_at": "2026-12-05T20:06:44Z",
+  "generated_at": "2026-12-09T02:41:21Z",
   "bench_suite": "rt_gate",
   "provenance": {
-    "git_commit": "514f18e6088dceb28d528aea3f330fc523d29cb3",
-    "git_dirty": false,
+    "git_commit": "2a14ed9bc7c9b3c41cdb4d8460a9f8d54f55f36d",
+    "git_dirty": true,
     "effective_isa": "x86-64-v3 (AVX2/FMA/F16C/BMI)",
     "cpu_model": "AMD Ryzen 7 5700U with Radeon Graphics",
     "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
@@ -22,67 +22,67 @@
     {
       "id": "PIPE_Stage/SPA_Capture_Validate_64",
       "batch_factor": 64,
-      "median_latency_us": 0.022219062071654045
+      "median_latency_us": 0.022250444847558563
     },
     {
       "id": "PIPE_Stage/Bridge_Playback_Deliver_64",
       "batch_factor": 64,
-      "median_latency_us": 1.3578149136178863
+      "median_latency_us": 1.3968450015653462
     },
     {
       "id": "PIPE_Stage/Recording_Enqueue_Audio_64",
       "batch_factor": 64,
-      "median_latency_us": 0.02913398651167293
+      "median_latency_us": 0.02903947790701689
     },
     {
       "id": "PIPE_Stage/Recording_Enqueue_Silence_64",
       "batch_factor": 64,
-      "median_latency_us": 0.0184245670811496
+      "median_latency_us": 0.01840632387962383
     },
     {
       "id": "PIPE_Stage/SPSC_Drain_Saturated",
       "batch_factor": 64,
-      "median_latency_us": 1.263892084019931
+      "median_latency_us": 1.2705595124927156
     },
     {
       "id": "PIPE_Stage/RtLogRing_Push_64",
       "batch_factor": 64,
-      "median_latency_us": 0.039704998143800366
+      "median_latency_us": 0.03968353326786827
     },
     {
       "id": "PIPE_Overhead/Passthrough_64",
       "batch_factor": 64,
-      "median_latency_us": 1.9627625919117648
+      "median_latency_us": 2.0092265719126505
     },
     {
       "id": "PIPE_Overhead/Passthrough_256",
       "batch_factor": 64,
-      "median_latency_us": 3.502750072337963
+      "median_latency_us": 3.5137232998934667
     },
     {
       "id": "PIPE_Overhead/CabBypass_Crossfade_WAV_64",
       "batch_factor": 64,
-      "median_latency_us": 2.430856602025692
+      "median_latency_us": 2.4516793703464845
     },
     {
       "id": "PIPE_Overhead/CabBypass_Crossfade_NAM_64",
       "batch_factor": 64,
-      "median_latency_us": 2.1274162723850223
+      "median_latency_us": 2.1338100210854964
     },
     {
       "id": "PIPE_Overhead/Gate_EcoSilence_Closed_64",
       "batch_factor": 64,
-      "median_latency_us": 1.727224119012092
+      "median_latency_us": 1.7332553596170537
     },
     {
       "id": "PIPE_FullCycle/RealLoad_4Stage_64",
       "batch_factor": 64,
-      "median_latency_us": 67.60907168034511
+      "median_latency_us": 67.6098630797371
     },
     {
       "id": "PIPE_FullCycle/RealLoad_4Stage_256",
       "batch_factor": 64,
-      "median_latency_us": 261.3117541266654
+      "median_latency_us": 261.621480859375
     }
   ]
 }
