@@ -12,8 +12,8 @@
 //! against an independent f64 oracle run over the same model and input.
 //!
 //! Coverage: WaveNet A1, SlimmableContainer A2 and LSTM at 48 kHz (native,
-//! resampler bypass) with a contract-level hard gate, plus a 44.1 kHz
-//! resampled-path smoke gate (see [`RATES`] for why the resampled rate cannot
+//! resampler bypass) with a contract-level hard gate, plus resampled-path
+//! gates at 44.1 kHz and 96 kHz (see [`RATES`] for why resampled rates cannot
 //! carry a sample-accurate oracle gate).
 //!
 //! ## Stimulus choice
@@ -105,8 +105,19 @@ const FIXTURES: [(&str, &str, f64); 3] = [
 ///   A1   44.1 kHz: f64 1.426e-13 / C++ 1.701e-13, SNR 128.46 / 127.69 dB
 ///   A2   44.1 kHz: f64 1.023e-13 / C++ 1.853e-13, SNR 129.90 / 127.32 dB
 ///   LSTM 44.1 kHz: f64 9.890e-12 / C++ 9.861e-12, SNR 110.05 / 110.06 dB
-const RATES: [(u32, u32, f64, f64); 2] =
-    [(48_000, 48_000, 0.0, 100.0), (44_100, 48_000, 1.0e-9, 90.0)];
+///
+/// 96 kHz (added 2026-12-09): same resampled-path methodology; resampler
+/// latency at 96 kHz host rate is 19 samples. Measured on that date
+/// (f64 / C++):
+///   A1   96 kHz: f64 1.039e-13 / C++ 1.359e-13, SNR 129.83 / 128.67 dB
+///   A2   96 kHz: f64 1.134e-13 / C++ 2.329e-13, SNR 129.45 / 126.33 dB
+///   LSTM 96 kHz: f64 1.020e-11 / C++ 1.044e-11, SNR 109.91 / 109.81 dB
+/// Gate keeps the same 100× ESR / 20 dB SNR margin as 44.1 kHz.
+const RATES: [(u32, u32, f64, f64); 3] = [
+    (48_000, 48_000, 0.0, 100.0),
+    (44_100, 48_000, 1.0e-9, 90.0),
+    (96_000, 48_000, 1.0e-9, 90.0),
+];
 
 fn fixture_model(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -448,7 +459,7 @@ fn run_case(
     }
 }
 
-/// Full offline chain parity across every fixture and both host rates.
+/// Full offline chain parity across every fixture and all host rates in `RATES`.
 #[test]
 #[ignore = "renders the f64 and NAMCore C++ oracles over full signals — long suite, run with --ignored"]
 fn pipe_offline_full_chain_parity() {

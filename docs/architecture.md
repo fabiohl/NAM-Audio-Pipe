@@ -674,6 +674,10 @@ The standalone host owns its routing policy (`APP_API`); the engine stays
 host-agnostic. "Verified" means a repository test actually ran in debug or
 release, not universal model parity.
 
+### Reference comparison and limits
+
+The comparison targets NeuralAmpModelerPlugin `v0.8.0` and Core `v0.6.1`. Like the reference plugin, this host supports WAV and NAM cabinets and mono-to-stereo model output; the external routing limits are stated below. The reference plugin's tone stack is deliberately delegated to external PipeWire graph nodes. Gate, IR-level, DC-blocker and limiter settings must be matched before comparing outputs. Offline C++/f64 tests cover selected fixtures and rates, not the full C++ plugin, its state format or its UI. Historical Core `v0.6.0` metrics are not fresh certification of the current `v0.6.1` pin. The upstream author describes sequential, linear and multichannel models in [Gateway v1.1](https://www.neuralampmodeler.com/post/gateway-v1-1-is-released).
+
 | Area | Behavior | Evidence | Limits / GAP |
 |:--- |:--- |:--- |:--- |
 | Amp `1→1` | Mono or dual-mono fast path preserved | `tests/pipe_offline_parity.rs`, `tests/stereo_fidelity.rs`, C++/`f64` oracle suites | Near-bit-exact only on covered fixtures. |

@@ -25,7 +25,7 @@ The underlying engine is verified under a continuous dual-oracle regression suit
 
 - **WaveNet A1/A2 Fixtures**: Representative covered baselines such as `BossWN-standard` maintain ESR $2.31 \times 10^{-14}$ against NAMCore ($136.4\text{ dB}$ SNR) and $9.05 \times 10^{-15}$ against the $f64$ oracle.
 - **ConvNet Fixtures**: `convnet_relu` achieves ESR $9.33 \times 10^{-16}$ ($150.3\text{ dB}$ SNR).
-- **LSTM Fixtures**: Covered baselines achieve ESR $7.86 \times 10^{-13}$ ($121.0\text{ dB}$ SNR, `lstm` Official) to $8.51 \times 10^{-12}$ ($110.7\text{ dB}$ SNR, `BossLSTM-1×16`); 192 kHz LSTM sequences and post-`v0.6.0` Core commits (such as PR #352) are outside the pinned engine map.
+- **LSTM Fixtures**: Covered baselines achieve ESR $7.86 \times 10^{-13}$ ($121.0\text{ dB}$ SNR, `lstm` Official) to $8.51 \times 10^{-12}$ ($110.7\text{ dB}$ SNR, `BossLSTM-1×16`); 192 kHz LSTM sequences remain excluded from the historical golden scope. The current engine pin is Core `v0.6.1`; historical results do not by themselves certify that version.
 - **Perceptual Metric Validation**: Covered baseline fixtures verify multi-resolution STFT distance (e.g., `BossWN-standard` $6.46 \times 10^{-6}$, `BossLSTM-1×16` $2.82 \times 10^{-5}$), spectral convergence, and LUFS loudness constancy within floating-point tolerances (non-zero ESR).
 - **`1→1` / `1→2` Host Model Coverage**: Loads standard `.nam` (JSON) and pre-transposed `.namb` v2 (binary, Gate-Major LSTM / Interleaved-4 WaveNet with CRC32, $< 1\text{ ms}$ load time) models across WaveNet A1/A2, LSTM (1 & 2 layers), ConvNet, Linear FIR/FFT, and Sequential compositions (`1→1` and `1→2` external amp/cabinet geometries enforced off-RT; `Sequential 1→2→1` chains with internal multichannel stages are accepted, while multi-input, `>2`-out, and inconsistent-container MIMO models are rejected fail-closed).
 
@@ -189,7 +189,7 @@ NAM-Audio-Pipe delivers world-class audio fidelity backed by the strict quality 
 
 Accuracy is validated in the core engine against two co-equal reference oracles across 35 fidelity baselines (distinct from host integration parity tests in `tests/pipe_offline_parity.rs`):
 
-1. **Canonical C++ NAMCore Reference (`v0.6.0`, $f32$):** Verifies tolerance-bounded numerical parity (non-zero ESR) on covered WaveNet A1/A2, LSTM, ConvNet, and Linear fixtures (excludes LSTM 192 kHz and post-tag Core commits).
+1. **Canonical C++ NAMCore Reference (`v0.6.0`, $f32$):** Verifies tolerance-bounded numerical parity (non-zero ESR) on covered WaveNet A1/A2, LSTM, ConvNet, and Linear fixtures (excludes LSTM 192 kHz from the historical scope; Core `v0.6.1` is the current pin, not automatically certified by those measurements).
 2. **Double-Precision Reference ($f64$):** Quantifies numerical ideality and isolates floating-point rounding divergence where supported by the `f64` oracle.
 
 | Covered Baseline Fixture | Error-to-Signal Ratio (ESR) | Signal-to-Noise Ratio (SNR) | Multi-Resolution STFT  |
@@ -200,7 +200,7 @@ Accuracy is validated in the core engine against two co-equal reference oracles 
 | **`lstm` (Official 1×3)**| $7.86 \times 10^{-13}$      | $121.0\text{ dB}$           | $3.08 \times 10^{-5}$  |
 | **`BossLSTM-1×16`**      | $8.51 \times 10^{-12}$      | $110.7\text{ dB}$           | $2.82 \times 10^{-5}$  |
 
-Covered baseline fixtures satisfy spectral convergence and LUFS loudness constancy tolerances within floating-point precision; this is not a universal guarantee across all community topologies or post-`v0.6.0` Core changes.
+Covered baseline fixtures satisfy spectral convergence and LUFS loudness constancy tolerances within floating-point precision; this is not a universal guarantee across all community topologies or certify the current Core `v0.6.1` pin or the complete reference plugin.
 
 ### 1. Bare DSP Engine Core Microbenchmarks (`NeuralAmpModeler-rs`)
 
@@ -229,12 +229,12 @@ In live operation, `nam-audio-pipe` runs as a native PipeWire SPA client executi
 
 | Host Metric / Invariant                | Measured Specification                                              | Architectural Guarantee                                             |
 |:-------------------------------------- |:------------------------------------------------------------------- |:------------------------------------------------------------------- |
-| **Native Quantum Support**             | Down to **64 samples** ($1.33\text{ ms}$ at 48 kHz)                 | Sub-millisecond buffer scheduling with zero driver jitter           |
+| **Native Quantum Support**             | 64 samples ($1.33\text{ ms}$ at 48 kHz)                             | Scheduling and jitter depend on hardware and host configuration     |
 | **Full Rig CPU Budget Used (64 samp)** | **$< 8\%$** (WaveNet Standard + CabSim)                             | Over **$> 92\%$** CPU headroom preserved for system and desktop UI  |
 | **Real-Time Memory Allocations**       | **0 heap allocations**                                              | Enforced via `CountingAllocator` in RT processing loop              |
 | **Lock-Free Concurrency**              | SPSC lock-free atomic queues                                        | Zero mutexes, zero blocking system calls in audio callback          |
-| **Full-Chain Parity vs $f64$ Oracle**  | WaveNet ESR $< 1.05 \times 10^{-12}$, LSTM $< 2.71 \times 10^{-11}$ | Near-bit-exact full-chain parity on covered 44.1/48 kHz fixtures (`pipe_offline_parity.rs`) |
-| **Thread Priority & Stability**        | `SCHED_FIFO` (priority 80–95) with PM QoS $0\text{ µs}$             | Deterministic audio deadlines with zero xruns under system load     |
+| **Full-Chain Parity vs $f64$ Oracle**  | WaveNet ESR $< 1.05 \times 10^{-12}$, LSTM $< 2.71 \times 10^{-11}$ | Near-bit-exact full-chain parity on covered 44.1/48/96 kHz fixtures (`pipe_offline_parity.rs`) |
+| **Thread Priority & Stability**        | `SCHED_FIFO` (priority 80–95) with PM QoS $0\text{ µs}$             | Reduces scheduling risk when privileges and host configuration permit it; no universal xrun guarantee |
 
 > **Why This Matters for Live Guitarists:** A complete standalone rig (WaveNet + CabSim + Noise Gate) executing within PipeWire uses only a fraction of a 64-sample quantum ($1.33\text{ ms}$ at 48 kHz). Musician players experience imperceptible latency indistinguishable from analog tube amplifiers, backed by ironclad real-time safety and zero audio dropouts.
 
@@ -297,7 +297,7 @@ nam-audio-pipe \
   --record-dir ~/Music/GuitarJams
 ```
 
-*Files save as `capture_YYYYMMDD_HHMMSS.wav`. When `--gate on` is active, long silent pauses are trimmed automatically.*
+*Files save as `capture_YYYYMMDD_HHMMSS.wav`. In `silence` gate mode, closed-gate pauses are preserved as zero frames; `musical` mode records continuously. Transport overruns are reported as loss.*
 
 ### 5. Running in Dry Bypass (Audio Interface / Latency Testing)
 
