@@ -2265,3 +2265,6 @@ fn record_rt_stream_geometry_populates_active_rate_without_resampler_swap() {
     assert_eq!(rt_status.active_rate.load(Ordering::Relaxed), 48_000);
     assert!(!rt_status.check_flag(RT_STATUS_NEEDS_QUANTUM_LOG));
 }
+
+#[path = "tail_continuity_test.rs"]
+mod tail_continuity;

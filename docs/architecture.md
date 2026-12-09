@@ -314,7 +314,7 @@ RT Thread (Replaced Asset)
 
 The callback state is split into disjoint borrows by `CaptureState::split_rt` (`src/standalone/pw_host/capture/state.rs`), then assembled into the shared DSP context, buffers, and cabinet runtime for both the PipeWire callback and harness. After DSP processing, `rt_callback::capture_epilogue` performs clock sampling, adaptive cadence updates, and cabinet rebuild detection. `GateConfig` remains an initialization input; the active state keeps resolved parameters and thresholds without reconstructing the original configuration.
 
-The core processing pipeline executes neural simulation and cabinet filtering across incoming audio blocks in [`run_capture_dsp_pipeline`](../src/standalone/pw_host/rt_callback/pipeline.rs) with the engine's `UnifiedNoiseGate`. The trigger always observes `user_input_gain`-scaled input (pre model calibration `cal_in`), and attenuation is applied post-model / pre-cabinet so decay tails ring naturally. `--gate-mode silence` uses `EcoSilence` (CPU skip, causal cabinet tail draining and `--record` intentional-silence markers), `--gate-mode musical` uses `ModernMusical` (90 Hz sidechain HPF, linked stereo, soft-knee expander) and `--gate-mode legacy` uses `LegacyNamPlugin` for bit-exact reference parity. The legacy block-RMS `DynamicHysteresis` remains in the context with zeroed thresholds so it cannot pre-empt the unified gate.
+The core processing pipeline executes neural simulation and cabinet filtering across incoming audio blocks in [`run_capture_dsp_pipeline`](../src/standalone/pw_host/rt_callback/pipeline.rs) with the engine's `UnifiedNoiseGate`. The trigger observes `user_input_gain`-scaled input before model calibration `cal_in`, and attenuation is applied post-model / pre-cabinet. `--gate-mode silence` uses `EcoSilence` (CPU skip, cabinet tail draining and `--record` intentional-silence markers), `--gate-mode musical` uses `ModernMusical` (90 Hz sidechain HPF, linked stereo, soft-knee expander), and `--gate-mode legacy` uses `LegacyNamPlugin`. The legacy gate equation has a transcribed f64 test, but the complete signal path is not established as bit-exact with the C++ plugin: its detector sees calibration and input routing in a different order. A gate-closed cabinet tail is audio: the WAV-IR/neural ring-out traverses the same post-cabinet chain as the open path — per-channel DC blocker, per-frame output and output-calibration smoothers, then the output/clipping stage exactly once — so gain ramps and the DC free response remain continuous. When the tail budget is exhausted the callback emits a literal zero-output marker and freezes the post-cabinet state (the CPU-skip path performs no hidden filter work); reopening resumes the chain from the state reached at the end of the drained tail. That freeze leaves a bounded DC free-response transient on the first reopened block; it is an explicit state policy, not a claim of zero transient. The legacy block-RMS `DynamicHysteresis` remains in the context with zeroed thresholds so it cannot pre-empt the unified gate.
 
 ```text
 Audio Input (PipeWire Host Buffer)
@@ -324,7 +324,8 @@ Audio Input (PipeWire Host Buffer)
   - Gain LUT scaling + Denormal FTZ/DAZ enforcement
   - Noise Gate FSM (DynamicHysteresis)
   - Closed Gate Path: Causal Cabinet Tail Drain — `.wav` IR (`CabSimPair`) and
-    neural `.nam`/`.namb` (`CabNamSlot::drain_tail` under `tail_budget`)
+    neural `.nam`/`.namb` (`CabNamSlot::drain_tail` under `tail_budget`),
+    rejoining the shared post-cabinet chain before delivery
        │
        ▼
 [Stage 2: Neural Inference & Streaming Resampler]
@@ -668,7 +669,7 @@ flatpak run io.github.fabiohl.NAMAudioPipe --diagnose
 
 ---
 
-## 10. Support, Evidence & Provenance Matrix (Sprint 6)
+## 10. Support, Evidence & Provenance Matrix
 
 The standalone host owns its routing policy (`APP_API`); the engine stays
 host-agnostic. "Verified" means a repository test actually ran in debug or
@@ -676,19 +677,19 @@ release, not universal model parity.
 
 ### Reference comparison and limits
 
-The comparison targets NeuralAmpModelerPlugin `v0.8.0` and Core `v0.6.1`. Like the reference plugin, this host supports WAV and NAM cabinets and mono-to-stereo model output; the external routing limits are stated below. The reference plugin's tone stack is deliberately delegated to external PipeWire graph nodes. Gate, IR-level, DC-blocker and limiter settings must be matched before comparing outputs. Offline C++/f64 tests cover selected fixtures and rates, not the full C++ plugin, its state format or its UI. Historical Core `v0.6.0` metrics are not fresh certification of the current `v0.6.1` pin. The upstream author describes sequential, linear and multichannel models in [Gateway v1.1](https://www.neuralampmodeler.com/post/gateway-v1-1-is-released).
+The comparison targets NeuralAmpModelerPlugin `v0.8.1` (commit `635c4ad3a88d4542fcecdc7b82707f68af49b126`) and Core `v0.6.1` (commit `91d7a1391d01f7081c055560393658828ba825ce`); the plugin's Core gitlink matches that release. Like the reference plugin, this host supports WAV and NAM cabinets and mono-to-stereo model output; the external routing limits are stated below. The reference plugin's tone stack is deliberately delegated to external PipeWire graph nodes. Gate, IR-level, DC-blocker and limiter settings must be matched before comparing outputs. Offline C++/f64 tests cover selected fixtures and rates, not the full C++ plugin, its state format or its UI. Historical Core `v0.6.0` metrics are not fresh certification of the current `v0.6.1` pin. The upstream author describes sequential, linear and multichannel models in [Gateway v1.1](https://www.neuralampmodeler.com/post/gateway-v1-1-is-released).
 
 | Area | Behavior | Evidence | Limits / GAP |
 |:--- |:--- |:--- |:--- |
 | Amp `1→1` | Mono or dual-mono fast path preserved | `tests/pipe_offline_parity.rs`, `tests/stereo_fidelity.rs`, C++/`f64` oracle suites | Near-bit-exact only on covered fixtures. |
-| Amp `1→2` | `L + R` into the mono input (standalone policy, distinct from DAW `0.5*(L+R)`), stereo L/R output | `tests/cabinet_slot_and_bypass_test.rs::standalone_1to2_cab_averages_stereo_preserves_mono_bypasses_and_drains_tail`; `benches/multichannel_gate.rs` | Formal artifact certification needs operator Sprint 5/6 gates. |
+| Amp `1→2` | `L + R` into the mono input (standalone policy, distinct from DAW `0.5*(L+R)`), stereo L/R output | `tests/cabinet_slot_and_bypass_test.rs::standalone_1to2_cab_averages_stereo_preserves_mono_bypasses_and_drains_tail`; `benches/multichannel_gate.rs` | Formal artifact certification needs operator performance and RT gates. |
 | Amp `2→1`, `2→2`, `>=2`-in, `>2`-out, inconsistent `Container` | Fail-closed off-RT `InvalidModelTopology` (`E1305`), prior state preserved | `src/standalone/setup_test.rs` containment, state/swap tests | Arbitrary MIMO is not a host contract. |
-| Cabinet WAV IR / neural `1→1` / `1→2` | UPOLS IR, or neural cabinet at unity gain (including well-formed WaveNet post-stack `head`; unbuildable head weights fail closed); `1→2` fed by stereo averages `0.5*(L+R)`; tail drain + bypass crossfade | `tests/cabinet_slot_and_bypass_test.rs` (`t08_2` head accept/reject, `t08_4`, `standalone_1to2...`), `f64`/C++ oracle parity, `heap-audit` | `1→2` performance certification remains a Sprint 5 GAP. |
-| `Sequential 1→2→1` interior | Accepted as external `1→1`; broken links/containers fail closed | `tests/cabinet_slot_and_bypass_test.rs::t08_4_sequential_multichannel_interior_cabinet_contract` | Multichannel LSTM `f64` oracle still missing (engine GAP). |
+| Cabinet WAV IR / neural `1→1` / `1→2` | UPOLS IR, or neural cabinet at unity gain (including well-formed WaveNet post-stack `head`; unbuildable head weights fail closed); `1→2` fed by stereo averages `0.5*(L+R)`; tail drain + bypass crossfade | `tests/cabinet_slot_and_bypass_test.rs` (`t08_2` head accept/reject, `t08_4`, `standalone_1to2...`), `tail_continuity_test.rs` (f64 post-cabinet recurrence through the drained tail), selected `f64`/C++ Core comparisons, `heap-audit` | `1→2` performance certification remains a GAP; the post-marker state freeze (and its measured reopen residual) is an explicit policy, and temporal certification remains an operator gate. |
+| `Sequential 1→2→1` interior | Accepted as external `1→1`; broken links/containers fail closed | `tests/cabinet_slot_and_bypass_test.rs::t08_4_sequential_multichannel_interior_cabinet_contract` | Multichannel LSTM has a separate engine f64 oracle; that does not by itself establish integrated plugin-level parity. |
 | PipeWire latency / SPA | Algorithmic latency published through `SPA_PARAM_Latency`; constant under cabinet bypass | `docs/latency-spa-adr.md`, `tests/rt_metrics.rs` (operator) | Long/strict certification not executed by AI. |
 | RT safety | Zero allocation/deallocation/locks in callback | `heap-audit` features, static RT lints, `tests-long.sh` phases (operator) | Planar `1→2` deadline/jitter under contention remains a GAP. |
-| Engine provenance | `ENGINE_COMMIT` pin `380e06e` (published `origin/main`); `[patch.crates-io]` points at the local sibling tree | `target/logs/build-release-build_receipt.log`: `BUILD_RECEIPT: FAIL gaps=engine_unpinned` | Not release-certifiable until engine dev commits are published and pin/lock updated (operator authorization). |
-| Platform | Ubuntu Linux x86-64-v3 reference | CI + local gates | macOS/ARM native execution is not evidenced here. |
+| Engine provenance | `variables.env` declares the intended `ENGINE_COMMIT`; `[patch.crates-io]` selects the local sibling tree | Compare `variables.env`, the sibling checkout and the build receipt for each run | A matching checkout alone does not bind the engine source to the resulting binary; previously recorded receipts may be stale. Independent clone requires a published compatible engine or an approved alternative. |
+| Platform | Ubuntu Linux x86-64-v3 reference | Linux x86-64 and ARM64 CI; local gates | CI success is not isolated-host RT certification. Other platforms require evidence for each claimed configuration. |
 
 ---
 

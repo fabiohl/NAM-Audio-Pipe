@@ -687,9 +687,16 @@ fn oracle_sequential_multichannel_with_prewarm(
 
 fn resolve_cpp_render_bin() -> Option<PathBuf> {
     if let Ok(val) = std::env::var("NAM_CORE_RENDER_BIN") {
-        let path = PathBuf::from(val);
-        if path.is_file() {
-            return Some(path);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(trimmed);
+            if path.is_file() {
+                return Some(path);
+            }
+            panic!(
+                "NAM_CORE_RENDER_BIN is set but does not point at a file: {path:?}. \
+                 Refusing to fall back to a discovered binary; fix or unset the variable."
+            );
         }
     }
     let fallback = render_bin_path();

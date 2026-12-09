@@ -3,9 +3,15 @@
 
 //! Capture DSP pipeline orchestration.
 
-use neural_amp_modeler_rs::common::spsc::{RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_IS_SILENT};
+use neural_amp_modeler_rs::common::spsc::{
+    RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_IS_SILENT, RtStatusFlags,
+};
+use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
+use neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker;
+use neural_amp_modeler_rs::dsp::gate::DynamicHysteresis;
 use neural_amp_modeler_rs::dsp::pipeline::{DspPipelineContext, StreamingDspBuffers};
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
+use neural_amp_modeler_rs::dsp::smoother::ParamSmoother;
 
 use super::process::PipeCabRuntime;
 
@@ -18,6 +24,62 @@ pub(crate) struct PipelineResult {
     /// tail to drain. The recording path turns this into a zero-frame marker so
     /// the capture duration stays continuous; transport loss never sets it.
     pub silence_frames: usize,
+}
+
+/// Shared post-cabinet chain: DC blocker → per-sample output/calibration
+/// smoothing → output gain stage.
+///
+/// The open path and the gate-closed cabinet-tail drain must run this exact
+/// chain over every delivered frame. Advancing the DC state and both smoothers
+/// during the tail keeps the transition from the last open block through the
+/// drained tail (and back on reopening) continuous; applying the target gain
+/// directly would jump over the ramp. Pure arithmetic: no allocation, locks,
+/// I/O, logging, panics or syscalls on the RT path.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Post-cabinet stage binds the shared DSP state plus the output-stage telemetry/adaptive handles"
+)]
+fn apply_post_cabinet_stage(
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    n: usize,
+    out_mono: bool,
+    dc_blocker: &mut DcBlocker,
+    smoother_output_gain: &mut ParamSmoother,
+    smoother_cal_out: &mut ParamSmoother,
+    hysteresis: &mut DynamicHysteresis,
+    rt_status: &RtStatusFlags,
+    adaptive: &mut AdaptiveCompute,
+    current_host_rate: u32,
+) {
+    use neural_amp_modeler_rs::dsp::pipeline::apply_output_stage;
+
+    if out_mono {
+        dc_blocker.process_mono(&mut out_l[..n]);
+    } else {
+        dc_blocker.process_stereo(&mut out_l[..n], &mut out_r[..n]);
+    }
+
+    for (l, r) in out_l[..n].iter_mut().zip(out_r[..n].iter_mut()) {
+        let gain = smoother_output_gain.tick() * smoother_cal_out.tick();
+        *l *= gain;
+        *r *= gain;
+    }
+
+    // The per-frame smoothed gains above are the only gain applied here; the
+    // output stage must not multiply by the target product a second time.
+    apply_output_stage(
+        out_l,
+        out_r,
+        n,
+        1.0,
+        hysteresis,
+        rt_status,
+        out_mono,
+        adaptive,
+        current_host_rate,
+    );
 }
 
 /// Executes the active capture DSP pipeline with the engine's unified noise gate
@@ -51,8 +113,8 @@ pub(crate) fn run_capture_dsp_pipeline(
     use neural_amp_modeler_rs::dsp::gate_flags::report_gate_flags;
     use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
     use neural_amp_modeler_rs::dsp::pipeline::{
-        MAX_RESAMP_BUF, apply_input_stage, apply_input_stage_mono, apply_output_stage,
-        run_inference_streaming, write_bridge_stamped,
+        MAX_RESAMP_BUF, apply_input_stage, apply_input_stage_mono, run_inference_streaming,
+        write_bridge_stamped,
     };
 
     let n = n_samples
@@ -198,14 +260,21 @@ pub(crate) fn run_capture_dsp_pipeline(
                     cab.tail_hysteresis.reset();
                     *cab.tail_draining = true;
                 }
-                apply_output_stage(
+                // The drained tail is audio and must traverse the same
+                // post-cabinet chain as the open path: DC blocker, per-sample
+                // output/calibration smoothing, then the output stage. This
+                // keeps gain ramps and the DC free response continuous and
+                // avoids applying the target multiplier on top of the ramp.
+                apply_post_cabinet_stage(
                     bufs.resamp_out_l,
                     bufs.resamp_out_r,
                     n,
-                    ctx.output_gain_mult,
+                    tail_out_mono,
+                    dc_blocker,
+                    smoother_output_gain,
+                    smoother_cal_out,
                     cab.tail_hysteresis,
                     ctx.rt_status,
-                    tail_out_mono,
                     ctx.adaptive,
                     current_host_rate,
                 );
@@ -280,37 +349,20 @@ pub(crate) fn run_capture_dsp_pipeline(
 
     let out_mono = amp_out_mono && !cab_is_stereo_nam;
 
-    // Post-IR DC blocker: removes speaker/room DC before the output trim so the
-    // limiter and meters observe a centered signal. `f64` TDF-II, 5 Hz.
-    if out_mono {
-        dc_blocker.process_mono(&mut bufs.resamp_out_l[..n_pw]);
-    } else {
-        dc_blocker.process_stereo(
-            &mut bufs.resamp_out_l[..n_pw],
-            &mut bufs.resamp_out_r[..n_pw],
-        );
-    }
-
-    // Smoothed output trim and output calibration, ramped per sample.
-    for (l, r) in bufs.resamp_out_l[..n_pw]
-        .iter_mut()
-        .zip(bufs.resamp_out_r[..n_pw].iter_mut())
-    {
-        let gain = smoother_output_gain.tick() * smoother_cal_out.tick();
-        *l *= gain;
-        *r *= gain;
-    }
-    ctx.output_gain_mult = 1.0;
-
-    // Stage 4: Output gain, clipping detection, and adaptive compute state.
-    apply_output_stage(
+    // Stage 3/4: shared post-cabinet chain (DC blocker → per-sample output and
+    // calibration smoothing → output gain/clipping stage). The smoothed gains
+    // above are the only output trim; the context's target multiplier is not
+    // consumed by this stage.
+    apply_post_cabinet_stage(
         bufs.resamp_out_l,
         bufs.resamp_out_r,
         n_pw,
-        ctx.output_gain_mult,
+        out_mono,
+        dc_blocker,
+        smoother_output_gain,
+        smoother_cal_out,
         ctx.silence_hysteresis,
         ctx.rt_status,
-        out_mono,
         ctx.adaptive,
         current_host_rate,
     );

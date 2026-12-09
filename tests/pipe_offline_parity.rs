@@ -221,21 +221,54 @@ fn oracle_model_data(path: &Path) -> NamModelData {
     }
 }
 
-/// Resolves the NAMCore C++ render binary.
+/// Where the C++ oracle binary came from. Printed next to every oracle run so
+/// a receipt can distinguish an explicit operator override from a discovered
+/// build; the SHA-256 line identifies the bytes executed but does not by
+/// itself attest how they were produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OracleSource {
+    /// `NAM_CORE_RENDER_BIN` — explicit operator/CI selection (authoritative).
+    EnvOverride,
+    /// Engine fixture helper (`render_bin_path`) for the linked engine build.
+    EngineFallback,
+}
+
+impl OracleSource {
+    fn tag(self) -> &'static str {
+        match self {
+            OracleSource::EnvOverride => "env-override",
+            OracleSource::EngineFallback => "engine-fallback",
+        }
+    }
+}
+
+/// Resolves the NAMCore C++ render binary and its provenance.
 ///
 /// `NAM_CORE_RENDER_BIN` is authoritative (exported by the hosted workflow).
-/// When it is absent, the engine's fixture helper resolves the render build of
-/// the linked engine checkout. `NAM_REQUIRE_CPP_ORACLE=1` turns absence into a
-/// hard failure instead of a silent skip.
-fn cpp_oracle_bin() -> Option<PathBuf> {
+/// An explicit value that does not point at a file is a hard failure in every
+/// mode — never a silent fall-through to the fallback build. When the variable
+/// is unset, the engine's fixture helper resolves the render build of the
+/// linked engine checkout. `NAM_REQUIRE_CPP_ORACLE=1` turns genuine absence
+/// into a hard failure instead of a tracked skip.
+fn cpp_oracle_bin() -> Option<(PathBuf, OracleSource)> {
     if let Ok(val) = std::env::var("NAM_CORE_RENDER_BIN") {
-        let p = PathBuf::from(val);
-        if p.is_file() {
-            return Some(p);
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some((p, OracleSource::EnvOverride));
+            }
+            panic!(
+                "NAM_CORE_RENDER_BIN is set but does not point at a file: {}. \
+                 Refusing to fall back to a discovered binary; fix or unset the variable.",
+                p.display()
+            );
         }
     }
     let fallback = neural_amp_modeler_rs::testing::fixtures::render_bin_path();
-    fallback.is_file().then_some(fallback)
+    fallback
+        .is_file()
+        .then_some((fallback, OracleSource::EngineFallback))
 }
 
 fn oracle_required() -> bool {
@@ -270,7 +303,8 @@ fn cpp_expected(
         .unwrap_or_else(|e| panic!("failed to execute NAMCore render {bin:?}: {e}"));
     assert!(
         output.status.success(),
-        "{host_rate}: NAMCore render failed: {}",
+        "{host_rate}: NAMCore render is present but failed (exit {:?}): {}",
+        output.status.code(),
         String::from_utf8_lossy(&output.stderr).trim()
     );
     let (raw, _rate) = neural_amp_modeler_rs::testing::wav::read_wav_f32(&wav_out)
@@ -418,12 +452,19 @@ fn run_case(
     //    workflow exports NAM_CORE_RENDER_BIN; `NAM_REQUIRE_CPP_ORACLE=1`
     //    (strict mode) makes an absent oracle a hard failure.
     let latency = resampler_latency_samples(host_rate, nam_rate);
-    let cpp_bin = cpp_oracle_bin();
-    if cpp_bin.is_none() && oracle_required() {
-        panic!(
-            "{label}@{host_rate}: NAM_REQUIRE_CPP_ORACLE=1 but no NAMCore render binary was found"
-        );
-    }
+    let cpp_bin = match cpp_oracle_bin() {
+        Some(resolved) => Some(resolved),
+        None => {
+            if oracle_required() {
+                panic!(
+                    "{label}@{host_rate}: NAM_REQUIRE_CPP_ORACLE=1 but no NAMCore render binary was found"
+                );
+            }
+            eprintln!("[STATUS] SKIP_CAPABILITY reason=\"cpp_render_unavailable\"");
+            println!("ORACLE_SOURCE[cpp]=missing");
+            None
+        }
+    };
     println!("FIXTURE_SHA256[{label}]={}", sha256_file(&model_path));
     compare_curves(
         label,
@@ -434,7 +475,9 @@ fn run_case(
         (esr_gate, snr_gate),
         "f64",
     );
-    if let Some(bin) = cpp_bin {
+    if let Some((bin, source)) = cpp_bin {
+        println!("ORACLE_SOURCE[cpp]={} path={}", source.tag(), bin.display());
+        println!("ORACLE_SHA256[cpp]={}", sha256_file(&bin));
         let tmp_dir = std::env::temp_dir().join("nam_pipe_offline_parity");
         std::fs::create_dir_all(&tmp_dir).ok();
         let cpp = cpp_expected(
@@ -455,7 +498,6 @@ fn run_case(
             (esr_gate, snr_gate),
             "cpp",
         );
-        println!("ORACLE_SHA256[cpp]={}", sha256_file(&bin));
     }
 }
 
