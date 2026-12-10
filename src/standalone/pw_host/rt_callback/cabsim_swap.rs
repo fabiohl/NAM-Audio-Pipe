@@ -297,6 +297,7 @@ fn make_pair(ir: &[f32], partition: usize, rate: u32) -> CabSimPair {
         l: Box::new(make_adapter()),
         r: Box::new(make_adapter()),
         sample_rate: rate,
+        ir_is_mono: true,
     }
 }
 

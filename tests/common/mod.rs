@@ -25,6 +25,7 @@ pub mod private_pw;
 pub mod proc;
 pub mod rt_env;
 pub mod swap;
+pub mod wav_ir;
 
 use nam_audio_pipe::recording::transport::RecordingReceiver;
 use nam_audio_pipe::recording::{

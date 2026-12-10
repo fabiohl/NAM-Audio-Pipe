@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed [Unreleased]
 
+- **Stereo WAV cabinet impulse responses are now preserved in the right channel when the amp output is mono.** Previously the left IR was convolved once and mirrored into the right output (including during gate-closed tail drain and the `--record` feed). Now distinct L/R IRs (detected bitwise after level-policy calibration at load time, stored as `ir_is_mono` on `CabSimPair`) convolve both adapters even for mono amp output (two convolutions, by design); bit-identical L/R IRs keep the previous single-convolution mirror path. Mono-IR output is unchanged bit for bit.
 - **Cabinet post-stack `head` coverage corrected:** integration tests now use a well-formed `1→1` WaveNet head fixture (accepted) and separately assert fail-closed rejection of an unbuildable head weight stream, replacing a malformed fixture that made the old rejection assertion pass for the wrong reason.
 - **Global model-state test isolation:** `test_load_initial_model_none` now takes `GLOBAL_MODEL_STATE_TEST_LOCK`, preventing parallel `--lib` tests from zeroing `ACTIVE_MODEL_MEMORY_BYTES` while `amp_geometry_setup_and_callback_containment` asserts preservation.
 

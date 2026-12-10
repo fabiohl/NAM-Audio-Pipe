@@ -277,11 +277,11 @@ impl RefCab {
                 history_l.extend_from_slice(u_l);
                 history_r.extend_from_slice(u_r);
                 let left = sparse_conv(history_l, taps_l, PARTITION, n);
-                let right = if process_mono {
-                    left.clone()
-                } else {
-                    sparse_conv(history_r, taps_r, PARTITION, n)
-                };
+                // Mono path mirrors the L signal into both cabinet lanes even
+                // though R carries its own taps, so the R lane's convolution
+                // history is the L history. Stereo paths use the R history.
+                let right_history = if process_mono { history_l } else { history_r };
+                let right = sparse_conv(right_history, taps_r, PARTITION, n);
                 (left, right)
             }
             Self::Nam {
@@ -510,6 +510,14 @@ fn run_session(
     scheduled: &[(usize, Event)],
     after_first_tail: &[Event],
 ) -> SessionOutcome {
+    let wav_ir_stereo = matches!(
+        ref_cab,
+        RefCab::Wav {
+            taps_l,
+            taps_r,
+            ..
+        } if taps_l != taps_r
+    );
     let mut records = Vec::with_capacity(total_blocks);
     let mut max_error_normal = 0.0f64;
     let mut max_error_tail = 0.0f64;
@@ -562,7 +570,7 @@ fn run_session(
         let error = if kind == BlockKind::Marker {
             0.0
         } else {
-            let out_mono = info.process_mono && !harness.nam_stereo_out;
+            let out_mono = info.process_mono && !harness.nam_stereo_out && !wav_ir_stereo;
             let (ref_l, ref_r) = ref_post.process(&cab_l, &cab_r, out_mono);
             max_abs_diff(&info.out_l, &ref_l).max(max_abs_diff(&info.out_r, &ref_r))
         };
@@ -655,6 +663,7 @@ fn make_wav_pair(
         l: Box::new(CabSimAdapter::new(Box::new(engine_l)).expect("adapter L")),
         r: Box::new(CabSimAdapter::new(Box::new(engine_r)).expect("adapter R")),
         sample_rate: HOST_RATE,
+        ir_is_mono: taps_l == taps_r,
     })
 }
 

@@ -60,6 +60,7 @@ fn make_pair(partition: usize, rate: u32) -> CabSimPair {
         l: Box::new(make()),
         r: Box::new(make()),
         sample_rate: rate,
+        ir_is_mono: true,
     }
 }
 

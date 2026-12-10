@@ -341,6 +341,7 @@ fn pipe_gate_evaluates_raw_input_and_cabsim_stays_independent() {
             CabSimAdapter::new(Box::new(ConvEngine::new(&ir_samples, 128).unwrap())).unwrap(),
         ),
         sample_rate: 48_000,
+        ir_is_mono: true,
     };
 
     // Wait past gate hold + fade + 256-sample IR drain on 0.002 (-54 dBFS)

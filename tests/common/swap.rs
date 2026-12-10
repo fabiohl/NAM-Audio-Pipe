@@ -155,6 +155,7 @@ pub fn cabsim_pair() -> Box<CabSimPair> {
         l: Box::new(mk(&ir_l)),
         r: Box::new(mk(&ir_r)),
         sample_rate: SAMPLE_RATE,
+        ir_is_mono: ir_l == ir_r,
     });
 
     // Pre-touch every convolution page (IR partitions, FDL and FFT scratch) on

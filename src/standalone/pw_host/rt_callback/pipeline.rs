@@ -182,6 +182,10 @@ pub(crate) fn run_capture_dsp_pipeline(
         .as_deref()
         .is_some_and(|nam| nam.is_stereo_out())
         && (!cab.target_bypass || !cab.bypass_state.was_steady_bypassed());
+    // A WAV cabinet whose L/R impulse responses differ must keep its channels
+    // distinct even when the amp is mono (mirroring is only valid for mono IRs).
+    let cab_wav_ir_stereo = wav_pair.as_deref().is_some_and(|pair| !pair.ir_is_mono);
+    let cab_output_is_stereo = cab_is_stereo_nam || cab_wav_ir_stereo;
 
     // Stage 1: Sanitize, input gain (+ model `cal_in`), mono hysteresis, denormal dither.
     // The legacy `DynamicHysteresis` thresholds are zeroed by the RT assembler, so
@@ -211,7 +215,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                 *ctx.process_mono = saved_process_mono;
             }
             let drain_mono = *ctx.process_mono && amp_out_ch <= 1;
-            let tail_out_mono = drain_mono && !cab_is_stereo_nam;
+            let tail_out_mono = drain_mono && !cab_output_is_stereo;
             stream_resample.reset();
             bufs.os_in_l[..n].fill(0.0);
             cab.dry_delay
@@ -230,7 +234,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                     &mut bufs.resamp_out_r[..n],
                     Some(ctx.rt_status),
                 );
-                if drain_mono {
+                if drain_mono && !cab_wav_ir_stereo {
                     bufs.resamp_out_r[..n].copy_from_slice(&bufs.resamp_out_l[..n]);
                 }
                 true
@@ -347,7 +351,7 @@ pub(crate) fn run_capture_dsp_pipeline(
         ctx.rt_status,
     );
 
-    let out_mono = amp_out_mono && !cab_is_stereo_nam;
+    let out_mono = amp_out_mono && !cab_output_is_stereo;
 
     // Stage 3/4: shared post-cabinet chain (DC blocker → per-sample output and
     // calibration smoothing → output gain/clipping stage). The smoothed gains

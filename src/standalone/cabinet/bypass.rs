@@ -172,6 +172,7 @@ impl CabBypassState {
             return false;
         }
         let has_active_wav = wav_pair.is_some();
+        let wav_ir_stereo = wav_pair.as_deref().is_some_and(|pair| !pair.ir_is_mono);
         let mut wav_pair = wav_pair;
         let mut nam_slot = nam_slot;
         let nam_is_stereo_out = nam_slot.as_deref().is_some_and(CabNamSlot::is_stereo_out);
@@ -212,9 +213,15 @@ impl CabBypassState {
         self.was_bypassed = false;
 
         if let Some(pair) = wav_pair {
-            if process_mono {
+            if process_mono && pair.ir_is_mono {
                 pair.l.process_block(&mut wet_l[..n], Some(rt_status));
                 wet_r[..n].copy_from_slice(&wet_l[..n]);
+            } else if process_mono {
+                // Mono amp feeding a stereo IR: run both adapters so the R
+                // channel convolves with the right IR instead of mirroring L.
+                wet_r[..n].copy_from_slice(&wet_l[..n]);
+                pair.l.process_block(&mut wet_l[..n], Some(rt_status));
+                pair.r.process_block(&mut wet_r[..n], Some(rt_status));
             } else {
                 pair.process_block_stereo(&mut wet_l[..n], &mut wet_r[..n], Some(rt_status));
             }
@@ -229,7 +236,7 @@ impl CabBypassState {
         } else {
             CAB_BYPASS_CROSSFADE_SAMPLES
         };
-        let out_mono = process_mono && !nam_is_stereo_out;
+        let out_mono = process_mono && !nam_is_stereo_out && !wav_ir_stereo;
         if self.step != target_step {
             for i in 0..n {
                 if self.step < target_step {

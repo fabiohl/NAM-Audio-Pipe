@@ -260,6 +260,7 @@ fn build_cabsim_pair(
                     .map_err(|e| anyhow::anyhow!("Cab-sim adapter: {e:?}"))
             })
     };
+    let ir_is_mono = right.as_deref().is_none_or(|r| r == left.as_slice());
     let l = build_adapter(&left)?;
     let r = match right.as_deref() {
         Some(right) => build_adapter(right)?,
@@ -269,5 +270,6 @@ fn build_cabsim_pair(
         l: Box::new(l),
         r: Box::new(r),
         sample_rate: target_host_rate,
+        ir_is_mono,
     })
 }

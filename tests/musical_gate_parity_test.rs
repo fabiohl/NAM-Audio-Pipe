@@ -62,6 +62,7 @@ fn make_decay_cabsim(sample_rate: u32, len: usize, decay: f32) -> CabSimPair {
         l: Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
         r: Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
         sample_rate,
+        ir_is_mono: true,
     }
 }
 

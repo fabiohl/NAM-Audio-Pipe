@@ -495,6 +495,7 @@ fn simultaneous_resampler_wav_and_nam_enforce_single_structural_swap_per_callbac
             l: Box::new(make_adapter()),
             r: Box::new(make_adapter()),
             sample_rate: 48_000,
+            ir_is_mono: true,
         })),
     );
     cab_nam_prod

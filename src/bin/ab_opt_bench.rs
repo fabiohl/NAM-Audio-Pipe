@@ -197,6 +197,7 @@ fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> Cab
         l: build_side("L"),
         r: build_side("R"),
         sample_rate: target_rate,
+        ir_is_mono: true, // same IR on both sides (mono WAV loaded via CabSimIr::load)
     }
 }
 

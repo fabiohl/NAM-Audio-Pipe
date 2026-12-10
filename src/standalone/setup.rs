@@ -424,6 +424,7 @@ pub fn load_initial_cabsim(
                             .map_err(|e| anyhow::anyhow!("Cab-sim adapter init: {e:?}"))
                     })
             };
+            let ir_is_mono = kernel_r.as_deref().is_none_or(|r| r == kernel_l.as_slice());
             let l = build_adapter(&kernel_l)?;
             let r = match kernel_r.as_deref() {
                 Some(right) => build_adapter(right)?,
@@ -460,6 +461,7 @@ pub fn load_initial_cabsim(
                 l: Box::new(l),
                 r: Box::new(r),
                 sample_rate: source_rate,
+                ir_is_mono,
             };
             let _ = cabsim_producer.push(Box::new(
                 neural_amp_modeler_rs::common::spsc::CabSimSwapPayload {

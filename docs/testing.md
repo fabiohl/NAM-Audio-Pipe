@@ -61,6 +61,7 @@ NAM-Audio-Pipe Test Hierarchy
     ├── stereo_fidelity.rs         -> Bit-identical L/R channel processing & SNR oracles (> 120 dB)
     ├── activation_fidelity.rs     -> Fast Padé vs Standard activations, resampler lifecycle
     ├── cabsim_partition_latency.rs -> Decoupled CabSim partition latency verification
+    ├── cabinet_stereo_ir_mono_amp_test.rs -> Mono amp + stereo WAV IR: right channel runs the right IR (drain, bypass, recording)
     ├── oversampling_latency.rs    -> Oversampling filter delay alignment and unit conversion
     ├── pipe_offline_parity.rs     -> Exact parity against f64 and C++ NAMCore reference oracles
     ├── pipe_chain_absolute_latency.rs -> Zero-shift absolute latency of the full chain vs f64 oracle (impulse, no search)
@@ -216,6 +217,7 @@ Integration tests validate full-system behavior against real external interfaces
 | [`tests/pipe_chain_absolute_latency.rs`](../tests/pipe_chain_absolute_latency.rs)         | Absolute latency of the full chain (gain/resampler/model/output) at 48 kHz (blocks 128/32) and 44.1 kHz: impulse after warmup, zero-shift ESR vs f64 oracle with shifted controls (no best-shift search). Gate/cab/DC/L-R coverage is not included here. | Fast Dev / `phase0`                        |
 | [`tests/calibration_modes_test.rs`](../tests/calibration_modes_test.rs)                   | Input calibration / output modes parity, startup metadata policy, pre-nonlinearity saturation & gate isolation.                                                                                                                          | Fast Dev / `phase0`                        |
 | [`tests/musical_gate_parity_test.rs`](../tests/musical_gate_parity_test.rs)               | Legacy gate comparisons against an f64 transcription of the C++ gate equation (`44.1/48/96 kHz`), ordering, stereo cases, recording & RT `heap-audit`; not a complete C++ plugin comparison. | Fast Dev / `phase0`                        |
+| [`tests/cabinet_stereo_ir_mono_amp_test.rs`](../tests/cabinet_stereo_ir_mono_amp_test.rs)     | Mono amp + stereo WAV IR regression: right IR reaches the right channel (peak alignment), gate-closed drain keeps channels distinct, bypass mirrors the mono dry signal, and `send_recording_audio` delivers distinct L/R to the recording pool. | Fast Dev / `phase0`                        |
 | [`tests/cabinet_slot_and_bypass_test.rs`](../tests/cabinet_slot_and_bypass_test.rs)       | Single exclusive cabinet slot (`.wav`/`.nam`/`.namb`, `1→1`/`1→2`, well-formed WaveNet post-stack `head` acceptance), fail-closed guards (unbuildable head weights, MIMO, inconsistent containers), `Linear`/`Sequential` (including `1→2→1` interior) `f64`/C++ oracle parity, `--cab-bypass` constant latency/crossfade across `44.1/48/96 kHz`, `testing,heap-audit` & `--no-default-features`. | Fast Dev / `phase0`                        |
 | [`tests/ir_policy_and_output_limit_test.rs`](../tests/ir_policy_and_output_limit_test.rs) | Cabinet IR level policies (`peak-normalized`, `preserved`, `legacy-nam-plugin`) and optional hardware playback output hard-clamp (`--output-limit off\|clamp`), preserving float WAV recording untouched.                                | Fast Dev / `phase0`                        |
 | [`tests/fixtures_freshness.rs`](../tests/fixtures_freshness.rs)                           | Cryptographic SHA-256 validation of committed test model fixtures against `.manifest.sha256`.                                                                                                                                            | Fast Dev / `phase0`                        |
@@ -262,7 +264,7 @@ Class B script, operator-only. It records every phase result instead of aborting
 
 | Receipt `phase_id` | Canonical Phase  | Harness & Invariant Evaluated                                                                                                                                                                                                                                                                                                                                        | Default Timeout | Output Log File                       |
 |:------------------ |:---------------- |:-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |:---------------:|:------------------------------------- |
-| **`phase0`**       | `catch-all`      | `cargo test --locked --features testing --release --no-fail-fast` (non-ignored: `e2e_cli`, `distribution_qa`, `stereo_fidelity`, `activation_fidelity`, `fixtures_freshness`, `oversampling_latency`, `cabsim_partition_latency`, `pipe_chain_absolute_latency`, `calibration_modes_test`, `musical_gate_parity_test`, `cabinet_slot_and_bypass_test`, `ir_policy_and_output_limit_test`, `--lib`). | 900 s           | `target/logs/long-catch-all.log`      |
+| **`phase0`**       | `catch-all`      | `cargo test --locked --features testing --release --no-fail-fast` (non-ignored: `e2e_cli`, `distribution_qa`, `stereo_fidelity`, `activation_fidelity`, `fixtures_freshness`, `oversampling_latency`, `cabsim_partition_latency`, `pipe_chain_absolute_latency`, `calibration_modes_test`, `musical_gate_parity_test`, `cabinet_slot_and_bypass_test`, `cabinet_stereo_ir_mono_amp_test`, `ir_policy_and_output_limit_test`, `--lib`). | 900 s           | `target/logs/long-catch-all.log`      |
 | **`phase1`**       | `soak`           | `tests/soak_extended.rs` (320k blocks, compressed timeline) + `tests/swap_stress.rs`; asserts stable RSS.                                                                                                                                                                                                                                                            | 1800 s          | `target/logs/long-soak.log`           |
 | **`phase2`**       | `heap-audit`     | `cargo test --locked --features "testing heap-audit" --release` over `--lib` and `tests/swap_stress.rs`; asserts zero heap allocations on RT paths.                                                                                                                                                                                                                  | 1800 s          | `target/logs/long-heap-audit.log`     |
 | **`phase3`**       | `rt-deadline`    | `tests/rt_metrics.rs` (`deadline`, 10k quantums): `rt_deadline_gate_10k_quantums` isolates the DSP loop and `rt_deadline_full` charges all four production stages; both fail above 85% of the quantum budget (`SCHED_FIFO` when available).                                                                                                                          | 900 s           | `target/logs/long-rt-deadline.log`    |
@@ -437,6 +439,17 @@ notebook with an isolated core and `performance` governor. `ab_opt_bench`
 drives the real four-stage Pipe pipeline (SPA capture → `RtSwapHarness` DSP →
 recording pool → `DspBridge` delivery) for the PGO/BOLT ceremony and is not
 part of the hosted smoke.
+
+#### 4.2.2a Supplementary mono-amp WAV cabinet suite (S3)
+
+`benches/cab_stereo_ir.rs` (`cargo bench --locked --features testing --bench cab_stereo_ir`)
+measures the cabinet cost of a mono amp signal (bit-identical L/R input) through a
+WAV IR that is either mono (`PIPE_StereoIR/MonoAmp_MonoIR_64`: one convolution,
+mirrored) or distinct per channel (`PIPE_StereoIR/MonoAmp_StereoIR_64`: two
+convolutions, right channel uses the right IR). It is **not** part of the `rt_gate`
+contract; run it with its own `CRITERION_HOME` so the contract's Criterion results stay
+separate. Each preflight asserts that the mono amp path is engaged and checks the
+expected channel behaviour.
 
 #### 4.2.3 Supplementary `1→2` multichannel suite (Sprint 5)
 

@@ -82,6 +82,15 @@ path = "benches/multichannel_gate.rs"
 harness = false
 required-features = ["testing"]
 
+# Supplementary S3 evidence: mono-amp cabinet cost with mono vs distinct stereo
+# WAV IR. Not part of the certified rt_gate contract; run with its own
+# CRITERION_HOME so the contract's Criterion results stay uncontaminated.
+[[bench]]
+name = "cab_stereo_ir"
+path = "benches/cab_stereo_ir.rs"
+harness = false
+required-features = ["testing"]
+
 [dependencies]
 # `default-features = false` keeps the engine's `dual-mono` off unless this
 # crate's own `dual-mono` feature (enabled by default) forwards it. Without it,

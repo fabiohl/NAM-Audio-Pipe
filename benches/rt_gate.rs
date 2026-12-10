@@ -98,10 +98,13 @@ fn cabsim_pair() -> Box<CabSimPair> {
         CabSimAdapter::new(Box::new(ConvEngine::new(ir, PARTITION).expect("conv")))
             .expect("adapter")
     };
+    let ir_l = synth_ir(IR_LEN, 880.0, 14.0);
+    let ir_r = synth_ir(IR_LEN, 1760.0, 22.0);
     Box::new(CabSimPair {
-        l: Box::new(mk(&synth_ir(IR_LEN, 880.0, 14.0))),
-        r: Box::new(mk(&synth_ir(IR_LEN, 1760.0, 22.0))),
+        l: Box::new(mk(&ir_l)),
+        r: Box::new(mk(&ir_r)),
         sample_rate: SAMPLE_RATE,
+        ir_is_mono: ir_l == ir_r,
     })
 }
 
