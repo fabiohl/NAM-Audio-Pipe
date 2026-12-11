@@ -254,8 +254,8 @@ body_heap_audit() {
     run_cmd "$to" cargo test --locked --features "testing heap-audit" --release --no-fail-fast \
         --lib -- --nocapture || rc=1
     run_cmd "$to" cargo test --locked --features "testing heap-audit" --release --no-fail-fast \
-        --test swap_stress -- --nocapture || rc=1
-    TGTS+=("unittests src/lib.rs" tests/swap_stress.rs)
+        --test swap_stress --test oversampling_latency --test musical_gate_parity_test --test cabinet_slot_and_bypass_test -- --nocapture || rc=1
+    TGTS+=("unittests src/lib.rs" tests/swap_stress.rs tests/oversampling_latency.rs tests/musical_gate_parity_test.rs tests/cabinet_slot_and_bypass_test.rs)
     return "$rc"
 }
 body_rt_deadline() {
