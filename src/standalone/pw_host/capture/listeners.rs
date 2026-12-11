@@ -47,7 +47,7 @@ pub fn state_changed_handler(
 /// path), never on the RT data thread. The rate store pairs with the `Acquire`
 /// swap in `sync_rate` (`rt_callback/rate_sync.rs`).
 pub fn param_changed_handler(
-    _stream: &pw::stream::Stream,
+    stream: &pw::stream::Stream,
     _user_data: &mut (),
     id: u32,
     param: Option<&pw::spa::pod::Pod>,
@@ -56,6 +56,12 @@ pub fn param_changed_handler(
     backend: &SharedBackendStatus,
 ) {
     let Some(param) = param else { return };
+    if id == pw::spa::param::ParamType::Props.as_raw() {
+        crate::standalone::pw_host::props_guard::enforce_unity_props_if_deviated(
+            stream, "capture", param,
+        );
+        return;
+    }
     if id != pw::spa::param::ParamType::Format.as_raw() {
         return;
     }

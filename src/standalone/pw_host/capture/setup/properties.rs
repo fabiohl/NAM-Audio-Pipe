@@ -36,5 +36,9 @@ pub fn create_capture_properties(buffer_size: u32) -> pw::properties::Properties
         capture_props.insert("node.latency", latency_str.as_str());
     }
 
+    crate::standalone::pw_host::props_guard::apply_internal_volume_lock_properties(
+        &mut capture_props,
+    );
+
     capture_props
 }

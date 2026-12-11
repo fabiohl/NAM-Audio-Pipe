@@ -92,6 +92,7 @@ pub mod log_redirect;
 pub mod output_pw;
 pub(crate) mod overload;
 mod playback;
+mod props_guard;
 mod reconnect;
 mod rt_callback;
 pub mod rt_log_ring;

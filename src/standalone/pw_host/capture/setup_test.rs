@@ -13,6 +13,9 @@ fn test_create_capture_properties_with_latency() {
     assert_eq!(props.get(&pw::keys::MEDIA_CATEGORY), Some("Duplex"));
     assert_eq!(props.get(&pw::keys::MEDIA_ROLE), Some("DSP"));
     assert_eq!(props.get(&pw::keys::MEDIA_CLASS), Some("Audio/Sink"));
+    assert_eq!(props.get("channelmix.lock-volumes"), Some("true"));
+    assert_eq!(props.get("state.restore-props"), Some("false"));
+    assert_eq!(props.get("state.default-volume"), Some("1.0"));
 }
 
 #[test]

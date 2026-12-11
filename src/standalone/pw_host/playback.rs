@@ -78,7 +78,7 @@ pub fn playback_state_changed_handler(
 /// Note: this handler executes on the PipeWire `ThreadLoop` thread (cold
 /// path), never on the RT data thread that runs `playback_dsp_cycle`.
 pub fn playback_param_changed_handler(
-    _stream: &pw::stream::Stream,
+    stream: &pw::stream::Stream,
     _user_data: &mut (),
     id: u32,
     param: Option<&pw::spa::pod::Pod>,
@@ -86,6 +86,12 @@ pub fn playback_param_changed_handler(
     backend: &SharedBackendStatus,
 ) {
     let Some(param) = param else { return };
+    if id == pw::spa::param::ParamType::Props.as_raw() {
+        crate::standalone::pw_host::props_guard::enforce_unity_props_if_deviated(
+            stream, "playback", param,
+        );
+        return;
+    }
     if id != pw::spa::param::ParamType::Format.as_raw() {
         return;
     }
@@ -115,6 +121,40 @@ pub fn playback_param_changed_handler(
     }
 }
 
+/// Assembles PipeWire property attributes for the playback stream node.
+pub(crate) fn create_playback_properties(
+    buffer_size: u32,
+    latency_str: &str,
+) -> pw::properties::PropertiesBox {
+    let mut playback_props = properties! {
+        *pw::keys::MEDIA_TYPE => "Audio",
+        *pw::keys::MEDIA_CATEGORY => "Playback",
+        *pw::keys::MEDIA_ROLE => "DSP",
+        *pw::keys::MEDIA_CLASS => "Stream/Output/Audio",
+        *pw::keys::NODE_NAME => identity::PW_PLAYBACK_NODE_NAME,
+        *pw::keys::NODE_DESCRIPTION => identity::PW_PLAYBACK_NODE_DESC,
+        "audio.position" => "FL,FR",
+        "node.group" => identity::PW_NODE_GROUP,
+        "node.link-group" => identity::PW_LINK_GROUP,
+    };
+
+    if buffer_size > 0 {
+        // PipeWire `node.latency` property contract:
+        // Expressed as a rational fraction ("quantum/rate", e.g. "128/48000").
+        // PipeWire treats this as a requested duration in seconds: tau = quantum / rate.
+        // When connecting to a graph running at a different rate R, PipeWire dynamically
+        // reschedules the quantum to round(tau * R). Thus "{buffer_size}/48000" requests
+        // exactly `buffer_size` frames of latency at 48kHz, dynamically rescaled by PipeWire.
+        playback_props.insert("node.latency", latency_str);
+    }
+
+    crate::standalone::pw_host::props_guard::apply_internal_volume_lock_properties(
+        &mut playback_props,
+    );
+
+    playback_props
+}
+
 /// Configures the playback stream and its RT listener.
 ///
 /// The `process()` closure reads from `DspBridge` (filled by the capture stream)
@@ -136,27 +176,7 @@ pub fn setup_playback_stream<'c>(
     let rt_status_playback = rt_status;
     let stream_status_playback = backend_status.stream_status().clone();
 
-    let mut playback_props = properties! {
-        *pw::keys::MEDIA_TYPE => "Audio",
-        *pw::keys::MEDIA_CATEGORY => "Playback",
-        *pw::keys::MEDIA_ROLE => "Music",
-        *pw::keys::MEDIA_CLASS => "Stream/Output/Audio",
-        *pw::keys::NODE_NAME => identity::PW_PLAYBACK_NODE_NAME,
-        *pw::keys::NODE_DESCRIPTION => identity::PW_PLAYBACK_NODE_DESC,
-        "audio.position" => "FL,FR",
-        "node.group" => identity::PW_NODE_GROUP,
-        "node.link-group" => identity::PW_LINK_GROUP,
-    };
-
-    if buffer_size > 0 {
-        // PipeWire `node.latency` property contract:
-        // Expressed as a rational fraction ("quantum/rate", e.g. "128/48000").
-        // PipeWire treats this as a requested duration in seconds: tau = quantum / rate.
-        // When connecting to a graph running at a different rate R, PipeWire dynamically
-        // reschedules the quantum to round(tau * R). Thus "{buffer_size}/48000" requests
-        // exactly `buffer_size` frames of latency at 48kHz, dynamically rescaled by PipeWire.
-        playback_props.insert("node.latency", latency_str);
-    }
+    let playback_props = create_playback_properties(buffer_size, latency_str);
 
     let playback_stream =
         pw::stream::StreamBox::new(core, identity::PW_PLAYBACK_STREAM_NAME, playback_props)?;
@@ -265,6 +285,12 @@ pub fn setup_playback_stream<'c>(
         &mut [playback_format_pod, proc_pod, lat_pod],
     )?;
 
+    crate::standalone::pw_host::props_guard::enforce_unity_controls(
+        &playback_stream,
+        "playback",
+        2,
+    );
+
     log::info!(
         "{} Playback stream connected to PipeWire (Stream/Output/Audio, F32P Planar Stereo).",
         "🔊".bright_blue()
@@ -278,6 +304,27 @@ mod tests {
     use super::*;
     use crate::standalone::rt_setup::{rt_mark_current_thread, rt_unmark_current_thread};
     use std::sync::Arc;
+
+    #[test]
+    fn playback_properties_isolate_volume_and_role() {
+        pw::init();
+        let props = create_playback_properties(256, "256/48000");
+        assert_eq!(props.get(&pw::keys::MEDIA_TYPE), Some("Audio"));
+        assert_eq!(props.get(&pw::keys::MEDIA_CATEGORY), Some("Playback"));
+        assert_eq!(props.get(&pw::keys::MEDIA_ROLE), Some("DSP"));
+        assert_eq!(
+            props.get(&pw::keys::MEDIA_CLASS),
+            Some("Stream/Output/Audio")
+        );
+        assert_eq!(props.get("node.latency"), Some("256/48000"));
+        assert_eq!(props.get("channelmix.lock-volumes"), Some("true"));
+        assert_eq!(props.get("state.restore-props"), Some("false"));
+        assert_eq!(props.get("state.default-volume"), Some("1.0"));
+
+        let zero_props = create_playback_properties(0, "0/48000");
+        assert_eq!(zero_props.get("node.latency"), None);
+        assert_eq!(zero_props.get("channelmix.lock-volumes"), Some("true"));
+    }
 
     #[test]
     fn unmarked_playback_thread_counts_divergence() {
