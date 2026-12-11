@@ -15,6 +15,11 @@
 //!   mono dry signal as before.
 //! - D: the recording transport (`send_recording_audio`) receives the
 //!   distinct L/R buffers produced by the callback.
+//! - E: the WAV written by the recording worker is bit-identical to the
+//!   callback output, channel by channel, and the published applied cabinet
+//!   latency matches the IR latency (io_uring; run with `--ignored`).
+//! - F: bypass after a wet stereo render mirrors the dry mono signal and
+//!   drops the right-channel IR tap; the cabinet tail decays to silence.
 //!
 //! Fixtures are generated at runtime via `common::wav_ir` and loaded through
 //! the real `load_initial_cabsim` path (policy `Preserved`, so taps are
@@ -27,6 +32,8 @@
 mod common;
 
 use common::wav_ir::write_stereo_wav_f32;
+use common::{DirGuard, ShutdownGuard, TEST_MUTEX, spawn_ready_worker, temp_dir};
+use nam_audio_pipe::recording::buffer::AudioMetadata;
 use nam_audio_pipe::recording::create_recording_transport;
 use nam_audio_pipe::standalone::cli::{GateConfig, IrLevelPolicy};
 use nam_audio_pipe::standalone::pw_host::{RtSwapHarness, send_recording_audio};
@@ -291,4 +298,169 @@ fn t_d_recording_receives_distinct_channels() {
         "right channel must carry the right-IR response in the recording path"
     );
     let _ = std::fs::remove_file(&wav);
+}
+
+fn run_script(
+    harness: &mut RtSwapHarness,
+    blocks: usize,
+    impulse_block: Option<usize>,
+) -> (Vec<f32>, Vec<f32>) {
+    let mut out_l = Vec::with_capacity(blocks * BLOCK);
+    let mut out_r = Vec::with_capacity(blocks * BLOCK);
+    for b in 0..blocks {
+        let mut l = [0.0f32; BLOCK];
+        let mut r = [0.0f32; BLOCK];
+        if impulse_block == Some(b) {
+            l[0] = 1.0;
+            r[0] = 1.0;
+        }
+        harness.run_callback(&mut l, &mut r, BLOCK);
+        out_l.extend_from_slice(harness.out_l());
+        out_r.extend_from_slice(harness.out_r());
+    }
+    (out_l, out_r)
+}
+
+fn find_wav_in(dir: &std::path::Path) -> PathBuf {
+    std::fs::read_dir(dir)
+        .expect("read capture dir")
+        .map(|e| e.expect("dir entry").path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "wav"))
+        .expect("recording worker must create a WAV file")
+}
+
+#[test]
+#[ignore = "requires io_uring support"]
+fn t_e_recording_wav_file_is_bit_identical_to_callback_output() {
+    let _lock = TEST_MUTEX.lock().unwrap();
+    let _sd = ShutdownGuard::new();
+    let dir = temp_dir();
+    let _guard = DirGuard::new(dir.clone());
+
+    let wav = write_stereo_ir_wav("e", true);
+    let pair = load_pair_via_prod_path(&wav, PARTITION);
+    let cab_latency = pair.l.latency_samples();
+    let mut harness = mono_harness(GateConfig::Off);
+    harness.push_cabsim(Some(pair));
+
+    let (mut sender, receiver) = create_recording_transport();
+    let (handle, _status, _failed) = spawn_ready_worker(receiver, &dir);
+    assert!(
+        sender.try_push_metadata(AudioMetadata {
+            sample_rate: SAMPLE_RATE as f32,
+            bit_depth: 32,
+            channels: 2,
+        }),
+        "metadata push should succeed"
+    );
+
+    let total = MONO_PREROLL_BLOCKS + 9;
+    let mut expected_l = Vec::with_capacity(total * BLOCK);
+    let mut expected_r = Vec::with_capacity(total * BLOCK);
+    for b in 0..total {
+        let mut l = [0.0f32; BLOCK];
+        let mut r = [0.0f32; BLOCK];
+        if b == MONO_PREROLL_BLOCKS {
+            l[0] = 1.0;
+            r[0] = 1.0;
+        }
+        harness.run_callback(&mut l, &mut r, BLOCK);
+        send_recording_audio(&mut sender, BLOCK, harness.out_l(), harness.out_r(), None);
+        expected_l.extend_from_slice(harness.out_l());
+        expected_r.extend_from_slice(harness.out_r());
+    }
+    assert_eq!(
+        harness.applied_cab_latency() as usize,
+        cab_latency,
+        "published applied cabinet latency must match the IR latency"
+    );
+    assert!(
+        sender.try_push_stream_stop(),
+        "StreamStop push should succeed"
+    );
+    handle
+        .join()
+        .expect("recording I/O thread must not panic")
+        .expect("StreamStop must finalize the WAV");
+
+    let wav_path = find_wav_in(&dir);
+    let mut reader = hound::WavReader::open(&wav_path).expect("open recorded WAV");
+    let spec = reader.spec();
+    assert_eq!(spec.channels, 2, "recorded WAV must be stereo");
+    assert_eq!(spec.sample_rate, SAMPLE_RATE, "recorded WAV sample rate");
+    assert_eq!(spec.bits_per_sample, 32, "recorded WAV bit depth");
+    assert_eq!(spec.sample_format, hound::SampleFormat::Float);
+    let samples: Vec<f32> = reader
+        .samples::<f32>()
+        .map(|s| s.expect("decode recorded sample"))
+        .collect();
+    assert_eq!(
+        samples.len(),
+        2 * expected_l.len(),
+        "every callback frame must be persisted"
+    );
+    for (i, (&el, &er)) in expected_l.iter().zip(expected_r.iter()).enumerate() {
+        assert_eq!(
+            samples[2 * i].to_bits(),
+            el.to_bits(),
+            "left frame {i} must match the callback output bitwise"
+        );
+        assert_eq!(
+            samples[2 * i + 1].to_bits(),
+            er.to_bits(),
+            "right frame {i} must match the callback output bitwise"
+        );
+    }
+
+    let file_l: Vec<f32> = samples.iter().step_by(2).copied().collect();
+    let file_r: Vec<f32> = samples.iter().skip(1).step_by(2).copied().collect();
+    let pre_roll = MONO_PREROLL_BLOCKS * BLOCK;
+    assert_eq!(
+        peak_index(&file_l),
+        pre_roll + cab_latency,
+        "file left channel must carry the L IR at the cabinet latency"
+    );
+    assert_eq!(
+        peak_index(&file_r),
+        pre_roll + cab_latency + R_TAP,
+        "file right channel must carry the R IR tap"
+    );
+    let _ = std::fs::remove_file(&wav);
+}
+
+#[test]
+fn t_f_bypass_after_wet_stereo_mirrors_dry_and_drops_right_tap() {
+    let wav = write_stereo_ir_wav("f", true);
+    let pair = load_pair_via_prod_path(&wav, PARTITION);
+    let mut harness = mono_harness(GateConfig::Off);
+    harness.push_cabsim(Some(pair));
+
+    let (wet_l, wet_r) = run_impulse(&mut harness, MONO_PREROLL_BLOCKS, 8);
+    assert_ne!(
+        wet_l, wet_r,
+        "wet stereo phase must keep the channels distinct"
+    );
+
+    harness.set_cab_bypass(true);
+    let (settle_l, settle_r) = run_script(&mut harness, 32, None);
+    assert!(
+        settle_l.iter().all(|&s| s == 0.0) && settle_r.iter().all(|&s| s == 0.0),
+        "after bypass settles, the wet cabinet tail must have decayed to silence"
+    );
+
+    let (dry_l, dry_r) = run_script(&mut harness, 8, Some(0));
+    assert_eq!(
+        dry_l, dry_r,
+        "steady bypass after wet stereo must mirror the mono dry signal bitwise"
+    );
+    let peak_l = peak_index(&dry_l);
+    assert!(
+        dry_l[peak_l].abs() > 0.5,
+        "dry impulse must pass through the bypass path"
+    );
+    let tap = peak_l + R_TAP;
+    assert_eq!(
+        dry_r[tap], dry_l[tap],
+        "bypass must not emit the right-channel IR tap at offset {R_TAP}"
+    );
 }

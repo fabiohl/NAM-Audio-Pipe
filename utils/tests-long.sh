@@ -321,8 +321,8 @@ body_recording() {
         NOT_RUN=1; pre_gap recording_pipewire_daemon_unavailable; return 0
     fi
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
-        --test recording --test recording_fault_injection -- --ignored --test-threads=1 --nocapture || return 1
-    TGTS+=(tests/recording.rs tests/recording_fault_injection.rs)
+        --test recording --test recording_fault_injection --test cabinet_stereo_ir_mono_amp_test -- --ignored --test-threads=1 --nocapture || return 1
+    TGTS+=(tests/recording.rs tests/recording_fault_injection.rs tests/cabinet_stereo_ir_mono_amp_test.rs)
     REQS+=(record_e2e)
 }
 body_offline_parity() {

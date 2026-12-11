@@ -19,13 +19,13 @@ Whether practicing at home, tracking live in the studio, or performing on stage,
 
 NAM-Audio-Pipe inherits the relentless engineering, mathematical precision, and raw performance of the [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) core engine, wrapping it in a standalone Linux application designed specifically for musicians and audio professionals:
 
-### 🎯 1. Dual-Oracle Numerical Parity with C++ NAMCore (Near-Bit-Exact)
+### 🎯 1. Dual-Oracle Numerical Parity with C++ NAMCore (Near-Bit-Exact on Covered Fixtures)
 
 The underlying engine is verified under a continuous dual-oracle regression suite against both the reference C++ NAMCore (`v0.6.0`, $f32$) and a double-precision $f64$ mathematical oracle tracking 35 fidelity baselines in `NeuralAmpModeler-rs` (separate from PipeWire host parity tests in `tests/pipe_offline_parity.rs`):
 
 - **WaveNet A1/A2 Fixtures**: Representative covered baselines such as `BossWN-standard` maintain ESR $2.31 \times 10^{-14}$ against NAMCore ($136.4\text{ dB}$ SNR) and $9.05 \times 10^{-15}$ against the $f64$ oracle.
 - **ConvNet Fixtures**: `convnet_relu` achieves ESR $9.33 \times 10^{-16}$ ($150.3\text{ dB}$ SNR).
-- **LSTM Fixtures**: Covered baselines achieve ESR $7.86 \times 10^{-13}$ ($121.0\text{ dB}$ SNR, `lstm` Official) to $8.51 \times 10^{-12}$ ($110.7\text{ dB}$ SNR, `BossLSTM-1×16`); 192 kHz LSTM sequences remain excluded from the historical golden scope. The current engine pin is Core `v0.6.1`; historical results do not by themselves certify that version.
+- **LSTM Fixtures**: Covered baselines achieve ESR $7.86 \times 10^{-13}$ ($121.0\text{ dB}$ SNR, `lstm` Official) to $8.51 \times 10^{-12}$ ($110.7\text{ dB}$ SNR, `BossLSTM-1×16`); 192 kHz LSTM sequences remain excluded from the historical golden scope. The current engine pin is Core `v0.6.2`; historical results do not by themselves certify that version.
 - **Perceptual Metric Validation**: Covered baseline fixtures verify multi-resolution STFT distance (e.g., `BossWN-standard` $6.46 \times 10^{-6}$, `BossLSTM-1×16` $2.82 \times 10^{-5}$), spectral convergence, and LUFS loudness constancy within floating-point tolerances (non-zero ESR).
 - **`1→1` / `1→2` Host Model Coverage**: Loads standard `.nam` (JSON) and pre-transposed `.namb` v2 (binary, Gate-Major LSTM / Interleaved-4 WaveNet with CRC32, $< 1\text{ ms}$ load time) models across WaveNet A1/A2, LSTM (1 & 2 layers), ConvNet, Linear FIR/FFT, and Sequential compositions (`1→1` and `1→2` external amp/cabinet geometries enforced off-RT; `Sequential 1→2→1` chains with internal multichannel stages are accepted, while multi-input, `>2`-out, and inconsistent-container MIMO models are rejected fail-closed).
 
@@ -53,7 +53,7 @@ Engineered from the ground up for zero-dropout live playing:
 No external audio libraries or third-party wrappers needed:
 
 - **Zero-Latency Cabinet Simulation & SPA Delay Accounting**: Single exclusive cabinet slot (`--cab`) supporting Uniformly Partitioned Overlap-Save (UPOLS) FFT convolution for `.wav` impulse responses (**$1.24\text{ µs}$** for 2048-sample IRs, configurable `--cabsim-partition` `32`–`256` samples) **or** 1-in/1-out or 1-in/2-out `.nam`/`.namb` neural cabinet models at strict unity gain (isolated from amp calibration and `--ir-level-policy`), plus independent `--cab-bypass` with 64-sample cosine crossfade. Algorithmic priming latency is strictly declared to the PipeWire graph scheduler via SPA latency properties (`SPA_PARAM_Latency`), preserving constant delay compensation even while cabinet bypass is engaged (see [`docs/latency-spa-adr.md`](docs/latency-spa-adr.md)).
-- **Minimum-Phase Polyphase Sinc Resampling**: Native 256 phases × 64 taps Kaiser sinc resampler (Kaiser $\beta=12$, $>105\text{ dB}$ stopband attenuation, $< 0.05\text{ dB}$ passband ripple, zero pre-ringing, $0.65\text{–}1.30\text{ µs}$ execution) seamlessly adapts 48 kHz models to any host sample rate (44.1 kHz, 96 kHz, 192 kHz).
+- **Minimum-Phase Polyphase Sinc Resampling**: Native 256 phases × 64 taps Kaiser sinc resampler (Kaiser $\beta=12$, design target $>105\text{ dB}$ stopband attenuation above the transition band, $< 0.05\text{ dB}$ passband ripple in measured 48 kHz roundtrips, zero pre-ringing, $0.65\text{–}1.30\text{ µs}$ execution) seamlessly adapts 48 kHz models to any host sample rate (44.1 kHz, 96 kHz, 192 kHz).
 - **Half-Band Anti-Aliasing Oversampling**: Multi-stage half-band polyphase FIR filters (`Off`, `2x`, `4x`, $>100\text{ dB}$ stopband attenuation) attenuate non-linear high-frequency foldover distortion on screaming high-gain leads. **Experimental until SRI:** fixed-rate models shift timbre when oversampled.
 - **Selectable Activation Precision**: Choose between `standard` (exact Taylor minimax, +89.5 dB SNR) and `fast` (Padé polynomial minimax approximation) to tailor math precision against CPU cycles.
 - **Selectable Noise Gate Topologies (`--gate-mode`)**: Choose between **`musical`** (default log-domain continuous expander triggering pre-calibration and attenuating post-model / pre-CabSim IR to preserve natural cabinet tails) and **`silence`** (dual-threshold Schmitt gate with CPU-skipping shutoff), plus `legacy`, which follows the C++ expander equation but detects before input calibration; it is not equivalent to the reference plugin's detector when calibration changes the signal level.
@@ -162,11 +162,11 @@ You will hear your guitar processed with full neural simulation in real time!
 | **Native PipeWire Routing**      | Direct Client API (`libpipewire-0.3-dev` $\ge 0.3.41$) via `pipewire` crate                 | Seamless integration with `qpwgraph`, `Helvum`, and system audio patchbays                   |
 | **Latency Benchmark**            | Native quantums down to 64 samples ($1.33\text{ ms}$ at 48 kHz)                              | Imperceptible latency matching real analog hardware amplifiers                               |
 | **SPA Latency Publication**      | Real-time `SPA_PARAM_Latency` synchronization based on active DSP stages and graph rate      | Exact host delay compensation preventing phase alignment errors in complex graphs            |
-| **Real-Time Safety**             | Strict zero heap allocations, zero mutex locks, zero blocking I/O                            | Absolute reliability on stage and in the studio—no audio glitches or xruns                   |
+| **Real-Time Safety**             | Strict zero heap allocations, zero mutex locks, zero blocking I/O                            | Designed to avoid audio-thread allocations, locks and blocking I/O; no universal xrun or glitch guarantee (see Thread Priority & Stability)                   |
 | **Numerical Accuracy**           | Core engine dual-oracle verified against C++ NAMCore `v0.6.0` $f32$ & $f64$ (35 fidelity baselines) | Covered baselines span $110\text{–}150\text{ dB}$ SNR (non-zero ESR; LSTM 192 kHz & post-tag Core excluded) |
 | **Const-Generic Profiles**       | 24 model variants (16 static compile-time profiles $CH=16, 12, 8, 4, 3$ + dynamic fallbacks) | Compile-time loop unrolling and optimal register allocation for canonical architectures      |
 | **Low-Latency Cabinet Slot**     | Exclusive slot for `.wav` IR (UPOLS FFT) or 1x1 `.nam`/`.namb` cabs + `--cab-bypass`         | Natural cabinet tone ($1.24\text{ µs}$ UPOLS for 2048-tap IRs) with constant-latency bypass  |
-| **Multi-Rate Resampling**        | 256-phase × 64-tap Kaiser sinc resampler (>105 dB stopband, <0.05 dB ripple)                 | Pristine 44.1/48/96/192 kHz rate conversion in 0.65–1.30 µs with zero pre-ringing            |
+| **Multi-Rate Resampling**        | 256-phase × 64-tap Kaiser sinc resampler (design target >105 dB stopband; measured ripple 0.042–0.048 dB, see engine docs)                 | Pristine 44.1/48/96/192 kHz rate conversion in 0.65–1.30 µs with zero pre-ringing            |
 | **Anti-Aliasing Oversampling**   | Multi-stage half-band polyphase FIR filtering (`2x` exp., `4x` exp., $>100\text{ dB}$ stopband) | Attenuates high-frequency aliasing; timbre shifts until SRI oversampling                    |
 | **Activation Math Modes**        | `standard` (exact Taylor minimax) vs `fast` (Padé polynomial approximation)                  | Balance maximum floating-point precision (+89.5 dB SNR) against minimal CPU cycles           |
 | **Calibration & Output Safety**  | Per-sample `ParamSmoother` trims/calibration, resilient metadata (strict opt-in), 5 Hz DC blocker, and `soft-clip`/`true-peak`/`clamp` playback limiter | Click-free gain staging, transparent DC removal, and protected monitoring with raw recording |
@@ -189,7 +189,7 @@ NAM-Audio-Pipe delivers world-class audio fidelity backed by the strict quality 
 
 Accuracy is validated in the core engine against two co-equal reference oracles across 35 fidelity baselines (distinct from host integration parity tests in `tests/pipe_offline_parity.rs`):
 
-1. **Canonical C++ NAMCore Reference (`v0.6.0`, $f32$):** Verifies tolerance-bounded numerical parity (non-zero ESR) on covered WaveNet A1/A2, LSTM, ConvNet, and Linear fixtures (excludes LSTM 192 kHz from the historical scope; Core `v0.6.1` is the current pin, not automatically certified by those measurements).
+1. **Canonical C++ NAMCore Reference (`v0.6.0`, $f32$):** Verifies tolerance-bounded numerical parity (non-zero ESR) on covered WaveNet A1/A2, LSTM, ConvNet, and Linear fixtures (excludes LSTM 192 kHz from the historical scope; Core `v0.6.2` is the current pin, not automatically certified by those measurements).
 2. **Double-Precision Reference ($f64$):** Quantifies numerical ideality and isolates floating-point rounding divergence where supported by the `f64` oracle.
 
 | Covered Baseline Fixture | Error-to-Signal Ratio (ESR) | Signal-to-Noise Ratio (SNR) | Multi-Resolution STFT  |
@@ -200,7 +200,7 @@ Accuracy is validated in the core engine against two co-equal reference oracles 
 | **`lstm` (Official 1×3)**| $7.86 \times 10^{-13}$      | $121.0\text{ dB}$           | $3.08 \times 10^{-5}$  |
 | **`BossLSTM-1×16`**      | $8.51 \times 10^{-12}$      | $110.7\text{ dB}$           | $2.82 \times 10^{-5}$  |
 
-Covered baseline fixtures satisfy spectral convergence and LUFS loudness constancy tolerances within floating-point precision; this is not a universal guarantee across all community topologies or certify the current Core `v0.6.1` pin or the complete reference plugin.
+Covered baseline fixtures satisfy spectral convergence and LUFS loudness constancy tolerances within floating-point precision; this is not a universal guarantee across all community topologies or certify the current Core `v0.6.2` pin or the complete reference plugin.
 
 ### 1. Bare DSP Engine Core Microbenchmarks (`NeuralAmpModeler-rs`)
 
