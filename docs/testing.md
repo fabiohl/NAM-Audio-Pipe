@@ -280,6 +280,20 @@ Every phase writes `target/logs/long-<name>.log`. Each run appends its structure
 
 `--only <name>[,<name>]` (or `--only=<name>[,<name>]`) accepts only canonical non-empty phase names (missing, empty, or blank-component arguments fail before `lib_init` with exit code `2`). Any `kernel.perf_event_paranoid` adjustment via `sudo -n sysctl` occurs only after phase validation (so `--help` and invalid usage never alter the host), and every normal or post-init precondition exit restores it before `finish` so failure to restore `kernel.perf_event_paranoid` is recorded as `PHASE: paranoid-restore FAIL` and causes `RESULT: FAIL` with non-zero exit. It sets `SCOPE=partial` and emits `MODE: partial`, preserving `target/long` and keeping the run-scoped staging files (`target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl`, the `long-receipt.<NAM_RUN_ID>.partial.txt` text view and the sibling partial fail-reasons file) without promoting them. Non-selected phases are recorded as `SKIPPED`. A partial receipt is audited cleanly but strictly rejected by `pipe_long_receipt certify`. Without `--only`, the receipt can be validated via `pipe_long_receipt validate [--strict]` and, only after success, certified for release.
 
+#### 3.3.0 PipeWire Contract Validator (`pw-live`)
+
+`tests/pw_integration.rs::test_pipewire_contract_validator` (`#[ignore = "long: ..."]`, phase `pw-live`) validates the NAM-Audio-Pipe graph contract end to end against a private, isolated PipeWire daemon (no session manager, no system daemon):
+
+| Check | Observable (via `pw-dump` / `pw-cli`) | Result tag |
+|:----- |:------------------------------------- |:---------- |
+| Volume isolation | `channelmix.lock-volumes == true`, `state.restore-props == false`, `state.default-volume == 1.0` on `NAM-Audio-Pipe-input` and `NAM-Audio-Pipe-playback` | test assertion |
+| SPA format (advertised) | `EnumFormat`: `F32P`, 2 channels, positions `FL,FR` | test assertion |
+| SPA format (negotiated) | `Format`: `F32P`, 2 channels, `FL,FR`, positive rate | `spa_format_negotiated` (`GAP:format_unnegotiated_private_graph` when the private graph has no linked ports) |
+| `props_guard` restoration | `pw-cli s <input> Props '{ volume: 0.25, mute: true }'` is logged by the guard, then `Props[0]` returns to `volume=1.0`, `mute=false` | `props_guard_restore` |
+| Teardown | after `SIGTERM` the host exits 0 and no `NAM-Audio-Pipe*` node remains in `pw-dump` | `pipewire_teardown` |
+
+Missing `pipewire`, `pw-dump` or `pw-cli` produce typed GAPs (`GAP:pipewire_binary_missing`, `GAP:pw_tools_unavailable`) instead of a false pass. Run it with `cargo test --locked --test pw_integration test_pipewire_contract_validator -- --ignored --nocapture`.
+
 #### 3.3.1 Hosted CI and Manual Long Workflow (GitHub Actions)
 
 - **`ci.yml`:** Static analysis and fast test disciplines execute across isolated matrix jobs:

@@ -4,11 +4,12 @@
 //! Allocation of the `DspBridge` shared buffer for lock-free communication
 //! between capture and playback streams.
 
-use std::alloc::{Layout, alloc, handle_alloc_error};
+use std::alloc::{Layout, alloc, dealloc};
 
 use neural_amp_modeler_rs::dsp::pipeline::{BridgeRef, DspBridge};
 
-/// Error conditions encountered during system page size discovery or bridge layout calculation.
+/// Error conditions encountered during system page size discovery, bridge layout
+/// calculation or bridge allocation. Allocation failures map to `E5000`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum BridgeAllocError {
     /// POSIX `sysconf(_SC_PAGESIZE)` failed.
@@ -17,6 +18,10 @@ pub enum BridgeAllocError {
     InvalidPageSize(usize),
     /// Memory layout computation failed (e.g. arithmetic overflow).
     LayoutCalculationFailed(String),
+    /// The global allocator returned null for the bridge layout (`E5000`).
+    AllocationFailed { size: usize, align: usize },
+    /// The allocator returned an address that does not satisfy the page alignment (`E5000`).
+    MisalignedAllocation { addr: usize, align: usize },
 }
 
 impl std::fmt::Display for BridgeAllocError {
@@ -33,6 +38,18 @@ impl std::fmt::Display for BridgeAllocError {
             }
             Self::LayoutCalculationFailed(msg) => {
                 write!(f, "Failed to compute bridge memory layout: {msg}")
+            }
+            Self::AllocationFailed { size, align } => {
+                write!(
+                    f,
+                    "Out of memory allocating DSP bridge ({size} bytes, align {align})"
+                )
+            }
+            Self::MisalignedAllocation { addr, align } => {
+                write!(
+                    f,
+                    "DSP bridge allocation at {addr:#x} is not aligned to {align} bytes"
+                )
             }
         }
     }
@@ -85,18 +102,38 @@ pub fn calculate_bridge_layout(page_size: usize) -> Result<Layout, BridgeAllocEr
 ///
 /// Applies `madvise(MADV_DONTFORK)` and `madvise(MADV_DONTDUMP)` separately to avoid Copy-on-Write
 /// overhead on forks and exclude audio ringbuffers from core dumps.
+///
+/// Returns [`BridgeAllocError::AllocationFailed`] on allocator exhaustion and
+/// [`BridgeAllocError::MisalignedAllocation`] if the returned address violates
+/// `page_size`; the memory is released before the error is returned and the
+/// bridge is never initialized in that case.
 pub fn allocate_dsp_bridge_with_page_size(page_size: usize) -> Result<BridgeRef, BridgeAllocError> {
     let layout = calculate_bridge_layout(page_size)?;
 
-    // SAFETY: Memory is allocated using the global allocator with page-aligned and page-padded layout.
-    // We check for null and handle OOM properly.
+    // SAFETY: `layout` has non-zero size (`DspBridge` is a non-ZST) and is validated
+    // by `calculate_bridge_layout`; the returned pointer is checked for null below
+    // before any dereference.
     let raw_ptr = unsafe { alloc(layout) as *mut DspBridge };
     if raw_ptr.is_null() {
-        handle_alloc_error(layout);
+        return Err(BridgeAllocError::AllocationFailed {
+            size: layout.size(),
+            align: layout.align(),
+        });
     }
 
-    // SAFETY: `raw_ptr` points to freshly allocated, properly aligned and sized memory.
-    // We initialize all fields of `DspBridge` directly into the allocated memory.
+    let addr = raw_ptr as usize;
+    if !addr.is_multiple_of(page_size) {
+        // SAFETY: `raw_ptr` was returned by `alloc(layout)` above with this exact
+        // layout and has not been initialized or shared, so it is released once here.
+        unsafe { dealloc(raw_ptr as *mut u8, layout) };
+        return Err(BridgeAllocError::MisalignedAllocation {
+            addr,
+            align: page_size,
+        });
+    }
+
+    // SAFETY: `raw_ptr` points to freshly allocated, properly aligned and sized memory
+    // (null and alignment checked above); all fields of `DspBridge` are initialized in place.
     unsafe {
         DspBridge::init_in_place(raw_ptr);
     }
@@ -108,11 +145,6 @@ pub fn allocate_dsp_bridge_with_page_size(page_size: usize) -> Result<BridgeRef,
     let bridge_void = raw_ptr as *mut libc::c_void;
     let bridge_size = layout.size();
 
-    debug_assert_eq!(
-        raw_ptr as usize % page_size,
-        0,
-        "Bridge allocation address must be aligned to page size"
-    );
     debug_assert_eq!(
         bridge_size % page_size,
         0,
@@ -187,9 +219,12 @@ pub fn deallocate_dsp_bridge_with_page_size(
 /// The effective page size is obtained at runtime via `query_system_page_size()`. If discovery fails,
 /// a diagnostic warning is logged and a safe fallback of 4096 bytes is used.
 ///
+/// Allocation failures are returned as typed errors (`E5000`) so the caller can
+/// shut the host down cleanly; this function never panics.
+///
 /// The allocated buffer has a `'static` lifetime matching the process duration
 /// in the standalone PipeWire host binary.
-pub fn allocate_dsp_bridge() -> BridgeRef {
+pub fn try_allocate_dsp_bridge() -> Result<BridgeRef, BridgeAllocError> {
     let page_size = match query_system_page_size() {
         Ok(ps) => ps,
         Err(e) => {
@@ -200,128 +235,9 @@ pub fn allocate_dsp_bridge() -> BridgeRef {
         }
     };
 
-    allocate_dsp_bridge_with_page_size(page_size).unwrap_or_else(|e| {
-        log::error!("Critical error allocating DSP bridge: {e}");
-        panic!("Critical error allocating DSP bridge: {e}");
-    })
+    allocate_dsp_bridge_with_page_size(page_size)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_system_page_size_query() {
-        let ps = query_system_page_size().expect("system page size query must succeed");
-        assert!(ps >= 4096, "system page size must be at least 4096 bytes");
-        assert!(
-            ps.is_power_of_two(),
-            "system page size must be a power of two"
-        );
-    }
-
-    #[test]
-    fn test_calculate_bridge_layout_4k_16k_64k() {
-        let raw_struct_size = std::mem::size_of::<DspBridge>();
-
-        for &page_size in &[4096, 16384, 65536] {
-            let layout = calculate_bridge_layout(page_size)
-                .unwrap_or_else(|_| panic!("layout calculation for {page_size} must succeed"));
-
-            assert_eq!(layout.align(), page_size);
-            assert_eq!(layout.size() % page_size, 0);
-            assert!(layout.size() >= raw_struct_size);
-        }
-    }
-
-    #[test]
-    fn test_calculate_bridge_layout_invalid_page_sizes() {
-        assert_eq!(
-            calculate_bridge_layout(0),
-            Err(BridgeAllocError::InvalidPageSize(0))
-        );
-        assert_eq!(
-            calculate_bridge_layout(3000),
-            Err(BridgeAllocError::InvalidPageSize(3000))
-        );
-        assert_eq!(
-            calculate_bridge_layout(5000),
-            Err(BridgeAllocError::InvalidPageSize(5000))
-        );
-        // Overflow / oversized layout
-        assert!(matches!(
-            calculate_bridge_layout(1 << (usize::BITS - 1)),
-            Err(BridgeAllocError::LayoutCalculationFailed(_))
-        ));
-    }
-
-    #[test]
-    fn test_allocate_dsp_bridge_with_page_size_16k_and_64k() {
-        for &page_size in &[16384, 65536] {
-            let bridge_ref = allocate_dsp_bridge_with_page_size(page_size)
-                .unwrap_or_else(|e| panic!("allocation with {page_size} failed: {e}"));
-            // SAFETY: bridge_ref was freshly returned by allocate_dsp_bridge_with_page_size,
-            // referencing an intact, live DspBridge allocation.
-            let ptr = unsafe { bridge_ref.as_ptr() };
-
-            assert_eq!(
-                ptr as usize % page_size,
-                0,
-                "Pointer must be aligned to requested page size {page_size}"
-            );
-
-            deallocate_dsp_bridge_with_page_size(bridge_ref, page_size)
-                .expect("deallocation with the allocation page size must succeed");
-        }
-    }
-
-    #[test]
-    fn test_allocate_dsp_bridge_page_alignment_and_initial_state() {
-        let sys_page_size = query_system_page_size().unwrap_or(4096);
-        let bridge_ref = allocate_dsp_bridge();
-        // SAFETY: `bridge_ref` points to the static DspBridge allocation created by `allocate_dsp_bridge`.
-        let ptr = unsafe { bridge_ref.as_ptr() };
-
-        // Must be aligned to real system page size for madvise compatibility
-        assert_eq!(
-            ptr as usize % sys_page_size,
-            0,
-            "DspBridge pointer must be page-aligned to {sys_page_size} bytes"
-        );
-
-        // SAFETY: the raw pointer was produced by `alloc(layout)` in this test and
-        // the layout was verified page-aligned and sized above.
-        let bridge = unsafe { &*ptr };
-        assert_eq!(
-            bridge
-                .active_read_idx
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert_eq!(
-            bridge.generation.load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert_eq!(
-            bridge
-                .consumed_gen
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert_eq!(
-            bridge
-                .dropped_frames
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        // SAFETY: single-threaded read of the freshly initialized bridge; the
-        // buffers are read race-free through `UnsafeCell::get`.
-        assert_eq!(unsafe { (*bridge.buffers[0].get()).n_samples }, 0);
-        // SAFETY: same single-owner read of the second freshly initialized buffer,
-        // race-free through `UnsafeCell::get`.
-        assert_eq!(unsafe { (*bridge.buffers[1].get()).n_samples }, 0);
-
-        deallocate_dsp_bridge_with_page_size(bridge_ref, sys_page_size)
-            .expect("deallocation with the system page size must succeed");
-    }
-}
+#[path = "bridge_test.rs"]
+mod tests;

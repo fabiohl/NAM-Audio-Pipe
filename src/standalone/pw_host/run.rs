@@ -156,7 +156,16 @@ pub fn run_pipewire_host_with_cabinet(
     let mut recording_alert = recording_status.as_ref().map(|_| RecordingAlert::new());
     let recording_enabled = recording_worker.is_some();
 
-    let bridge_ptr = bridge::allocate_dsp_bridge();
+    let bridge_ptr = match bridge::try_allocate_dsp_bridge() {
+        Ok(ptr) => ptr,
+        Err(e) => {
+            log::error!(
+                "[E5000 | OUT_OF_MEMORY] DSP bridge allocation failed ({e}); shutting down host."
+            );
+            return Err(anyhow::Error::new(e)
+                .context("[E5000 | OUT_OF_MEMORY] DSP bridge allocation failed"));
+        }
+    };
     // SAFETY: `bridge_ptr` points to the heap-immortal `DspBridge` just allocated;
     // no stream (and therefore no RT Writer/Reader) exists yet.
     unsafe { &mut *bridge_ptr.as_ptr() }.prime_silence(buffer_size.max(1) as usize);

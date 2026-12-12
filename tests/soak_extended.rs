@@ -218,7 +218,7 @@ fn run_soak_blocks(
 /// integrity (no undue silence, no channel inversion, no gain asymmetry)
 /// during mandatory Linear-model windows — fail-closed, zero vanished windows.
 #[test]
-#[ignore]
+#[ignore = "long: extended endurance soak (320k multichannel swaps)"]
 fn test_soak_320k_multichannel_swaps() {
     let mut h = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
     let (sig_l, sig_r) = test_signal_blocks(TOTAL_BLOCKS);
@@ -293,7 +293,7 @@ fn settle_quiescent_linear_window(h: &mut RtSwapHarness, stage: &str) {
 /// soak so its heap footprint is part of the baseline (the delta isolates the
 /// soak's own allocation behavior).
 #[test]
-#[ignore]
+#[ignore = "long: extended RSS memory stability soak"]
 fn test_soak_rss_memory_stability() {
     configure_process_wide();
 

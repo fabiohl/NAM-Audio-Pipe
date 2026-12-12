@@ -47,12 +47,6 @@ pub(super) fn connect_capture_stream(
 
     crate::standalone::pw_host::props_guard::enforce_unity_controls(capture_stream, "capture", 2);
 
-    crate::standalone::pw_host::props_guard::enforce_unity_controls(
-        capture_stream,
-        "capture",
-        2,
-    );
-
     log::info!(
         "{} Capture stream connected to PipeWire (Audio/Sink, F32P Planar Stereo).",
         "\u{1f3bc}".bright_blue()

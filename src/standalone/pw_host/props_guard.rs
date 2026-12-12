@@ -14,14 +14,26 @@
 //! 1. Stream properties lock `channelmix.lock-volumes = true` and disable
 //!    WirePlumber `state.restore-props` (with `state.default-volume = 1.0`).
 //! 2. `param_changed(ParamType::Props)` inspects incoming `Props` PODs on the
-//!    non-RT `ThreadLoop` thread and immediately restores unity unmuted controls
-//!    via `pw_stream_set_control` if any volume/mute field deviates.
+//!    non-RT `ThreadLoop` thread and restores only the deviated controls via
+//!    `pw_stream_set_control`, guarded by a per-stream re-entrancy breaker so
+//!    a resisting external client cannot trap the host in a restore loop.
 
 use pipewire as pw;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 const UNITY_TOLERANCE: f32 = 1e-5;
 const MAX_LOCKED_CHANNELS: usize = 64;
+
+/// Channel count of the only format accepted by the SPA contract (`F32P` stereo).
+pub(crate) const STEREO_CHANNELS: usize = 2;
+
+/// Window within which restores are counted as one re-entrant burst.
+const BURST_WINDOW: Duration = Duration::from_millis(500);
+/// Restores permitted inside one burst window before the breaker opens.
+const MAX_BURST_RESTORES: u8 = 8;
+/// Suppression period after the breaker opens, ended earlier by a stable `Props`.
+const BREAKER_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Applies PipeWire and WirePlumber properties that isolate a DSP stream from
 /// external volume/mute adjustments and session-manager prop restoration.
@@ -122,14 +134,14 @@ pub(crate) fn detect_props_deviation(param: &pw::spa::pod::Pod) -> Option<PropsD
                 if let Value::ValueArray(ValueArray::Float(vols)) = prop.value
                     && vols.iter().any(|&v| is_non_unity(v))
                 {
-                    deviation.channel_volumes_len = vols.len().max(2);
+                    deviation.channel_volumes_len = vols.len();
                 }
             }
             pw::spa::sys::SPA_PROP_softVolumes => {
                 if let Value::ValueArray(ValueArray::Float(vols)) = prop.value
                     && vols.iter().any(|&v| is_non_unity(v))
                 {
-                    deviation.soft_volumes_len = vols.len().max(2);
+                    deviation.soft_volumes_len = vols.len();
                 }
             }
             _ => {}
@@ -144,6 +156,96 @@ pub(crate) fn detect_props_deviation(param: &pw::spa::pod::Pod) -> Option<PropsD
     deviated.then_some(deviation)
 }
 
+/// Controls that must be restored for a given deviation, with the channel count
+/// that applies to the per-channel arrays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RestorePlan {
+    pub(crate) volume: bool,
+    pub(crate) mute: bool,
+    pub(crate) soft_mute: bool,
+    pub(crate) channel_volumes: Option<usize>,
+    pub(crate) soft_volumes: Option<usize>,
+}
+
+impl RestorePlan {
+    pub(crate) fn for_deviation(deviation: &PropsDeviation, negotiated_channels: usize) -> Self {
+        let channels = negotiated_channels
+            .max(deviation.channel_volumes_len)
+            .max(deviation.soft_volumes_len)
+            .clamp(1, MAX_LOCKED_CHANNELS);
+        Self {
+            volume: deviation.volume.is_some(),
+            mute: deviation.mute.is_some(),
+            soft_mute: deviation.soft_mute.is_some(),
+            channel_volumes: (deviation.channel_volumes_len > 0).then_some(channels),
+            soft_volumes: (deviation.soft_volumes_len > 0).then_some(channels),
+        }
+    }
+}
+
+/// Outcome of the re-entrancy breaker for one deviated `Props` event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardDecision {
+    Restore,
+    Suppressed,
+    Tripped,
+}
+
+/// Per-stream re-entrancy breaker for external `Props` restoration.
+///
+/// Lives on the non-RT `ThreadLoop` thread next to the stream listener. Every
+/// restore we issue can produce another `param_changed(Props)`; an external
+/// client that keeps re-attenuating the stream turns this into a burst. After
+/// [`MAX_BURST_RESTORES`] restores inside [`BURST_WINDOW`] the breaker opens
+/// for [`BREAKER_COOLDOWN`], or until a stable `Props` arrives, so the host
+/// neither loops indefinitely nor floods the log.
+#[derive(Debug, Default)]
+pub(crate) struct PropsGuardState {
+    burst_started_at: Option<Instant>,
+    consecutive_restores: u8,
+    breaker_open_until: Option<Instant>,
+}
+
+impl PropsGuardState {
+    pub(crate) fn on_deviation(&mut self, now: Instant) -> GuardDecision {
+        if let Some(until) = self.breaker_open_until {
+            if now < until {
+                return GuardDecision::Suppressed;
+            }
+            self.reset();
+        }
+        let window_expired = self
+            .burst_started_at
+            .is_none_or(|start| now.saturating_duration_since(start) >= BURST_WINDOW);
+        if window_expired {
+            self.burst_started_at = Some(now);
+            self.consecutive_restores = 0;
+        }
+        if self.consecutive_restores >= MAX_BURST_RESTORES {
+            self.breaker_open_until = Some(now + BREAKER_COOLDOWN);
+            return GuardDecision::Tripped;
+        }
+        self.consecutive_restores += 1;
+        GuardDecision::Restore
+    }
+
+    pub(crate) fn on_stable(&mut self) {
+        if self.breaker_open_until.is_some() {
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+fn set_unity_control(stream: &pw::stream::Stream, stream_name: &str, prop_id: u32, values: &[f32]) {
+    if let Err(err) = stream.set_control(prop_id, values) {
+        log::debug!("Failed to enforce unity control {prop_id:#x} on {stream_name} stream: {err}");
+    }
+}
+
 /// Resets PipeWire stream volume and mute controls to unity unmuted (`1.0`, `false`).
 ///
 /// Must be called outside the RT `process()` callback (on setup or `ThreadLoop`
@@ -156,160 +258,88 @@ pub(crate) fn enforce_unity_controls(
 ) {
     let ch = channels.clamp(1, MAX_LOCKED_CHANNELS);
     let ones = [1.0f32; MAX_LOCKED_CHANNELS];
-    let controls: &[(u32, &[f32])] = &[
-        (pw::spa::sys::SPA_PROP_volume, &[1.0f32]),
-        (pw::spa::sys::SPA_PROP_mute, &[0.0f32]),
-        (pw::spa::sys::SPA_PROP_channelVolumes, &ones[..ch]),
-        (pw::spa::sys::SPA_PROP_softMute, &[0.0f32]),
-        (pw::spa::sys::SPA_PROP_softVolumes, &ones[..ch]),
-    ];
+    set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_volume, &[1.0]);
+    set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_mute, &[0.0]);
+    set_unity_control(
+        stream,
+        stream_name,
+        pw::spa::sys::SPA_PROP_channelVolumes,
+        &ones[..ch],
+    );
+    set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_softMute, &[0.0]);
+    set_unity_control(
+        stream,
+        stream_name,
+        pw::spa::sys::SPA_PROP_softVolumes,
+        &ones[..ch],
+    );
+}
 
-    for &(prop_id, values) in controls {
-        if let Err(err) = stream.set_control(prop_id, values) {
-            log::debug!(
-                "Failed to enforce unity control {prop_id:#x} on {stream_name} stream: {err}"
-            );
-        }
+fn restore_deviated_controls(stream: &pw::stream::Stream, stream_name: &str, plan: &RestorePlan) {
+    let ones = [1.0f32; MAX_LOCKED_CHANNELS];
+    if plan.volume {
+        set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_volume, &[1.0]);
+    }
+    if plan.mute {
+        set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_mute, &[0.0]);
+    }
+    if plan.soft_mute {
+        set_unity_control(stream, stream_name, pw::spa::sys::SPA_PROP_softMute, &[0.0]);
+    }
+    if let Some(ch) = plan.channel_volumes {
+        set_unity_control(
+            stream,
+            stream_name,
+            pw::spa::sys::SPA_PROP_channelVolumes,
+            &ones[..ch],
+        );
+    }
+    if let Some(ch) = plan.soft_volumes {
+        set_unity_control(
+            stream,
+            stream_name,
+            pw::spa::sys::SPA_PROP_softVolumes,
+            &ones[..ch],
+        );
     }
 }
 
-/// Checks an incoming `ParamType::Props` POD and restores unity unmuted controls
+/// Checks an incoming `ParamType::Props` POD and restores the deviated controls
 /// if PipeWire or an external client altered volume or mute state.
+///
+/// Restores are gated by `guard`: once the breaker opens, no `set_control` is
+/// issued and only a single `log::error!` is emitted until external state
+/// stabilizes or the cooldown expires.
 pub(crate) fn enforce_unity_props_if_deviated(
     stream: &pw::stream::Stream,
     stream_name: &str,
     param: &pw::spa::pod::Pod,
+    guard: &mut PropsGuardState,
+    negotiated_channels: usize,
 ) {
     let Some(deviation) = detect_props_deviation(param) else {
+        guard.on_stable();
         return;
     };
-    log::warn!(
-        "External PipeWire volume/mute change detected on {stream_name} stream ({deviation}); \
-         restoring unity gain (volume control is strictly internal)."
-    );
-    let channels = deviation
-        .channel_volumes_len
-        .max(deviation.soft_volumes_len)
-        .max(2);
-    enforce_unity_controls(stream, stream_name, channels);
+    match guard.on_deviation(Instant::now()) {
+        GuardDecision::Suppressed => {}
+        GuardDecision::Tripped => log::error!(
+            "PropsGuard circuit breaker opened on {stream_name} stream: external Props \
+             rewrites re-attenuated the stream {MAX_BURST_RESTORES} times within \
+             {BURST_WINDOW:?} ({deviation}); restores suppressed for up to \
+             {BREAKER_COOLDOWN:?} or until external state stabilizes."
+        ),
+        GuardDecision::Restore => {
+            log::warn!(
+                "External PipeWire volume/mute change detected on {stream_name} stream ({deviation}); \
+                 restoring unity gain (volume control is strictly internal)."
+            );
+            let plan = RestorePlan::for_deviation(&deviation, negotiated_channels);
+            restore_deviated_controls(stream, stream_name, &plan);
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::standalone::pw_host::output_pw::SpaPodStorage;
-    use pw::spa::pod::{
-        Object, Pod, Property, PropertyFlags, Value, ValueArray, serialize::PodSerializer,
-    };
-    use std::io::Cursor;
-
-    fn build_props_pod(storage: &mut SpaPodStorage<1024>, properties: Vec<Property>) -> &Pod {
-        let obj = Value::Object(Object {
-            type_: pw::spa::sys::SPA_TYPE_OBJECT_Props,
-            id: pw::spa::param::ParamType::Props.as_raw(),
-            properties,
-        });
-        let bytes = PodSerializer::serialize(Cursor::new(Vec::new()), &obj)
-            .expect("serialize Props POD")
-            .0
-            .into_inner();
-        assert!(bytes.len() <= storage.as_slice().len());
-        storage.as_mut_slice()[..bytes.len()].copy_from_slice(&bytes);
-        Pod::from_bytes(&storage.as_slice()[..bytes.len()]).expect("valid Props POD")
-    }
-
-    fn prop(key: u32, value: Value) -> Property {
-        Property {
-            key,
-            flags: PropertyFlags::empty(),
-            value,
-        }
-    }
-
-    #[test]
-    fn unity_props_pod_reports_no_deviation() {
-        let mut storage = SpaPodStorage::new();
-        let pod = build_props_pod(
-            &mut storage,
-            vec![
-                prop(pw::spa::sys::SPA_PROP_volume, Value::Float(1.0)),
-                prop(pw::spa::sys::SPA_PROP_mute, Value::Bool(false)),
-                prop(
-                    pw::spa::sys::SPA_PROP_channelVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![1.0, 1.0])),
-                ),
-                prop(pw::spa::sys::SPA_PROP_softMute, Value::Bool(false)),
-                prop(
-                    pw::spa::sys::SPA_PROP_softVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![1.0, 1.0])),
-                ),
-            ],
-        );
-        assert_eq!(detect_props_deviation(pod), None);
-    }
-
-    #[test]
-    fn zero_scalar_volume_with_unity_channel_volumes_is_detected() {
-        // Exact failure mode observed in live PipeWire: Props.volume=0.0 while
-        // channelVolumes=[1.0, 1.0] and softVolumes=[1.0, 1.0].
-        let mut storage = SpaPodStorage::new();
-        let pod = build_props_pod(
-            &mut storage,
-            vec![
-                prop(pw::spa::sys::SPA_PROP_volume, Value::Float(0.0)),
-                prop(pw::spa::sys::SPA_PROP_mute, Value::Bool(false)),
-                prop(
-                    pw::spa::sys::SPA_PROP_channelVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![1.0, 1.0])),
-                ),
-                prop(
-                    pw::spa::sys::SPA_PROP_softVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![1.0, 1.0])),
-                ),
-            ],
-        );
-        let dev = detect_props_deviation(pod).expect("must detect Props.volume=0.0");
-        assert_eq!(dev.volume, Some(0.0));
-        assert_eq!(dev.mute, None);
-        assert_eq!(dev.channel_volumes_len, 0);
-        assert_eq!(dev.soft_volumes_len, 0);
-        assert!(dev.to_string().contains("volume=0.000"));
-    }
-
-    #[test]
-    fn mute_soft_mute_and_attenuated_channels_are_all_detected() {
-        let mut storage = SpaPodStorage::new();
-        let pod = build_props_pod(
-            &mut storage,
-            vec![
-                prop(pw::spa::sys::SPA_PROP_volume, Value::Float(1.0)),
-                prop(pw::spa::sys::SPA_PROP_mute, Value::Bool(true)),
-                prop(pw::spa::sys::SPA_PROP_softMute, Value::Bool(true)),
-                prop(
-                    pw::spa::sys::SPA_PROP_channelVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![1.0, 0.5])),
-                ),
-                prop(
-                    pw::spa::sys::SPA_PROP_softVolumes,
-                    Value::ValueArray(ValueArray::Float(vec![0.25, 1.0])),
-                ),
-            ],
-        );
-        let dev = detect_props_deviation(pod).expect("must detect mute/channel attenuation");
-        assert_eq!(dev.volume, None);
-        assert_eq!(dev.mute, Some(true));
-        assert_eq!(dev.soft_mute, Some(true));
-        assert_eq!(dev.channel_volumes_len, 2);
-        assert_eq!(dev.soft_volumes_len, 2);
-    }
-
-    #[test]
-    fn apply_internal_volume_lock_properties_sets_all_guards() {
-        pw::init();
-        let mut props = pw::properties::PropertiesBox::new();
-        apply_internal_volume_lock_properties(&mut props);
-        assert_eq!(props.get("channelmix.lock-volumes"), Some("true"));
-        assert_eq!(props.get("state.restore-props"), Some("false"));
-        assert_eq!(props.get("state.default-volume"), Some("1.0"));
-    }
-}
+#[path = "props_guard_test.rs"]
+mod tests;

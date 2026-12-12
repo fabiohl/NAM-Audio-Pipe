@@ -3,6 +3,7 @@
 
 use super::super::state::{CaptureState, RtHostChannels};
 use crate::recording::transport::RecordingSender;
+use crate::standalone::pw_host::props_guard::PropsGuardState;
 use crate::standalone::pw_host::rt_callback;
 use crate::standalone::pw_host::trigger::{PlaybackTriggerSlot, TriggerResult};
 use crate::standalone::pw_host::{SharedBackendStatus, StreamStatusFlags};
@@ -70,6 +71,7 @@ pub fn setup_capture_stream<'c>(
     let stream_status_for_process = backend_status.stream_status().clone();
     let backend_for_state = backend_status.clone();
     let backend_for_params = backend_status;
+    let mut props_guard = PropsGuardState::default();
 
     let lut = neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut();
 
@@ -91,6 +93,7 @@ pub fn setup_capture_stream<'c>(
                 &rate_for_param,
                 &rt_status_for_listener,
                 &backend_for_params,
+                &mut props_guard,
             )
         })
         .process(move |stream: &pw::stream::Stream, _info| {

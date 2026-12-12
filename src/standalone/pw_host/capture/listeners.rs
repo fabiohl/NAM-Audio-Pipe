@@ -9,6 +9,7 @@
 use crate::standalone::pw_host::output_pw::{
     check_negotiated_rate_mismatch, reject_negotiated_format_violation, validate_audio_raw_format,
 };
+use crate::standalone::pw_host::props_guard::{PropsGuardState, STEREO_CHANNELS};
 use crate::standalone::pw_host::{SharedBackendStatus, observe_stream_state};
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
 use pipewire as pw;
@@ -46,6 +47,10 @@ pub fn state_changed_handler(
 /// Note: this handler executes on the PipeWire `ThreadLoop` thread (cold
 /// path), never on the RT data thread. The rate store pairs with the `Acquire`
 /// swap in `sync_rate` (`rt_callback/rate_sync.rs`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PipeWire listener callback forwards stream, params and shared state"
+)]
 pub fn param_changed_handler(
     stream: &pw::stream::Stream,
     _user_data: &mut (),
@@ -54,11 +59,16 @@ pub fn param_changed_handler(
     rate_for_param: &AtomicU32,
     rt_status: &RtStatusFlags,
     backend: &SharedBackendStatus,
+    props_guard: &mut PropsGuardState,
 ) {
     let Some(param) = param else { return };
     if id == pw::spa::param::ParamType::Props.as_raw() {
         crate::standalone::pw_host::props_guard::enforce_unity_props_if_deviated(
-            stream, "capture", param,
+            stream,
+            "capture",
+            param,
+            props_guard,
+            STEREO_CHANNELS,
         );
         return;
     }

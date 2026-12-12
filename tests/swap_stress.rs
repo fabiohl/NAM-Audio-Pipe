@@ -218,7 +218,7 @@ fn swap_soak_concurrent_atomicity_and_no_starvation() {
 /// long suite (Phase 1 of `tests-long.sh`). Long-running — `#[ignore]`d.
 #[cfg(feature = "dual-mono")]
 #[test]
-#[ignore]
+#[ignore = "long: concurrent model/IR swap stress"]
 fn swap_soak_extended_concurrent_stress() {
     run_concurrent_soak(40_000, 120_000);
 }

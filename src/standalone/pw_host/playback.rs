@@ -11,6 +11,7 @@ use crate::standalone::pw_host::output_pw::{
     SpaPodStorage, build_stereo_f32p_format_pod, check_negotiated_rate_mismatch,
     playback_dsp_cycle, reject_negotiated_format_violation, validate_audio_raw_format,
 };
+use crate::standalone::pw_host::props_guard::{PropsGuardState, STEREO_CHANNELS};
 use crate::standalone::pw_host::rt_callback;
 use crate::standalone::pw_host::{SharedBackendStatus, observe_stream_state};
 use anyhow::Context;
@@ -84,11 +85,16 @@ pub fn playback_param_changed_handler(
     param: Option<&pw::spa::pod::Pod>,
     rt_status: &RtStatusFlags,
     backend: &SharedBackendStatus,
+    props_guard: &mut PropsGuardState,
 ) {
     let Some(param) = param else { return };
     if id == pw::spa::param::ParamType::Props.as_raw() {
         crate::standalone::pw_host::props_guard::enforce_unity_props_if_deviated(
-            stream, "playback", param,
+            stream,
+            "playback",
+            param,
+            props_guard,
+            STEREO_CHANNELS,
         );
         return;
     }
@@ -191,6 +197,7 @@ pub fn setup_playback_stream<'c>(
     let rt_status_for_params = rt_status_playback.clone();
     let backend_for_state = backend_status.clone();
     let backend_for_params = backend_status;
+    let mut props_guard = PropsGuardState::default();
 
     let playback_listener = playback_stream
         .add_local_listener::<()>()
@@ -205,6 +212,7 @@ pub fn setup_playback_stream<'c>(
                 param,
                 &rt_status_for_params,
                 &backend_for_params,
+                &mut props_guard,
             )
         })
         .process(move |stream: &pw::stream::Stream, _info| {
