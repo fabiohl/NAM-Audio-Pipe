@@ -156,35 +156,55 @@ fn run_concurrent_soak(total_swaps: usize, callbacks: usize) {
         }
     }
 
-    // Drain until every queued/parked command is absorbed.
-    loop {
-        let (pending, frame_count) = {
-            let mut g = harness.lock().expect("harness lock");
-            let pending = g.commands_pending();
-            let _n = g.run_callback(&mut in_l, &mut in_r, BLOCK);
-            total_retired += g.consume_gc();
-            let frame_count = g.frame_count();
-            (pending, frame_count)
-        };
-        assert!(frame_count > 0, "drain loop stalled");
-        if !pending {
-            break;
-        }
-    }
-
+    // Wait for all producer threads to finish before draining so late swaps
+    // cannot enter the SPSC rings after the drain loop observes `!pending`.
     for h in producers {
         h.join().expect("producer thread panicked");
     }
 
-    // Liveness after the swap storm: once the command queue is drained the
-    // pipeline must deliver non-silent audio again.
+    // Drain until every queued/parked command is absorbed, feeding fresh signal
+    // blocks so repeated in-place input-gain scaling cannot decay the signal
+    // below the noise-gate threshold.
+    let mut drain_blocks = 0usize;
+    loop {
+        let sig_off = (drain_blocks % callbacks) * BLOCK;
+        in_l.copy_from_slice(&sig_l[sig_off..sig_off + BLOCK]);
+        in_r.copy_from_slice(&sig_r[sig_off..sig_off + BLOCK]);
+        let (pending, frame_count) = {
+            let mut g = harness.lock().expect("harness lock");
+            let _n = g.run_callback(&mut in_l, &mut in_r, BLOCK);
+            total_retired += g.consume_gc();
+            let pending = g.commands_pending();
+            let frame_count = g.frame_count();
+            (pending, frame_count)
+        };
+        assert!(frame_count > 0, "drain loop stalled");
+        drain_blocks += 1;
+        if !pending {
+            break;
+        }
+        assert!(
+            drain_blocks < 4096,
+            "drain loop exceeded 4096 callbacks with commands still pending"
+        );
+    }
+
+    // Liveness after the swap storm: once the command queue is drained, a
+    // freshly installed CabSimPair (`PARTITION = 512`, i.e. 8 blocks at
+    // `BLOCK = 64`) outputs `PARTITION` initial zero samples before its UPOLS
+    // output FIFO delivers convolved audio. Feed `PARTITION / BLOCK + 4` blocks
+    // of fresh stereo signal and verify non-silent audio emerges.
     {
         let mut g = harness.lock().expect("harness lock");
+        let settle_blocks = (PARTITION / BLOCK) + 4;
         let mut l = vec![0.0f32; BLOCK];
         let mut r = vec![0.0f32; BLOCK];
-        l.copy_from_slice(&sig_l[..BLOCK]);
-        r.copy_from_slice(&sig_r[..BLOCK]);
-        g.run_callback(&mut l, &mut r, BLOCK);
+        for b in 0..settle_blocks {
+            let off = (b % callbacks) * BLOCK;
+            l.copy_from_slice(&sig_l[off..off + BLOCK]);
+            r.copy_from_slice(&sig_r[off..off + BLOCK]);
+            g.run_callback(&mut l, &mut r, BLOCK);
+        }
         assert!(
             g.out_l().iter().any(|&s| s != 0.0) || g.out_r().iter().any(|&s| s != 0.0),
             "pipeline remained silent after the swap storm drained"
