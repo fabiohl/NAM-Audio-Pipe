@@ -23,17 +23,21 @@ use pw::properties::properties;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Records whether the current thread is the capture-marked RT data thread.
+/// Records whether the playback callback runs off the capture-marked RT thread,
+/// and grants the playback RT role to a divergent thread.
 ///
-/// Called once per playback quantum: one TLS load plus (on divergence) one
-/// `Relaxed` atomic increment. No syscall, no lock, no allocation. The
-/// playback thread is intentionally not promoted to SCHED_FIFO here — that
-/// would require revisiting the single-producer invariant of the log ring.
+/// A divergent thread (anything but the capture RT thread) is counted on every
+/// quantum and, when no other live thread holds it, receives the playback role:
+/// its RT events and panics then use the playback seat (own ring, own deferred
+/// report) instead of the capture seat. The thread is still not promoted to
+/// SCHED_FIFO here. Steady-state cost: TLS reads and one `Relaxed` increment on
+/// divergence; the claim CAS runs only on a thread that lacks any role.
 #[inline]
 pub(crate) fn observe_playback_thread(stream_status: &super::StreamStatusFlags) {
     stream_status.note_playback_thread_divergence(
-        crate::standalone::rt_setup::rt_is_current_thread_marked(),
+        crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_capture(),
     );
+    let _ = crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread();
 }
 
 /// Handles playback stream state changes — feeds the backend state machine.
@@ -310,6 +314,9 @@ pub fn setup_playback_stream<'c>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::standalone::rt_setup::rt_log_mark::{
+        PLAYBACK_CLAIM_TEST_LOCK, rt_is_current_thread_playback,
+    };
     use crate::standalone::rt_setup::{rt_mark_current_thread, rt_unmark_current_thread};
     use std::sync::Arc;
 
@@ -336,6 +343,9 @@ mod tests {
 
     #[test]
     fn unmarked_playback_thread_counts_divergence() {
+        let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let status = Arc::new(super::super::StreamStatusFlags::new());
         let worker_status = Arc::clone(&status);
         let handle = std::thread::spawn(move || {
@@ -353,7 +363,35 @@ mod tests {
     }
 
     #[test]
+    fn divergent_playback_thread_takes_playback_role_and_keeps_counting() {
+        let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let status = Arc::new(super::super::StreamStatusFlags::new());
+        let worker_status = Arc::clone(&status);
+        let handle = std::thread::spawn(move || {
+            rt_unmark_current_thread();
+            for _ in 0..5 {
+                observe_playback_thread(&worker_status);
+            }
+            assert!(
+                rt_is_current_thread_playback(),
+                "the first divergent playback thread must hold the playback role"
+            );
+        });
+        handle.join().unwrap_or_else(|_| panic!("worker panicked"));
+        assert_eq!(
+            status.playback_thread_divergence.load(Ordering::Relaxed),
+            5,
+            "the playback role must not stop divergence telemetry"
+        );
+    }
+
+    #[test]
     fn playback_on_the_marked_rt_thread_is_not_divergent() {
+        let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let status = Arc::new(super::super::StreamStatusFlags::new());
         let worker_status = Arc::clone(&status);
         let handle = std::thread::spawn(move || {
@@ -361,6 +399,7 @@ mod tests {
             for _ in 0..5 {
                 observe_playback_thread(&worker_status);
             }
+            assert!(!rt_is_current_thread_playback());
             rt_unmark_current_thread();
         });
         handle.join().unwrap_or_else(|_| panic!("worker panicked"));

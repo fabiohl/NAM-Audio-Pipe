@@ -243,26 +243,7 @@ if [ -z "$LLVM_PROFDATA" ]; then
     fi
 fi
 
-find_llvm_tool() {
-    local tool="$1" candidate
-    for candidate in "$tool" "$tool"-22 "$tool"-21 "$tool"-20 "$tool"-19 "$tool"-18; do
-        if command -v "$candidate" >/dev/null 2>&1; then command -v "$candidate"; return 0; fi
-    done
-    for candidate in /usr/lib/llvm-*/bin/"$tool"; do
-        if [ -x "$candidate" ]; then echo "$candidate"; return 0; fi
-    done
-    return 1
-}
-LLVM_BOLT=$(find_llvm_tool llvm-bolt || true)
-PERF2BOLT=""
-MERGE_FDATA=""
-if [ -n "$LLVM_BOLT" ]; then
-    bolt_bin_dir=$(dirname "$LLVM_BOLT")
-    PERF2BOLT="$bolt_bin_dir/perf2bolt"
-    [ -x "$PERF2BOLT" ] || PERF2BOLT=$(find_llvm_tool perf2bolt || true)
-    MERGE_FDATA="$bolt_bin_dir/merge-fdata"
-    [ -x "$MERGE_FDATA" ] || MERGE_FDATA=$(find_llvm_tool merge-fdata || true)
-fi
+select_bolt_toolchain || true
 HAS_PERF=false
 if command -v perf >/dev/null 2>&1; then
     PARANOID=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)

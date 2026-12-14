@@ -124,20 +124,12 @@ if [ "$USE_PGO" = 1 ]; then
 fi
 
 LLVM_BOLT=""
+PERF2BOLT=""
 MERGE_FDATA=""
 HAS_PERF=0
 if [ "$USE_BOLT" = 1 ]; then
-    for candidate in /usr/lib/llvm-{22,21,20,19,18}/bin/llvm-bolt \
-        /usr/bin/llvm-bolt-{22,21} /usr/bin/llvm-bolt; do
-        [ -x "$candidate" ] && { LLVM_BOLT="$candidate"; break; }
-    done
-    if [ -n "$LLVM_BOLT" ]; then
-        PERF2BOLT="$(dirname "$LLVM_BOLT")/perf2bolt"
-        [ -x "$PERF2BOLT" ] || PERF2BOLT="perf2bolt"
-        MERGE_FDATA="$(dirname "$LLVM_BOLT")/merge-fdata"
-        [ -x "$MERGE_FDATA" ] || MERF=$(command -v merge-fdata 2>/dev/null || true)
-        [ -x "$MERGE_FDATA" ] || MERGE_FDATA="${MERF:-}"
-    else
+    select_bolt_toolchain || true
+    if [ -z "$LLVM_BOLT" ]; then
         gap llvm_bolt_unavailable; echo "  reason: llvm-bolt not found (comparing plain → PGO only)"
     fi
     if command -v perf >/dev/null 2>&1; then

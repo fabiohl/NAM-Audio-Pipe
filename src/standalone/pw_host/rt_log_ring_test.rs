@@ -10,7 +10,8 @@ use super::*;
 use crate::standalone::PW_LOG_REDIR_TEST_LOCK;
 use crate::standalone::pw_host::log_redirect::nam_pw_log;
 use crate::standalone::rt_setup::rt_log_mark::{
-    rt_is_current_thread_marked, rt_mark_current_thread, rt_unmark_current_thread,
+    PLAYBACK_CLAIM_TEST_LOCK, rt_is_current_thread_marked, rt_mark_current_thread,
+    rt_mark_playback_thread, rt_unmark_current_thread,
 };
 use pipewire::spa::sys::{SPA_LOG_LEVEL_DEBUG, SPA_LOG_LEVEL_INFO, SPA_LOG_LEVEL_WARN};
 use std::ffi::c_char;
@@ -418,4 +419,143 @@ fn marked_thread_offload_is_zero_alloc() {
     assert_eq!(allocs, 0, "allocations on the marked RT log path");
     assert_eq!(deallocs, 0, "deallocation on the marked RT log path");
     assert_eq!(reallocs, 0, "reallocations on the marked RT log path");
+}
+
+#[test]
+fn playback_and_capture_roles_use_separate_seats_and_both_drain() {
+    let _ring_lock = PW_LOG_REDIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _claim_lock = PLAYBACK_CLAIM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    install();
+    assert!(is_ring_routing_active());
+    assert!(
+        RT_PLAYBACK_PRODUCER.get().is_some(),
+        "the playback seat must be installed with its own drainer"
+    );
+    assert!(
+        !std::ptr::eq(
+            RT_PRODUCER.get().expect("capture seat"),
+            RT_PLAYBACK_PRODUCER.get().expect("playback seat")
+        ),
+        "playback and capture must never share one SPSC producer"
+    );
+
+    let baseline = drained_records_for_test();
+    let capture = std::thread::spawn(|| {
+        rt_mark_current_thread();
+        let queued = try_offload(
+            SPA_LOG_LEVEL_INFO,
+            std::ptr::null(),
+            c"rt_log_ring_test.rs".as_ptr(),
+            21,
+            "ROLE_SEAT_CAPTURE_EVENT",
+        );
+        rt_unmark_current_thread();
+        queued
+    });
+    let playback = std::thread::spawn(|| {
+        assert!(rt_mark_playback_thread());
+        let queued = try_offload(
+            SPA_LOG_LEVEL_INFO,
+            std::ptr::null(),
+            c"rt_log_ring_test.rs".as_ptr(),
+            22,
+            "ROLE_SEAT_PLAYBACK_EVENT",
+        );
+        rt_unmark_current_thread();
+        queued
+    });
+    assert!(capture.join().expect("capture thread"));
+    assert!(playback.join().expect("playback thread"));
+
+    let start = std::time::Instant::now();
+    while drained_records_for_test() < baseline + 2 {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "both role seats must drain within the bounded wait"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn playback_role_without_claim_keeps_synchronous_path() {
+    let _ring_lock = PW_LOG_REDIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _claim_lock = PLAYBACK_CLAIM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    install();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        assert!(rt_mark_playback_thread());
+        ready_tx.send(()).expect("ready");
+        done_rx.recv().expect("release");
+        rt_unmark_current_thread();
+    });
+    ready_rx.recv().expect("holder ready");
+    let refused = std::thread::spawn(|| {
+        let granted = rt_mark_playback_thread();
+        let queued = try_offload(
+            SPA_LOG_LEVEL_INFO,
+            std::ptr::null(),
+            c"rt_log_ring_test.rs".as_ptr(),
+            23,
+            "ROLE_REFUSED_EVENT",
+        );
+        (granted, queued)
+    });
+    assert_eq!(
+        refused.join().expect("refused thread"),
+        (false, false),
+        "a thread without the playback role must not reach the playback seat"
+    );
+    done_tx.send(()).expect("release holder");
+    holder.join().expect("holder");
+}
+
+#[test]
+fn discard_if_marked_without_seat_counts_and_returns_true() {
+    if std::env::var_os("NAM_PW_DISCARD_NO_SEAT_CHILD").is_some() {
+        discard_without_seat_child_body();
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("test binary path");
+    let status = std::process::Command::new(exe)
+        .args([
+            "discard_if_marked_without_seat_counts_and_returns_true",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("NAM_PW_DISCARD_NO_SEAT_CHILD", "1")
+        .status()
+        .expect("spawn isolated child test");
+    assert!(status.success(), "isolated no-seat child failed: {status}");
+}
+
+fn discard_without_seat_child_body() {
+    // Fresh process: ring mode off by default and no seats installed.
+    // Arming the mode without installing seats reproduces the production
+    // condition "marked thread whose role has no seat" deterministically.
+    arm_ring_mode_for_test();
+    reset_pw_log_dropped_for_test();
+
+    assert!(
+        !discard_if_marked_without_seat(),
+        "unmarked thread must keep the synchronous path"
+    );
+
+    rt_mark_current_thread();
+    assert!(
+        discard_if_marked_without_seat(),
+        "marked capture thread without a seat must be discarded and counted"
+    );
+    assert_eq!(pw_log_dropped(), 1, "exactly one discard must be counted");
+    rt_unmark_current_thread();
 }

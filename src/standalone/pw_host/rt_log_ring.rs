@@ -222,7 +222,9 @@ fn copy_bounded(dst: &mut [u8], src: &str) -> u16 {
 /// producer around.
 struct RtProducer(std::cell::UnsafeCell<rtrb::Producer<RtLogRecord>>);
 // SAFETY: rtrb's `push(&mut self)` requires a single writer by design; the
-// only writer is the marked RT data thread of the current host instance.
+// only writer is the thread holding the matching RT role (capture or playback,
+// see `rt_log_mark`). The playback role is claimed by at most one live thread,
+// so each seat keeps exactly one producer.
 // This exclusivity is structural and lifecycle-driven, not a runtime refusal
 // in `rt_log_mark` (arming is unconditional by design): a single arming
 // call-site (the first `process()` quantum), the mark dying with its thread,
@@ -247,8 +249,11 @@ impl RtProducer {
     }
 }
 
-/// Producer handle, published before the routing mode is enabled.
+/// Producer handle of the capture RT thread, published before the routing mode is enabled.
 static RT_PRODUCER: OnceLock<RtProducer> = OnceLock::new();
+
+/// Producer handle of the playback RT thread, with its own drainer and ring.
+static RT_PLAYBACK_PRODUCER: OnceLock<RtProducer> = OnceLock::new();
 
 /// Hot-path routing gate (`true` offloads the marked RT thread). Written
 /// only by the install/restore cold paths (`Release`); read per event by the
@@ -285,7 +290,7 @@ pub(crate) fn try_offload(
     if !crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_marked() {
         return false;
     }
-    let Some(producer) = RT_PRODUCER.get() else {
+    let Some(producer) = producer_for_current_thread() else {
         return false;
     };
     // Decode at capture time (this context), inside scoped borrows: same
@@ -339,7 +344,7 @@ pub(crate) unsafe fn try_offload_unformatted(
     if !crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_marked() {
         return false;
     }
-    let Some(producer) = RT_PRODUCER.get() else {
+    let Some(producer) = producer_for_current_thread() else {
         return false;
     };
     // SAFETY: the decode helpers' contracts are forwarded from this function's
@@ -359,6 +364,60 @@ pub(crate) unsafe fn try_offload_unformatted(
     }
 }
 
+/// Last-resort guard for a marked RT thread whose role has no installed
+/// seat (e.g. the playback drainer failed to spawn): discard the event and
+/// count it instead of falling into the synchronous `vsnprintf`/`log::*`
+/// path. Returns `true` when the event was discarded and counted. Zero
+/// allocation, no lock, no syscall.
+#[inline]
+pub(crate) fn discard_if_marked_without_seat() -> bool {
+    if !RING_MODE.load(Ordering::Acquire) {
+        return false;
+    }
+    if !crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_marked() {
+        return false;
+    }
+    if producer_for_current_thread().is_some() {
+        return false;
+    }
+    PW_LOG_DROPPED.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Selects the seat that belongs to the calling RT role. `None` when that
+/// role has no installed seat, which keeps the synchronous path.
+#[inline]
+fn producer_for_current_thread() -> Option<&'static RtProducer> {
+    if crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_playback() {
+        RT_PLAYBACK_PRODUCER.get()
+    } else {
+        RT_PRODUCER.get()
+    }
+}
+
+/// Spawns the playback drainer and publishes its seat. Fail closed: without a
+/// drainer the playback seat stays empty and the playback thread keeps the
+/// synchronous dispatch.
+fn spawn_playback_drainer() {
+    let (producer, consumer) = rtrb::RingBuffer::<RtLogRecord>::new(RT_RING_CAPACITY);
+    match std::thread::Builder::new()
+        .name("nam-pw-log-drain-playback".to_owned())
+        .spawn(move || drain_loop(consumer))
+    {
+        Ok(_) => {
+            if RT_PLAYBACK_PRODUCER
+                .set(RtProducer(std::cell::UnsafeCell::new(producer)))
+                .is_err()
+            {
+                log::error!("[PW log] playback ring producer already set — synchronous path kept");
+            }
+        }
+        Err(error) => log::error!(
+            "[PW log] playback ring drainer failed to spawn ({error}) — playback keeps the synchronous path"
+        ),
+    }
+}
+
 /// Pushes the record or — with a full ring — discards it and counts the
 /// loss. Either way the marked RT thread stays lock-free, allocation-free
 /// and syscall-free.
@@ -368,6 +427,14 @@ fn push_or_count(producer: &RtProducer, record: RtLogRecord) {
         // RT deadline first: discard + count, never fall back.
         PW_LOG_DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// Test-only: enable ring routing without installing seats, so a marked
+/// thread deterministically exercises the no-seat discard path in a fresh
+/// subprocess.
+#[cfg(test)]
+pub(crate) fn arm_ring_mode_for_test() {
+    RING_MODE.store(true, Ordering::Release);
 }
 
 /// Test-only reset of the cumulative drop counter (exactness assertions).
@@ -459,6 +526,7 @@ pub fn install() {
         log::error!("[PW log] ring producer already set — synchronous path kept");
         return;
     }
+    spawn_playback_drainer();
     // Ordering: the producer is published under `OnceLock`'s Release fence
     // before the routing mode is enabled, so the first hot consult that
     // observes `RING_MODE == true` also observes the producer.

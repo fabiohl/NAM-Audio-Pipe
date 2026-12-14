@@ -150,6 +150,7 @@ Each unit test verifies strict architectural invariants directly within the rele
   - On panic, latches the fatal atomic flag `RT_STATUS_PANIC_CAPTURED` (bit 31) and immediately mutes audio.
   - Subsequent callback invocations exit instantly, preventing repetitive panic loops while awaiting graceful teardown.
   - A wrapper hook defers the diagnostic bundle and crash-file write when the panic is on the marked RT thread: only the payload is copied to a pre-allocated slot, and the control loop flushes it off-RT after observing the latch.
+  - The playback callback has its own RT role (`rt_log_mark::rt_mark_playback_thread`) when it runs off the capture RT thread. At most one live thread holds that role; it owns a separate log ring and drainer, so each SPSC producer keeps a single writer. A refused thread keeps the synchronous log path and is counted as divergent.
   - Release profile inherits `panic = "unwind"`, ensuring unwinding containment remains functional in shipped production artifacts.
 
 #### Lock-Free SPSC Resource Swaps & Rebuild Handlers
@@ -242,7 +243,7 @@ Class A script. Budget: 110 lines. It runs the following steps in order and abor
 
 1. **Formatting (`fmt`):** `cargo fmt --all` is applied during local development; with `CI=true` it verifies via `-- --check`.
 2. **Compilation matrix (`check`):** `cargo check --locked` for all-targets/all-features, lib/no-default-features, and all-targets/no-default-features.
-3. **Strict Clippy (`clippy`):** The same compilation matrix with `-- -D warnings`.
+3. **Strict Clippy (`clippy`):** The same compilation matrix with `-- -D warnings`, plus a native default-feature pass (`cargo clippy --locked --all-targets -- -D warnings`) that does not enable `testing`, so the `unwrap_used`/`expect_used` lints stay active as in production.
 4. **Documentation (`doc`):** `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` must build with zero warnings.
 5. **SPDX headers (`spdx`):** Every tracked `.rs`, `.sh`, `.py`, `build.rs`, and `Cargo.toml` must carry `GPL-3.0-or-later` or `MIT`.
 6. **Text policies (`policies`):** Verifies documented `#[allow(clippy::...)]` suppressions and enforces centralized `log::set_max_level`.
@@ -272,7 +273,7 @@ Class B script, operator-only. It records every phase result instead of aborting
 | **`phase5`**       | `concurrency`    | `tests/rt_metrics.rs` (`concurrent`; 16 threads racing swap requests, stream transitions, and SPSC rings without deadlocks).                                                                                                                                                                                                                                         | 900 s           | `target/logs/long-concurrency.log`    |
 | **`phase6`**       | `endurance`      | `tests/endurance.rs` (real timeline at 48 kHz/64 frames, `NAM_ENDURANCE_SECONDS`; fail-closed validation windows, zero major faults, and `MAX_COMPACTION_MINOR_FAULTS` = 64 under `mlockall` + `compact_unevictable_allowed=1`).                                                                                                                                     | 1800 s          | `target/logs/long-endurance.log`      |
 | **`phase7`**       | `pw-resilience`  | `tests/pw_integration.rs` against a private daemon; asserts reconnection and exhaustion handling.                                                                                                                                                                                                                                                                    | 900 s           | `target/logs/long-pw-resilience.log`  |
-| **`phase8`**       | `pw-live`        | Live daemon + `pw-play` + `io_uring` capability probe, then `tests/pw_integration.rs` and `tests/service_resilience.rs` (`SIGTERM`/double-signal acceptances).                                                                                                                                                                                                       | 900 s           | `target/logs/long-pw-live.log`        |
+| **`phase8`**       | `pw-live`        | Suspended host-daemon tests (D10): `pw-live` runs **only** `tests/pw_integration.rs::test_pipewire_contract_validator` (private daemon); the host-daemon tests (`pw_integration` smoke, follower ordering, non-silent output, `SIGTERM`/double-signal acceptances) are skipped by explicit `--skip` and guarded to panic with `suspenso por D10 (S6-06)` if invoked manually. The phase records GAP `pw_live_host_daemon_suspended`.                                                                                                                                                                                                       | 900 s           | `target/logs/long-pw-live.log`        |
 | **`phase9`**       | `recording`      | `io_uring_probe` and live PipeWire capability gates, then `tests/recording.rs`, `tests/recording_fault_injection.rs`, and `tests/cabinet_stereo_ir_mono_amp_test.rs` (`--ignored`). | 1200 s | `target/logs/long-recording.log` |
 | **`phase10`**      | `offline-parity` | `tests/pipe_offline_parity.rs` plus `--diagnose` on the canonical artifact when `--artifact` is used. Compares against f64 oracle and NAMCore C++ oracle (`NAM_CORE_RENDER_BIN`).                                                                                                                                                                                    | 900 s           | `target/logs/long-offline-parity.log` |
 
@@ -282,17 +283,23 @@ Every phase writes `target/logs/long-<name>.log`. Each run appends its structure
 
 #### 3.3.0 PipeWire Contract Validator (`pw-live`)
 
-`tests/pw_integration.rs::test_pipewire_contract_validator` (`#[ignore = "long: ..."]`, phase `pw-live`) validates the NAM-Audio-Pipe graph contract end to end against a private, isolated PipeWire daemon (no session manager, no system daemon):
+**Suspensão D10 (S6-06).** Todos os testes que se conectam ao daemon PipeWire do host (`pw_integration::test_pipewire_integration`, `test_pipewire_follower_chain_ordering`, `test_pipewire_non_silent_output_and_gate_silence_transition` e os três testes de `tests/service_resilience.rs`) estão suspensos: `tests-long.sh pw-live` os omite via `--skip` explícito e cada um aborta com `panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)")` como primeira instrução. Eles permanecem `#[ignore]`d e nunca rodam por acidente; a execução manual deles permanece proibida até a migração para `PrivatePipewire`. A fase registra a GAP `pw_live_host_daemon_suspended`.
+
+`tests/pw_integration.rs::test_pipewire_contract_validator` (`#[ignore = "long: ..."]`, phase `pw-live`) validates the NAM-Audio-Pipe graph contract end to end against a private, isolated PipeWire daemon (no session manager, no system daemon). The validator never connects to, reads mutations into, or falls back to the live session daemon: when a private daemon cannot start it records a GAP.
+
+Node identity: each node is matched by `node.name` **and** by its owning client PID. Ownership resolves `node → client.id → Client.application.process.id`, because the playback stream does not carry its own `application.process.id` in the private graph. Zero or several matches are an error (ambiguity is rejected); identity is revalidated immediately before the `Props` mutation. Teardown checks only nodes owned by the host PID it spawned.
 
 | Check | Observable (via `pw-dump` / `pw-cli`) | Result tag |
 |:----- |:------------------------------------- |:---------- |
 | Volume isolation | `channelmix.lock-volumes == true`, `state.restore-props == false`, `state.default-volume == 1.0` on `NAM-Audio-Pipe-input` and `NAM-Audio-Pipe-playback` | test assertion |
 | SPA format (advertised) | `EnumFormat`: `F32P`, 2 channels, positions `FL,FR` | test assertion |
-| SPA format (negotiated) | `Format`: `F32P`, 2 channels, `FL,FR`, positive rate | `spa_format_negotiated` (`GAP:format_unnegotiated_private_graph` when the private graph has no linked ports) |
+| SPA format (negotiated) | `Format` of **each** node, when present: `F32P`, 2 channels, `FL,FR`, positive rate. A present but invalid format fails; a missing one is GAP naming the node(s) | `spa_format_negotiated` = `PASS` only when both nodes are valid; otherwise `GAP:format_unnegotiated_node=<input\|playback\|input,playback>`. The aggregate `pipewire_contract_validator` is never `PASS` while this is GAP |
 | `props_guard` restoration | `pw-cli s <input> Props '{ volume: 0.25, mute: true }'` is logged by the guard, then `Props[0]` returns to `volume=1.0`, `mute=false` | `props_guard_restore` |
-| Teardown | after `SIGTERM` the host exits 0 and no `NAM-Audio-Pipe*` node remains in `pw-dump` | `pipewire_teardown` |
+| Teardown | after `SIGTERM` the host exits 0 and no `NAM-Audio-Pipe*` node owned by its PID remains in `pw-dump`; an unreadable graph counts as not proven | `pipewire_teardown` |
 
-Missing `pipewire`, `pw-dump` or `pw-cli` produce typed GAPs (`GAP:pipewire_binary_missing`, `GAP:pw_tools_unavailable`) instead of a false pass. Run it with `cargo test --locked --test pw_integration test_pipewire_contract_validator -- --ignored --nocapture`.
+Missing `pipewire`, `pw-dump` or `pw-cli` produce typed GAPs (`GAP:pipewire_binary_missing`, `GAP:pw_tools_unavailable`) instead of a false pass. Without a session manager the private graph has no linked ports, so the negotiated-format GAP is the expected result there. Run it with `cargo test --locked --features testing --release --test pw_integration test_pipewire_contract_validator -- --ignored --nocapture --test-threads=1`.
+
+Pending operator acceptance (not executed by the AI): two host instances on the **same** private daemon, with IDs/volume/mute recorded before the run, confirming the non-target instance is untouched, including on error and timeout.
 
 #### 3.3.1 Hosted CI and Manual Long Workflow (GitHub Actions)
 
@@ -342,6 +349,7 @@ Rules for the Pipe cells:
   and therefore fails strict mode; it is never silently skipped.
 - `utils/tests-long.sh --artifact` binds the receipt to the binary SHA-256.
   A PASS without the SHA, or from a skipped phase, is not a PASS.
+  The SHA is **provenance**, not execution: attaching it to a receipt does not prove that `target/dist/nam-audio-pipe` was run or measured. `rt-deadline` measures the `tests/rt_metrics.rs` harness over the production stages, so under `--artifact` that phase always records the typed GAP `rt_deadline_binary_not_executed` in addition to its own result. Binary-level deadline evidence stays GAP until a separate flow runs the preserved binary, checks its SHA before and after, and reports the workload. `offline-parity` runs `--diagnose` on the artifact as a functional smoke only, not as a deadline measurement.
 - Plugin and Pipe gates are **not** interchangeable: this side uses worst
   callback < 85% of the period and p99.99 jitter <= 75%; the plugin uses
   p99 < 85% of the period. A single generic threshold is forbidden.
@@ -442,6 +450,8 @@ cargo bench --locked --features testing --bench rt_gate -- --test
 ```
 
 The expected group prefixes are pinned 1:1 in `benches/rt_gate.manifest`. Local regression tracking against a versioned hardware-class contract (`docs/perf-contract_<hardware_class>.json`, tolerance $\max(\text{base} \times 1.1, \text{base} + 0.05\text{ µs})$ across all 13 `MICRO_BATCH = 64` targets) is executed via `utils/perf-contract.sh --check` / `--save` (`pipe_perf_gate contract`).
+
+Provenance of the committed `docs/perf-contract_x86_zen3_laptop.json`: it records `git_commit` `2a14ed9…` with `git_dirty: true`, so it was captured from a tree with uncommitted changes. The commit alone does not reconstruct the measured sources. The file is kept byte-for-byte and is read as a historical record, not as a reproducible reference. New captures for `--save` must come from a clean tree (`git status --porcelain` empty) with a verifiable commit. `perf-contract.sh --save` refuses a dirty tree (`pipe_perf_gate contract --save` exits `2` with `REFUSED git_dirty=true` and writes nothing); this rule was decided by the product owner on 2026-12-13. The committed historical contract is unchanged and remains readable.
 
 **GitHub CI vs. notebook separation:** `long.yml` runs exactly the
 `-- --test` smoke above as a dedicated `Benchmark smoke (functional, non-RT)`

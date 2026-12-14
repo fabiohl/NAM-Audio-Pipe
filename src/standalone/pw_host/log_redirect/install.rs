@@ -57,6 +57,9 @@ unsafe fn format_and_dispatch_variadic(
     if unsafe { rt_log_ring::try_offload_unformatted(level, topic, file, line, fmt) } {
         return;
     }
+    if rt_log_ring::discard_if_marked_without_seat() {
+        return;
+    }
     if fmt.is_null() {
         return;
     }
@@ -97,6 +100,9 @@ unsafe fn format_and_dispatch_va_tag(
     // SAFETY: `fmt` is null or a valid NUL-terminated format string supplied by
     // the SPA caller for the duration of this call.
     if unsafe { rt_log_ring::try_offload_unformatted(level, topic, file, line, fmt) } {
+        return;
+    }
+    if rt_log_ring::discard_if_marked_without_seat() {
         return;
     }
     if fmt.is_null() {

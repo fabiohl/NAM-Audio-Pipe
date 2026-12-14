@@ -256,7 +256,10 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
 
 fn run_save(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
     if env_probe.git_dirty {
-        eprintln!("CONTRACT: WARN git_dirty=true while saving performance contract");
+        eprintln!(
+            "CONTRACT: REFUSED git_dirty=true; commit or stash the tree before --save (no contract written)"
+        );
+        return 2;
     }
     if env_probe.frequency_governor != "performance" {
         eprintln!(

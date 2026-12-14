@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # utils/_lib.sh — execução, logs e carrier tipado de NAM-Audio-Pipe (fases, gates, RESULT). Classe D (biblioteca). Sem cor, sem cópia pinada.
 # Uso: chamar lib_init após o parsing de help; concluir com trap_fail + finish.
-# Orçamento: 160          # wc -l + 10: lib_init com marcador RUN: e fecho de help/uso inválido via finish sem carrier (D4)
+# Orçamento: 185          # wc -l + 10: lib_init com marcador RUN: e fecho de help/uso inválido via finish sem carrier (D4); seleção única de ferramentas BOLT (T17)
 LOG_DIR=target/logs
 NAM_RUN_ID="${NAM_RUN_ID:-}"
 PROJECT_DIR="$PWD"
@@ -143,4 +143,33 @@ finish() {
     fi
     printf '%s\n' "$line"
     [ "$s" != FAIL ] && [ "$e" -eq 0 ]
+}
+
+bolt_toolchain_candidates() {
+  local d n
+  shopt -s nullglob
+  for d in /usr/lib/llvm-*/bin; do
+    n=${d#/usr/lib/llvm-}; n=${n%/bin}
+    [[ $n =~ ^[0-9]+$ ]] && printf '%s\t%s\t%s\n' "$n" "$d" ""
+  done
+  for d in /usr/bin/llvm-bolt-*; do
+    n=${d##*/llvm-bolt-}
+    [[ $n =~ ^[0-9]+$ ]] && printf '%s\t%s\t%s\n' "$n" /usr/bin "-$n"
+  done
+  shopt -u nullglob
+  printf '0\t/usr/bin\t\n'
+  if command -v llvm-bolt >/dev/null 2>&1; then printf '0\t%s\t\n' "$(dirname "$(command -v llvm-bolt)")"; fi
+}
+
+select_bolt_toolchain() {
+  local ver dir suffix
+  LLVM_BOLT=""; PERF2BOLT=""; MERGE_FDATA=""
+  while IFS=$'\t' read -r ver dir suffix; do
+    [ -x "$dir/llvm-bolt$suffix" ] || continue
+    LLVM_BOLT="$dir/llvm-bolt$suffix"
+    [ -x "$dir/perf2bolt$suffix" ] && PERF2BOLT="$dir/perf2bolt$suffix"
+    [ -x "$dir/merge-fdata$suffix" ] && MERGE_FDATA="$dir/merge-fdata$suffix"
+    return 0
+  done < <(bolt_toolchain_candidates | sort -t$'\t' -k1,1nr -k2,2)
+  return 1
 }

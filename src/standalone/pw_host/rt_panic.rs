@@ -242,6 +242,31 @@ mod tests {
     }
 
     #[test]
+    fn playback_role_panic_is_deferred_like_capture() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        reset();
+        let _claim_guard = crate::standalone::rt_setup::rt_log_mark::PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let worker = std::thread::spawn(|| {
+            assert!(crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread());
+            let mut heavy_calls = 0u32;
+            route_panic(rt_is_current_thread_marked(), "playback boom", &mut || {
+                heavy_calls += 1
+            });
+            heavy_calls
+        });
+        assert_eq!(
+            worker.join().expect("playback worker"),
+            0,
+            "the playback RT thread must defer the heavy hook like the capture thread"
+        );
+        assert!(deferred_panic_pending());
+        let text = take_deferred_panic_text().expect("deferred payload must be present");
+        assert!(text.contains("playback boom"));
+    }
+
+    #[test]
     fn off_rt_panic_keeps_the_engine_hook_path() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();

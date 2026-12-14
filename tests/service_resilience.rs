@@ -399,9 +399,12 @@ fn assert_valid_finalized_wav(path: &std::path::Path, expect_silence: bool) {
 ///
 /// Requires a running PipeWire daemon, `pw-play` and `io_uring`. Runs in
 /// PHASE8 of `utils/tests-long.sh`.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon + pw-play + io_uring; runs in tests-long PHASE8"]
 fn sigterm_subprocess_finalizes_wav_gracefully() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     assert!(
         common::probe_pipewire_daemon(),
         "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"
@@ -470,9 +473,12 @@ fn sigterm_subprocess_finalizes_wav_gracefully() {
 /// Spawns `nam-audio-pipe --record --gate off` under live PipeWire, drives the
 /// capture sink, sends `SIGTERM` via `libc::kill`, and proves graceful exit 0
 /// and full WAV finalization with silence preserved.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon + pw-play + io_uring; runs in tests-long PHASE8"]
 fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     assert!(
         common::probe_pipewire_daemon(),
         "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"
@@ -551,9 +557,12 @@ fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
 ///
 /// Requires a running PipeWire daemon (to bring the host up). Runs in PHASE8
 /// of `utils/tests-long.sh`.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon; runs in tests-long PHASE8"]
 fn double_signal_burst_within_grace_window_stays_graceful() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     assert!(
         common::probe_pipewire_daemon(),
         "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"

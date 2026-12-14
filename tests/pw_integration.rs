@@ -405,9 +405,12 @@ impl Drop for RtThreadCalibrateGuard {
 
 /// Tests the basic initialization and communication of the PipeWire pipeline across
 /// multiple buffer sizes (64, 128, 256), asserting zero starvation and emitting E2E_METRICS.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon (session or system); run by utils/tests-long.sh PHASE8"]
 fn test_pipewire_integration() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     // Fail-closed divergence check — never a silent skip here (the
     // script probe already gated on the daemon).
     assert_daemon_probe_consistent();
@@ -961,9 +964,12 @@ fn test_pipewire_fail_fast_stream_error_terminates_within_sla() {
 /// Reproduces a follower -> capture -> playback chain on the running PipeWire
 /// daemon (`pw-play` -> `pw-loopback` follower -> `NAM-Audio-Pipe-input` ->
 /// `NAM-Audio-Pipe-playback`) and measures steady-state and idle-input metrics.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon + pw-play; follower ordering repro"]
 fn test_pipewire_follower_chain_ordering() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     assert_daemon_probe_consistent();
     assert!(
         common::pw_play_available(),
@@ -1418,9 +1424,12 @@ fn spawn_pw_f32p_recorder(
 /// `Playback callback fired ahead of the capture quantum` (`DEF-REG-01`) warnings.
 ///
 /// Uses a dedicated `pw-loopback` silent virtual sink so nothing reaches hardware speakers.
+// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
+#[expect(unreachable_code)]
 #[test]
 #[ignore = "requires a running PipeWire daemon + pw-play + pw-record + pw-loopback"]
 fn test_pipewire_non_silent_output_and_gate_silence_transition() {
+    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
     assert_daemon_probe_consistent();
     assert!(
         common::pw_play_available(),
@@ -1675,15 +1684,63 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
     );
 }
 
-/// Looks up a PipeWire node object by `node.name` in a `pw-dump` JSON array.
-fn pw_node_by_name<'a>(dump: &'a serde_json::Value, name: &str) -> Option<&'a serde_json::Value> {
-    dump.as_array()?.iter().find(|item| {
-        item.get("type").and_then(serde_json::Value::as_str) == Some("PipeWire:Interface:Node")
-            && item
-                .pointer("/info/props/node.name")
-                .and_then(serde_json::Value::as_str)
-                == Some(name)
-    })
+fn pw_is_node(item: &serde_json::Value) -> bool {
+    item.get("type").and_then(serde_json::Value::as_str) == Some("PipeWire:Interface:Node")
+}
+
+fn pw_node_name(node: &serde_json::Value) -> Option<&str> {
+    node.pointer("/info/props/node.name")
+        .and_then(serde_json::Value::as_str)
+}
+
+fn pw_prop_u64(value: Option<&serde_json::Value>) -> Option<u64> {
+    match value? {
+        serde_json::Value::Number(n) => n.as_u64(),
+        serde_json::Value::String(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// PID of the client that owns the node. Every stream of one host process shares the
+/// PipeWire client, and only the client object carries `application.process.id`
+/// for playback streams, so ownership resolves node -> `client.id` -> client PID.
+fn pw_node_owner_pid(dump: &serde_json::Value, node: &serde_json::Value) -> Option<u32> {
+    let client_id = pw_prop_u64(node.pointer("/info/props/client.id"))?;
+    let client = dump.as_array()?.iter().find(|item| {
+        item.get("type").and_then(serde_json::Value::as_str) == Some("PipeWire:Interface:Client")
+            && item.get("id").and_then(serde_json::Value::as_u64) == Some(client_id)
+    })?;
+    u32::try_from(pw_prop_u64(
+        client.pointer("/info/props/application.process.id"),
+    )?)
+    .ok()
+}
+
+/// Returns the single node named `name` created by `owner_pid`. Zero or several matches
+/// are errors: a node is never selected by name alone.
+fn pw_owned_node<'a>(
+    dump: &'a serde_json::Value,
+    name: &str,
+    owner_pid: u32,
+) -> Result<&'a serde_json::Value, String> {
+    let owned: Vec<&serde_json::Value> = dump
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            pw_is_node(item)
+                && pw_node_name(item) == Some(name)
+                && pw_node_owner_pid(dump, item) == Some(owner_pid)
+        })
+        .collect();
+    match owned.as_slice() {
+        [node] => Ok(*node),
+        [] => Err(format!("no node '{name}' owned by pid {owner_pid}")),
+        many => Err(format!(
+            "{} nodes '{name}' owned by pid {owner_pid}: ambiguous",
+            many.len()
+        )),
+    }
 }
 
 /// Runs `pw-dump` against the private daemon and parses the object graph.
@@ -1747,16 +1804,19 @@ fn assert_f32p_stereo(label: &str, format: &serde_json::Value) {
 }
 
 /// PipeWire Contract Validator (`pw-live`): end-to-end check of the NAM-Audio-Pipe
-/// graph contract against a private, isolated PipeWire daemon.
+/// graph contract against a private, isolated PipeWire daemon. The live session
+/// daemon is never contacted: when no private daemon can start, the validator is a GAP.
 ///
 /// 1. Stream properties lock volumes and disable session-manager restoration on
 ///    both `NAM-Audio-Pipe-input` and `NAM-Audio-Pipe-playback`.
-/// 2. The advertised SPA format is planar stereo `F32P` FL,FR; the negotiated
-///    format is validated when the graph negotiates. Without a session manager the
-///    private graph exposes no ports, so negotiation is reported as a typed GAP.
+/// 2. The advertised SPA format is planar stereo `F32P` FL,FR; each node's negotiated
+///    format is validated when present, and a node without one is a GAP.
 /// 3. An external `Props` mutation (`volume=0.25`, `mute=true`) is detected by the
 ///    `props_guard` and restored to unity unmuted gain.
-/// 4. `SIGTERM` terminates the host cleanly and leaves no NAM node in the graph.
+/// 4. `SIGTERM` terminates the host cleanly and leaves no node created by the host.
+///
+/// Nodes are identified by name and by the host PID (`application.process.id`);
+/// ambiguity is an error, and identity is revalidated before any mutation.
 #[test]
 #[ignore = "long: pipewire contract validator (props_guard, SPA format, teardown)"]
 fn test_pipewire_contract_validator() {
@@ -1809,11 +1869,31 @@ fn test_pipewire_contract_validator() {
         "host capture sink never registered in the private graph"
     );
 
-    let dump = pw_dump_json(&pw).expect("pw-dump must return the private graph");
-    let input = pw_node_by_name(&dump, "NAM-Audio-Pipe-input").expect("capture sink node");
-    let playback = pw_node_by_name(&dump, "NAM-Audio-Pipe-playback").expect("playback node");
+    const NODE_INPUT: &str = "NAM-Audio-Pipe-input";
+    const NODE_PLAYBACK: &str = "NAM-Audio-Pipe-playback";
+    let has_format = |d: &serde_json::Value, name: &str| {
+        pw_owned_node(d, name, child_pid).is_ok_and(|node| {
+            node.pointer("/info/params/Format/0")
+                .is_some_and(|f| f.is_object())
+        })
+    };
+    let format_deadline = Instant::now() + Duration::from_secs(3);
+    let dump = loop {
+        let d = pw_dump_json(&pw).expect("pw-dump must return the PipeWire graph");
+        if (has_format(&d, NODE_INPUT) && has_format(&d, NODE_PLAYBACK))
+            || Instant::now() >= format_deadline
+        {
+            break d;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let input = pw_owned_node(&dump, NODE_INPUT, child_pid)
+        .unwrap_or_else(|e| panic!("capture sink node: {e}"));
+    let playback = pw_owned_node(&dump, NODE_PLAYBACK, child_pid)
+        .unwrap_or_else(|e| panic!("playback node: {e}"));
 
-    let mut negotiated_formats = 0usize;
+    let mut negotiated: Vec<&str> = Vec::new();
+    let mut unnegotiated: Vec<&str> = Vec::new();
     for (label, node) in [("input", input), ("playback", playback)] {
         assert!(
             json_is_bool(node.pointer("/info/props/channelmix.lock-volumes"), true),
@@ -1834,24 +1914,33 @@ fn test_pipewire_contract_validator() {
             .unwrap_or_else(|| panic!("{label}: EnumFormat must advertise the stereo contract"));
         assert_f32p_stereo(label, advertised);
 
-        if let Some(format) = node
+        match node
             .pointer("/info/params/Format/0")
             .filter(|f| f.is_object())
         {
-            assert_f32p_stereo(label, format);
-            assert!(
-                json_as_f64(format.get("rate")).is_some_and(|r| r > 0.0),
-                "{label}: negotiated sample rate must be positive"
-            );
-            negotiated_formats += 1;
+            Some(format) => {
+                assert_f32p_stereo(label, format);
+                assert!(
+                    json_as_f64(format.get("rate")).is_some_and(|r| r > 0.0),
+                    "{label}: negotiated sample rate must be positive"
+                );
+                negotiated.push(label);
+            }
+            None => unnegotiated.push(label),
         }
     }
-    if negotiated_formats == 0 {
-        println!(
-            "TEST_RESULT[spa_format_negotiated]=GAP:format_unnegotiated_private_graph (no session manager; ports unlinked)"
-        );
-    } else {
+    if unnegotiated.is_empty() {
         println!("TEST_RESULT[spa_format_negotiated]=PASS");
+    } else {
+        let negotiated_list = if negotiated.is_empty() {
+            "none".to_string()
+        } else {
+            negotiated.join(",")
+        };
+        println!(
+            "TEST_RESULT[spa_format_negotiated]=GAP:format_unnegotiated_node={} negotiated={negotiated_list} (no session manager; ports unlinked in the private graph)",
+            unnegotiated.join(",")
+        );
     }
 
     let input_id = input
@@ -1863,6 +1952,16 @@ fn test_pipewire_contract_validator() {
             |p| is_unity(json_as_f64(p.get("volume"))) && json_is_bool(p.get("mute"), false)
         ),
         "baseline Props must be unity unmuted before the external mutation"
+    );
+    let revalidated = pw_dump_json(&pw).and_then(|d| {
+        pw_owned_node(&d, NODE_INPUT, child_pid)
+            .ok()
+            .and_then(|n| n.get("id").and_then(serde_json::Value::as_u64))
+    });
+    assert_eq!(
+        revalidated,
+        Some(input_id),
+        "input node identity changed before the external mutation"
     );
 
     let mut set = std::process::Command::new("pw-cli");
@@ -1899,7 +1998,8 @@ fn test_pipewire_contract_validator() {
     let restore_deadline = Instant::now() + Duration::from_secs(5);
     let restored = loop {
         let state = pw_dump_json(&pw).and_then(|d| {
-            pw_node_by_name(&d, "NAM-Audio-Pipe-input")
+            pw_owned_node(&d, NODE_INPUT, child_pid)
+                .ok()
                 .and_then(node_props_zero)
                 .map(|p| {
                     is_unity(json_as_f64(p.get("volume"))) && json_is_bool(p.get("mute"), false)
@@ -1946,15 +2046,17 @@ fn test_pipewire_contract_validator() {
 
     let teardown_deadline = Instant::now() + Duration::from_secs(5);
     let orphan_free = loop {
-        let residual = pw_dump_json(&pw).is_some_and(|d| {
-            d.as_array().is_some_and(|items| {
+        // Fail closed: a graph that cannot be read does not prove teardown.
+        let residual = match pw_dump_json(&pw) {
+            None => true,
+            Some(d) => d.as_array().is_some_and(|items| {
                 items.iter().any(|item| {
-                    item.pointer("/info/props/node.name")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|n| n.starts_with("NAM-Audio-Pipe"))
+                    pw_is_node(item)
+                        && pw_node_name(item).is_some_and(|n| n.starts_with("NAM-Audio-Pipe"))
+                        && pw_node_owner_pid(&d, item) == Some(child_pid)
                 })
-            })
-        });
+            }),
+        };
         if !residual {
             break true;
         }
@@ -1965,8 +2067,15 @@ fn test_pipewire_contract_validator() {
     };
     assert!(
         orphan_free,
-        "NAM-Audio-Pipe nodes remained in the graph after SIGTERM"
+        "NAM-Audio-Pipe nodes owned by pid {child_pid} remained in the graph after SIGTERM"
     );
     println!("TEST_RESULT[pipewire_teardown]=PASS");
-    println!("TEST_RESULT[pipewire_contract_validator]=PASS");
+    if unnegotiated.is_empty() {
+        println!("TEST_RESULT[pipewire_contract_validator]=PASS");
+    } else {
+        println!(
+            "TEST_RESULT[pipewire_contract_validator]=GAP:format_unnegotiated_node={}",
+            unnegotiated.join(",")
+        );
+    }
 }

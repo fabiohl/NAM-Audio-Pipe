@@ -27,6 +27,7 @@ run_step check phase_check
 
 phase_clippy() {
   cargo clippy --locked --all-targets --all-features -- -D warnings
+  cargo clippy --locked --all-targets -- -D warnings
   cargo clippy --locked --lib --no-default-features -- -D warnings
   cargo clippy --locked --all-targets --no-default-features -- -D warnings
 }

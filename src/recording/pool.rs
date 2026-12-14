@@ -554,9 +554,14 @@ impl<const N: usize> PoolConsumer<N> {
 
     /// Pops the next descriptor and returns read access to its slot.
     ///
-    /// A [`control barrier`](CONTROL_BARRIER_SLOT) descriptor yields an
-    /// [`InFlightBlock`] whose [`is_barrier`](InFlightBlock::is_barrier) is
-    /// `true` and whose [`block`](InFlightBlock::block) must not be accessed.
+    /// Each popped item is one of three kinds, and the consumer must branch in this
+    /// order: [`is_barrier`](InFlightBlock::is_barrier) (apply the pending control
+    /// message), then [`is_silence`](InFlightBlock::is_silence) (write exactly
+    /// [`silence_frames`](InFlightBlock::silence_frames) zero frames), and only then
+    /// audio through [`block`](InFlightBlock::block). Control kinds carry no audio block;
+    /// [`is_control`](InFlightBlock::is_control) is `true` for both, so it cannot decide
+    /// what to write. Every popped item must be released exactly once. Popping a silence
+    /// marker decrements the producer's in-flight silence-marker count.
     #[inline]
     pub fn try_pop(&mut self) -> Option<InFlightBlock<'_, N>> {
         let desc = self.work.pop().ok()?;
@@ -616,7 +621,9 @@ impl<const N: usize> InFlightBlock<'_, N> {
 
     /// `true` for an [intentional-silence marker](SILENCE_MARKER_SLOT) — an
     /// ordering-correct marker carrying a suppressed-frame count and no audio
-    /// block. The I/O thread must write that many zero frames.
+    /// block. The I/O thread must write that many zero frames (see
+    /// [`silence_frames`](Self::silence_frames)); skipping it loses the duration.
+    /// [`block`](Self::block) is unavailable for this kind.
     #[inline]
     pub fn is_silence(&self) -> bool {
         self.desc.slot == SILENCE_MARKER_SLOT
@@ -664,8 +671,9 @@ impl<const N: usize> InFlightBlock<'_, N> {
     ///
     /// # Panics
     ///
-    /// Panics on a [control barrier](CONTROL_BARRIER_SLOT) — barriers carry no
-    /// audio block; check [`is_barrier`](Self::is_barrier) first.
+    /// Panics on a [control barrier](CONTROL_BARRIER_SLOT) or a silence marker — neither
+    /// carries an audio block; check [`is_control`](Self::is_control) first and handle
+    /// [`is_barrier`](Self::is_barrier) and [`is_silence`](Self::is_silence) separately.
     #[inline]
     pub fn block(&self) -> &AlignedBlock<MAX_BLOCK_SIZE> {
         match self.block {
@@ -681,11 +689,14 @@ impl<const N: usize> InFlightBlock<'_, N> {
         self.desc
     }
 
-    /// Returns the slot index to the free-list ring (infallible by
-    /// construction, as with [`AcquiredSlot::publish`]).
+    /// Returns the slot index to the free-list ring.
     ///
-    /// For a [control barrier](CONTROL_BARRIER_SLOT) this is a no-op — the
-    /// barrier holds no slot to recycle.
+    /// For a control marker ([barrier](CONTROL_BARRIER_SLOT) or
+    /// [silence](SILENCE_MARKER_SLOT)) this is a no-op that returns `true`: the marker holds
+    /// no slot to recycle. For an audio block it returns `false` only if the free ring
+    /// rejected the index; the slot is then dropped without release and counted by
+    /// [`leaked_slots`](PoolConsumer::leaked_slots). Ring capacity makes that case
+    /// unreachable under the pool's invariants, but the return value is not ignored by design.
     #[inline]
     pub fn release(self) -> bool {
         if self.is_control() {

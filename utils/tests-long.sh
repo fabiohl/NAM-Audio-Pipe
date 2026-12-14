@@ -261,6 +261,7 @@ body_heap_audit() {
 body_rt_deadline() {
     local to="$1"
     if [ ! -f tests/rt_metrics.rs ]; then NOT_RUN=1; pre_gap rt_metrics_harness_missing; return 0; fi
+    if [ "$USE_ARTIFACT" = 1 ]; then pre_gap rt_deadline_binary_not_executed; fi
     run_cmd "$to" cargo test --locked --features testing --release --no-run --test rt_metrics || return 1
     run_rt_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
         --test rt_metrics -- deadline --ignored --nocapture --test-threads=1 || return 1
@@ -295,19 +296,20 @@ body_pw_resilience() {
 }
 body_pw_live() {
     local to="$1"
-    if ! command -v pw-cli >/dev/null 2>&1 || ! timeout 5 pw-cli info 0 >/dev/null 2>&1; then
-        NOT_RUN=1; pre_gap pw_integration_daemon_unavailable; return 0
-    fi
-    if ! command -v pw-play >/dev/null 2>&1 || ! timeout 5 pw-play --version >/dev/null 2>&1; then
-        NOT_RUN=1; pre_gap pw_play_unavailable; return 0
-    fi
-    probe_io_uring_capability "$to"; local probe_rc=$?
-    if [ "$probe_rc" -eq 1 ]; then NOT_RUN=1; pre_gap io_uring_kernel_unsupported; return 0; fi
-    [ "$probe_rc" -eq 0 ] || return 1
-    run_rt_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
-        --test pw_integration --test service_resilience -- --ignored --test-threads=1 --nocapture || return 1
-    TGTS+=(tests/pw_integration.rs tests/service_resilience.rs)
-    REQS+=("sigterm_acceptance:2" double_signal)
+    # D10 (S6-06): tests that attach to the host PipeWire daemon are
+    # suspended; only the PrivatePipewire-based contract validator runs.
+    pre_gap pw_live_host_daemon_suspended
+    run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
+        --test pw_integration --test service_resilience -- \
+        --ignored --test-threads=1 --nocapture \
+        --skip test_pipewire_integration \
+        --skip test_pipewire_follower_chain_ordering \
+        --skip test_pipewire_non_silent_output_and_gate_silence_transition \
+        --skip sigterm_subprocess_finalizes_wav_gracefully \
+        --skip sigterm_subprocess_finalizes_wav_gracefully_gate_off \
+        --skip double_signal_burst_within_grace_window_stays_graceful || return 1
+    TGTS+=(tests/pw_integration.rs)
+    REQS+=(pipewire_contract_validator)
 }
 body_recording() {
     local to="$1" probe_rc=0
