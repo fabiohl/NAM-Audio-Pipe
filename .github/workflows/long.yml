@@ -9,6 +9,9 @@ name: Long QA Suite
 # receipt is unavailable here), the QA runs the hosted-safe phase list without
 # rt-deadline/rt-jitter, and certification remains operator-only. The C++ parity
 # oracle is provisioned below.
+#
+# The matrix mirrors the Linux platforms of the quick CI (ci.yml): x86-64-v3 and
+# aarch64. Both legs run the identical phase list in parallel (fail-fast disabled).
 on:
   workflow_dispatch:
 
@@ -26,9 +29,17 @@ env:
 
 jobs:
   long-qa:
-    name: long-qa (x86_64-linux)
-    runs-on: ubuntu-26.04
+    name: long-qa (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64-linux
+            os: ubuntu-26.04
+          - name: linux-arm64
+            os: ubuntu-26.04-arm
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,18 +224,18 @@ jobs:
           fi
           certify=false
           if [ -f target/dist/release-receipt.json ]; then certify=true; fi
-          printf '{"run_id":"%s","build_receipt":%s,"long_receipt_scope":"%s","certification_receipt":%s}\n' \
-            "$NAM_RUN_ID" "$build" "$long_scope" "$certify" > target/logs/evidence-manifest.json
+          printf '{"run_id":"%s","platform":"%s","build_receipt":%s,"long_receipt_scope":"%s","certification_receipt":%s}\n' \
+            "$NAM_RUN_ID" "${{ matrix.name }}" "$build" "$long_scope" "$certify" > target/logs/evidence-manifest.json
       - name: Publish step summary
         if: always()
         uses: ./.github/actions/qa-summary
         with:
-          title: Long QA Suite
+          title: Long QA Suite (${{ matrix.name }})
       - name: Upload logs and receipts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: long-logs-receipts
+          name: long-logs-receipts-${{ matrix.name }}
           path: |
             target/logs/**
             target/dist/build-receipt.json
