@@ -19,7 +19,7 @@
 //! [`RtStatusFlags::latency_hist`] has a single writer (the RT callback, via
 //! `record()`) and a single reader (this module). Each bucket and the
 //! min/max/sum statistics are independent atomics advanced with `fetch_*`;
-//! `AtomicHistogram::reset()` clears them with `swap` per bucket. Therefore no
+//! `LatencyHistogram::reset()` clears them with `swap` per bucket. Therefore no
 //! bucket can be observed torn, neither side blocks, and a sample that races
 //! the sweep may be dropped — an accepted best-effort reset. The reader only
 //! calls `latency_summary()` before `reset()`, so the published percentiles are

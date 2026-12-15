@@ -833,6 +833,268 @@ fn rt_deadline_full() {
     );
 }
 
+fn sha256_file_hex(path: &std::path::Path) -> Result<String, String> {
+    use sha2::Digest;
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("cannot open {} for sha256: {e}", path.display()))?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn parse_dsp_sampled_blocks(stderr: &str) -> Option<u64> {
+    stderr
+        .lines()
+        .find_map(|line| line.split("RT Latency Breakdown (10s) [").nth(1))
+        .and_then(|rest| rest.split(" sampled blocks").next())
+        .and_then(|num| num.trim().parse::<u64>().ok())
+}
+
+fn parse_dsp_core_max_us(stderr: &str) -> Option<u64> {
+    stderr
+        .lines()
+        .find_map(|line| line.split("2. DSP Core:").nth(1))
+        .and_then(|rest| rest.split("max=").nth(1))
+        .and_then(|rest| rest.split("µs").next().or_else(|| rest.split("us").next()))
+        .and_then(|num| num.trim().parse::<u64>().ok())
+}
+
+fn parse_playback_telemetry_field(stderr: &str, key: &str) -> Option<u64> {
+    let prefix = format!("{key}=");
+    stderr
+        .lines()
+        .find_map(|line| line.split("Playback telemetry:").nth(1))
+        .and_then(|rest| {
+            rest.split_whitespace()
+                .find_map(|tok| tok.strip_prefix(&prefix))
+        })
+        .and_then(|num| num.parse::<u64>().ok())
+}
+
+/// Runs the preserved release artifact (`NAM_ARTIFACT_BIN`) against an isolated
+/// [`common::private_pw::PrivatePipewire`] graph under real audio callbacks, checking
+/// SHA-256 before and after execution and validating `2. DSP Core` max latency <= 85%
+/// of the 128-sample @ 48 kHz quantum budget.
+#[test]
+#[ignore = "RT deadline gate for the preserved release artifact (`USE_ARTIFACT=1` in tests-long.sh Phase 3)"]
+fn rt_deadline_artifact_binary() {
+    let require_artifact = std::env::var("NAM_RT_REQUIRE_ARTIFACT").as_deref() == Ok("1");
+    let bin_str = std::env::var("NAM_ARTIFACT_BIN").unwrap_or_default();
+    let expected_sha = std::env::var("NAM_ARTIFACT_SHA256").unwrap_or_default();
+    if bin_str.is_empty() || expected_sha.is_empty() {
+        assert!(
+            !require_artifact,
+            "NAM_ARTIFACT_BIN and NAM_ARTIFACT_SHA256 must be set when NAM_RT_REQUIRE_ARTIFACT=1"
+        );
+        eprintln!("TEST_RESULT[rt_deadline_binary]=GAP:artifact_not_configured");
+        return;
+    }
+
+    let bin_path = std::path::PathBuf::from(&bin_str);
+    let sha_before = sha256_file_hex(&bin_path).expect("sha256 before artifact execution");
+    assert_eq!(
+        sha_before, expected_sha,
+        "artifact SHA-256 mismatch before deadline execution"
+    );
+
+    let env = RtEnvironment::probe();
+    if env.strict && !env.calibrated() {
+        panic!(
+            "RT deadline artifact gate FAILED: NAM_RT_STRICT=1 requires a calibrated realtime \
+             environment (single pinned isolated CPU + SCHED_FIFO)"
+        );
+    }
+
+    let pw = match common::private_pw::PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(common::private_pw::PrivatePwError::BinaryMissing) => {
+            assert!(
+                !env.strict,
+                "pipewire binary is required for rt_deadline_artifact_binary in --strict mode"
+            );
+            eprintln!("TEST_RESULT[rt_deadline_binary]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(e) => panic!("failed to start PrivatePipewire for rt_deadline_artifact_binary: {e:?}"),
+    };
+
+    let dir = common::temp_dir();
+    let _dir_guard = common::DirGuard::new(dir.clone());
+    let stderr_path = dir.join("artifact-rt-deadline.log");
+    let stderr_file = std::fs::File::create(&stderr_path).expect("create artifact stderr log");
+
+    let mut cmd = std::process::Command::new(&bin_path);
+    pw.apply_envs(&mut cmd);
+    cmd.env("RUST_LOG", "info")
+        .args([
+            "-m",
+            "tests/fixtures/models/wavenet_a1_standard.nam",
+            "--cab",
+            "tests/fixtures/models/cabsim_ir_pgo.wav",
+            "-b",
+            "128",
+            "--gate",
+            "off",
+            "--fail-fast",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file));
+
+    let mut child = cmd.spawn().expect("spawn nam-audio-pipe artifact");
+    let pid = child.id();
+
+    let reg_ok = pw.wait_for_nam_sink_pid(pid, Duration::from_secs(10));
+    if !reg_ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        panic!("artifact never registered capture sink in PrivatePipewire; stderr:\n{stderr}");
+    }
+    assert!(
+        pw.link_nam_playback_to_null_sink(Duration::from_secs(5)),
+        "failed to link NAM-Audio-Pipe-playback to Private-Null-Sink"
+    );
+
+    let wav_path = dir.join("deadline_drive.wav");
+    common::generate_silent_wav(&wav_path, 20);
+    let drive_node = format!("nam_deadline_drive_{pid}");
+    let mut drive_cmd = std::process::Command::new("pw-play");
+    pw.apply_envs(&mut drive_cmd);
+    drive_cmd
+        .args([
+            "-P",
+            &format!("node.name={drive_node} node.autoconnect=false"),
+            "--volume",
+            "0",
+        ])
+        .arg(&wav_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut drive_child = drive_cmd.spawn().expect("spawn pw-play deadline driver");
+    assert!(
+        common::link_tone_to_target_in_dir(
+            Some(pw.dir()),
+            &drive_node,
+            "NAM-Audio-Pipe-input",
+            Duration::from_secs(5),
+        ),
+        "failed to link deadline driver {drive_node} into NAM-Audio-Pipe-input"
+    );
+
+    // Wait for the 10s periodic telemetry dump (`2. DSP Core: ... max=...µs`).
+    let telemetry_deadline = Instant::now() + Duration::from_secs(18);
+    let mut dsp_max_us = None;
+    while Instant::now() < telemetry_deadline {
+        if let Ok(Some(st)) = child.try_wait() {
+            let _ = drive_child.kill();
+            let _ = drive_child.wait();
+            let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("artifact exited prematurely with {st:?}; stderr:\n{stderr}");
+        }
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+        if let Some(val) = parse_dsp_core_max_us(&stderr) {
+            dsp_max_us = Some(val);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let _ = drive_child.kill();
+    let _ = drive_child.wait();
+
+    // Terminate cooperatively with SIGTERM and verify teardown.
+    // SAFETY: `pid` is the live child owned by `child`.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let exit_status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if Instant::now() < exit_deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let st = child.wait().expect("wait killed artifact");
+                let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+                panic!("artifact did not exit on SIGTERM ({st:?}); stderr:\n{stderr}");
+            }
+            Err(e) => panic!("try_wait failed: {e}"),
+        }
+    };
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+    assert!(
+        exit_status.success(),
+        "artifact must exit 0 on SIGTERM (got {exit_status:?}); stderr:\n{stderr}"
+    );
+
+    let sha_after = sha256_file_hex(&bin_path).expect("sha256 after artifact execution");
+    assert_eq!(
+        sha_after, expected_sha,
+        "artifact SHA-256 changed during deadline execution"
+    );
+
+    let max_us = dsp_max_us.unwrap_or_else(|| {
+        panic!(
+            "artifact did not emit `2. DSP Core:` latency telemetry within 18s; stderr:\n{stderr}"
+        )
+    });
+    let sampled_blocks = parse_dsp_sampled_blocks(&stderr).unwrap_or(0);
+    let quantums = parse_playback_telemetry_field(&stderr, "quantums").unwrap_or(0);
+    let starvation = parse_playback_telemetry_field(&stderr, "starvation").unwrap_or(0);
+    let trigger_err = parse_playback_telemetry_field(&stderr, "trigger_err").unwrap_or(0);
+    assert!(
+        sampled_blocks >= 100,
+        "artifact sampled too few DSP blocks ({sampled_blocks} < 100); stderr:\n{stderr}"
+    );
+    assert!(
+        quantums > 0,
+        "artifact processed 0 teardown playback quantums; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        starvation, 0,
+        "artifact reported starvation={starvation}; stderr:\n{stderr}"
+    );
+    assert_eq!(
+        trigger_err, 0,
+        "artifact reported trigger_err={trigger_err}; stderr:\n{stderr}"
+    );
+
+    let max_ns = max_us.saturating_mul(1_000);
+    let budget_ns = ((128.0_f64 / 48_000.0_f64) * 1e9 * BUDGET_FACTOR) as u64;
+    let margin_pct = (budget_ns.saturating_sub(max_ns) as f64 / budget_ns as f64) * 100.0;
+    let env_str = env.format_env();
+
+    if max_ns <= budget_ns {
+        eprintln!(
+            "TEST_RESULT[rt_deadline_binary]=PASS sampled_blocks={sampled_blocks} quantums={quantums} max_ns={max_ns} \
+             budget_ns={budget_ns} margin_pct={margin_pct:.1} sha256={sha_after} {env_str}"
+        );
+    } else if env.calibrated() || env.strict {
+        panic!(
+            "RT deadline artifact gate FAILED: max_ns={max_ns} > budget_ns={budget_ns} \
+             (sampled_blocks={sampled_blocks}, quantums={quantums}); stderr:\n{stderr}"
+        );
+    } else {
+        eprintln!(
+            "TEST_RESULT[rt_deadline_binary]=GAP:uncalibrated_environment max_ns={max_ns} budget_ns={budget_ns}"
+        );
+    }
+}
+
 // ── 2. RT Jitter Gate (Phase 4 of tests-long.sh) ────────────────────────────
 
 /// 10 000 callback dispatches at the nominal period under background

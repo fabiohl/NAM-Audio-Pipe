@@ -31,7 +31,7 @@ use neural_amp_modeler_rs::common::spsc::RT_STATUS_IS_SILENT;
 use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::gate::GateParams;
-use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model};
+use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
 use neural_amp_modeler_rs::testing::perceptual::compute_esr;
 use std::path::PathBuf;
 
@@ -58,12 +58,12 @@ fn make_decay_cabsim(sample_rate: u32, len: usize, decay: f32) -> CabSimPair {
         ir.push(g);
         g *= decay;
     }
-    CabSimPair {
-        l: Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
-        r: Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
+    CabSimPair::new(
+        Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
+        Box::new(CabSimAdapter::new(Box::new(ConvEngine::new(&ir, BLOCK).unwrap())).unwrap()),
         sample_rate,
-        ir_is_mono: true,
-    }
+        true,
+    )
 }
 
 fn cpp_reference_gate_process(samples: &[f64], sample_rate: f64, threshold_db: f64) -> Vec<f64> {
@@ -132,13 +132,10 @@ fn cpp_reference_gate_process(samples: &[f64], sample_rate: f64, threshold_db: f
 
 fn load_model_into_harness(harness: &mut RtSwapHarness, model_name: &str, cal: CalibrationConfig) {
     let sys = SystemSnapshot::capture();
-    let loaded = load_and_build_model(
-        &fixture_model(model_name),
-        &sys,
-        true,
-        LoadOptions::default(),
-    )
-    .expect("load model fixture");
+    let loaded = ModelLoader::from_path(fixture_model(model_name))
+        .channel_mode(ChannelMode::DualMono)
+        .load(&sys)
+        .expect("load model fixture");
     let meta = ModelCalibrationMeta {
         has_model: true,
         loudness: loaded.loudness(),
@@ -350,15 +347,9 @@ fn t03_gate_off_bypasses_and_stereo_channels_are_independent() {
     let rms_l = rms(&stereo_harness.out_l()[..BLOCK]);
     let rms_r = rms(&stereo_harness.out_r()[..BLOCK]);
     assert!(rms_l > 0.2, "Expected hot L open, got rms_l={rms_l}");
-    #[cfg(feature = "dual-mono")]
     assert!(
         rms_r < 0.0001,
         "Expected quiet R attenuated under dual-mono, got rms_r={rms_r}"
-    );
-    #[cfg(not(feature = "dual-mono"))]
-    assert!(
-        (rms_r - rms_l).abs() < 1e-5,
-        "Expected R to mirror open L in mono-only build, got rms_r={rms_r}, rms_l={rms_l}"
     );
 }
 

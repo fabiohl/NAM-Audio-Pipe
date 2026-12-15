@@ -164,12 +164,12 @@ pub(in crate::standalone::pw_host) fn handle_slimmable_rebuild(
 
     failures.slimmable_failed_generation = 0;
 
-    let pair = Box::new(SlimModelPair {
+    let pair = Box::new(SlimModelPair::new(
         generation,
-        channels: target_ch,
-        l: Some(model_l),
-        r: model_r,
-    });
+        target_ch,
+        Some(model_l),
+        model_r,
+    ));
     if slimmable_producer.push(pair).is_err() {
         log::warn!(
             "[E3100 | PARAM_CHANNEL_FULL] Slimmable model channel full — rebuild will be \
@@ -256,11 +256,11 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
     match build_os_pair(factor, generation, rt_status) {
         (Ok(os_l), Ok(os_r)) => {
             failures.os_failed_generation = 0;
-            let pair = Box::new(OsEnginePair {
+            let pair = Box::new(OsEnginePair::new(
                 generation,
-                l: Box::new(os_l),
-                r: Box::new(os_r),
-            });
+                Box::new(os_l),
+                Box::new(os_r),
+            ));
             log::info!(
                 "{} Oversampling factor changed to {:?}",
                 "🔄".cyan(),

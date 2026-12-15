@@ -8,7 +8,7 @@ use neural_amp_modeler_rs::common::spsc::{
 use std::sync::atomic::AtomicU32;
 
 fn make_resampler(pw: u32, nam: u32) -> NamResampler {
-    NamResampler::new_simple(pw, nam).unwrap()
+    NamResampler::new(pw, nam).unwrap()
 }
 
 #[test]

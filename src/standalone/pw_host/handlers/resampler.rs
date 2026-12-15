@@ -32,7 +32,7 @@ fn build_resampler_pair(
         );
     }
     (
-        NamResampler::new_simple_typed(host_rate, nam_rate),
+        NamResampler::new(host_rate, nam_rate),
         StreamingResampleBuffer::new(host_rate, nam_rate, MAX_RESAMP_BUF),
     )
 }
@@ -75,11 +75,11 @@ pub(in crate::standalone::pw_host) fn handle_resampler_rebuild(
                 latency_samples,
             );
 
-            let payload = Box::new(ResamplerSwapPayload {
+            let payload = Box::new(ResamplerSwapPayload::new(
                 generation,
-                resampler: Box::new(new_rs),
-                stream: Box::new(new_stream),
-            });
+                Box::new(new_rs),
+                Box::new(new_stream),
+            ));
             if resampler_producer.push(payload).is_err() {
                 log::warn!(
                     "[E2201 | RESAMPLER_CHANNEL_FULL] Resampler channel full — rebuild will \

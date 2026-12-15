@@ -58,11 +58,8 @@ fn swap_clears_active_and_sets_dirty() {
     let mut drain = cabsim_swap_drain(cons);
 
     // Push None to bypass / clear cabsim
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: None,
-    }))
-    .unwrap();
+    prod.push(Box::new(CabSimSwapPayload::new(req_gen, None)))
+        .unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
     drain_cabsims(
@@ -102,10 +99,10 @@ fn swap_replaces_active_and_gcs_retired_pair() {
     let flags = RtStatusFlags::new();
     let req_gen = flags.requested_cabsim_generation.load(Ordering::Acquire);
 
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: Some(Box::new(make_pair(&ir, 128, 48000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        req_gen,
+        Some(Box::new(make_pair(&ir, 128, 48000))),
+    )))
     .unwrap();
 
     let mut drain = cabsim_swap_drain(cons);
@@ -158,10 +155,10 @@ fn stale_generation_is_discarded_to_gc_without_applying() {
         .store(2, Ordering::Release);
     flags.applied_cabsim_generation.store(1, Ordering::Release);
 
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: 1, // Stale
-        pair: Some(Box::new(make_pair(&ir, 128, 48000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        1, // Stale generation
+        Some(Box::new(make_pair(&ir, 128, 48000))),
+    )))
     .unwrap();
 
     let mut drain = cabsim_swap_drain(cons);
@@ -210,21 +207,18 @@ fn budget_applies_one_and_coalesces_backlog_latest_wins() {
 
     // Backlog: two successive pairs, then a `None` bypass as the newest
     // command (e.g. rebuild-failure rollback).
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: Some(Box::new(make_pair(&ir, 64, 96000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        req_gen,
+        Some(Box::new(make_pair(&ir, 64, 96000))),
+    )))
     .unwrap();
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: Some(Box::new(make_pair(&ir, 128, 96000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        req_gen,
+        Some(Box::new(make_pair(&ir, 128, 96000))),
+    )))
     .unwrap();
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: None,
-    }))
-    .unwrap();
+    prod.push(Box::new(CabSimSwapPayload::new(req_gen, None)))
+        .unwrap();
 
     let mut drain = cabsim_swap_drain(cons);
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -274,10 +268,10 @@ fn budget_exhausted_parks_command_resolved_next_callback() {
     let flags = RtStatusFlags::new();
     let req_gen = flags.requested_cabsim_generation.load(Ordering::Acquire);
 
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: req_gen,
-        pair: Some(Box::new(make_pair(&ir, 128, 96000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        req_gen,
+        Some(Box::new(make_pair(&ir, 128, 96000))),
+    )))
     .unwrap();
 
     let mut drain = cabsim_swap_drain(cons);
@@ -351,10 +345,10 @@ fn applied_latency_and_failed_key_latching() {
     flags
         .requested_cabsim_partition_size
         .store(64, Ordering::Relaxed);
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: 1,
-        pair: Some(Box::new(make_pair(&ir, 64, 48000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        1,
+        Some(Box::new(make_pair(&ir, 64, 48000))),
+    )))
     .unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -379,11 +373,8 @@ fn applied_latency_and_failed_key_latching() {
     flags
         .requested_cabsim_generation
         .store(2, Ordering::Release);
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: 2,
-        pair: None,
-    }))
-    .unwrap();
+    prod.push(Box::new(CabSimSwapPayload::new(2, None)))
+        .unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
     drain_cabsims(
@@ -407,10 +398,10 @@ fn applied_latency_and_failed_key_latching() {
     flags
         .requested_cabsim_generation
         .store(4, Ordering::Release);
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: 3,
-        pair: Some(Box::new(make_pair(&ir, 128, 96000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        3,
+        Some(Box::new(make_pair(&ir, 128, 96000))),
+    )))
     .unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -484,10 +475,7 @@ mod heap_audit_tests {
                 .requested_cabsim_generation
                 .load(Ordering::Acquire);
             self.prod
-                .push(Box::new(CabSimSwapPayload {
-                    generation: req_gen,
-                    pair: item,
-                }))
+                .push(Box::new(CabSimSwapPayload::new(req_gen, item)))
                 .unwrap();
         }
 
@@ -576,10 +564,10 @@ mod heap_audit_tests {
         // ring is empty but the audit forces tier 3 after SPSC+lot fill.
         for i in 0..4 {
             h.gc_overflow
-                .push(GcItem::CabSimSwap(Box::new(CabSimSwapPayload {
-                    generation: 0,
-                    pair: Some(Box::new(make_pair(&IR, 64 + i * 64, 48000))),
-                })));
+                .push(GcItem::CabSimSwap(Box::new(CabSimSwapPayload::new(
+                    0,
+                    Some(Box::new(make_pair(&IR, 64 + i * 64, 48000))),
+                ))));
         }
         for item in h.gc_overflow.drain(&h.flags) {
             drop(item);

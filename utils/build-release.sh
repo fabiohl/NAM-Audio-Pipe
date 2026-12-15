@@ -516,7 +516,7 @@ EOF
         # without PMU facilities and is preferred over timer-only samples.
         BOLT_MODE=instrumented
         INSTRUMENTED_BIN="$BOLT_DIR/nam-audio-pipe.instrumented"
-        rm -f "$BOLT_DIR"/bolt.fdata.*
+        rm -f "$BOLT_DIR"/bolt.fdata.* "$BOLT_DIR/perf.data"
         printf 'BOLT instrumentation profiling %s model(s)\n' "${#MODEL_FILES[@]}" >> "$BOLT_LOG"
         if ! "$LLVM_BOLT" "$PGO_BIN" -instrument -o "$INSTRUMENTED_BIN" \
             --instrumentation-file="$BOLT_DIR/bolt.fdata" --instrumentation-file-append-pid >> "$BOLT_LOG" 2>&1; then
@@ -545,7 +545,7 @@ EOF
 fi
 
 PERF_SAMPLES=0
-if [ -z "$BOLT_CAUSE" ] && [ -f "$BOLT_DIR/perf.data" ]; then
+if [ -z "$BOLT_CAUSE" ] && [ "$BOLT_MODE" = perf2bolt ] && [ -f "$BOLT_DIR/perf.data" ]; then
     PERF_SIZE=$(stat -c%s "$BOLT_DIR/perf.data" 2>/dev/null || echo 0)
     PERF_SAMPLES=$(perf script -i "$BOLT_DIR/perf.data" 2>/dev/null | wc -l || echo 0)
     if [ "$PERF_SIZE" -lt 8192 ] || [ "$PERF_SAMPLES" -lt 500 ]; then
@@ -553,7 +553,7 @@ if [ -z "$BOLT_CAUSE" ] && [ -f "$BOLT_DIR/perf.data" ]; then
     fi
 fi
 
-if [ -z "$BOLT_CAUSE" ] && [ -f "$BOLT_DIR/perf.data" ]; then
+if [ -z "$BOLT_CAUSE" ] && [ "$BOLT_MODE" = perf2bolt ] && [ -f "$BOLT_DIR/perf.data" ]; then
     ELF_BID=$(LC_ALL=C readelf -n "$PGO_BIN" 2>/dev/null | grep -oP 'Build ID:\s+\K[0-9a-fA-F]+' | head -n1 | tr 'A-F' 'a-f' || true)
     PERF_BID=$(LC_ALL=C perf buildid-list -i "$BOLT_DIR/perf.data" 2>/dev/null | grep -F "$PGO_BIN" | head -n1 | sed -E 's/.*=//' | awk '{print $1}' || true)
     if [ -z "$ELF_BID" ] || [ "$PERF_BID" != "$ELF_BID" ]; then

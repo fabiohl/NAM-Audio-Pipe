@@ -55,9 +55,9 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
-use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
-use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
+use neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy;
+use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
+use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr;
 use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
 use neural_amp_modeler_rs::dsp::pipeline::{DspBridgeReader, MAX_RESAMP_BUF};
 use neural_amp_modeler_rs::loader::dispatcher::build_model;
@@ -175,30 +175,16 @@ fn resolve_ir_path() -> PathBuf {
 
 // ── DSP machinery ────────────────────────────────────────────────────────────
 
-fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> CabSimPair {
-    let ir = CabSimIr::load(ir_path, target_rate, true).unwrap_or_else(|e| {
-        eprintln!("ab_opt_bench: FATAL: IR load failed: {e}");
-        std::process::exit(1);
-    });
-    let build_side = |label: &str| -> Box<CabSimAdapter> {
-        let engine = ConvEngine::new(&ir.samples, block_size).unwrap_or_else(|e| {
-            eprintln!("ab_opt_bench: FATAL: ConvEngine({label}) init failed: {e}");
+fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> Box<CabSimPair> {
+    let ir = CabSimLoadedIr::load_from_path(ir_path, target_rate, IrLevelPolicy::PeakNormalized)
+        .unwrap_or_else(|e| {
+            eprintln!("ab_opt_bench: FATAL: IR load failed: {e}");
             std::process::exit(1);
         });
-        match CabSimAdapter::new(Box::new(engine)) {
-            Ok(a) => Box::new(a),
-            Err(e) => {
-                eprintln!("ab_opt_bench: FATAL: CabSimAdapter({label}) init failed: {e:?}");
-                std::process::exit(1);
-            }
-        }
-    };
-    CabSimPair {
-        l: build_side("L"),
-        r: build_side("R"),
-        sample_rate: target_rate,
-        ir_is_mono: true, // same IR on both sides (mono WAV loaded via CabSimIr::load)
-    }
+    CabSimPair::from_loaded_ir(&ir, block_size).unwrap_or_else(|e| {
+        eprintln!("ab_opt_bench: FATAL: CabSimPair init failed: {e}");
+        std::process::exit(1);
+    })
 }
 
 /// The DSP cell configuration the A/B harness measures (fixed across every
@@ -437,11 +423,7 @@ fn run_measured(
     });
     harness.push_load_model(Some(model_l), Some(model_r), 1.0, 1.0, model_sr);
     if cabsim_ir {
-        harness.push_cabsim(Some(Box::new(build_cabsim_pair(
-            ir_path,
-            target_rate,
-            quantum,
-        ))));
+        harness.push_cabsim(Some(build_cabsim_pair(ir_path, target_rate, quantum)));
     }
     if os_factor != OversampleFactor::Off {
         harness.push_os_pair(new_os(os_factor), new_os(os_factor));

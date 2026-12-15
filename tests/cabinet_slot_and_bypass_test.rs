@@ -23,7 +23,7 @@ use neural_amp_modeler_rs::common::spsc::{
 use neural_amp_modeler_rs::dsp::cabsim::validate_single_channel_model;
 use neural_amp_modeler_rs::loader::nam_json::{WeightsLayout, parse_nam_json};
 use neural_amp_modeler_rs::loader::namb_encoder::encode_namb;
-use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model_from_bytes_named};
+use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
 use neural_amp_modeler_rs::models::NamModel;
 use neural_amp_modeler_rs::testing::fixtures::render_bin_path;
 use neural_amp_modeler_rs::testing::perceptual::{compute_esr, compute_snr_db};
@@ -351,7 +351,6 @@ fn t08_2_exclusivity_fail_closed_guards_metadata_isolation_and_oracle_parity() {
             exp
         );
     }
-    #[cfg(feature = "dual-mono")]
     {
         let in_r64: Vec<f64> = in_r.iter().map(|&x| f64::from(x)).collect();
         let oracle_r = oracle_forward(&lin_data, &in_r64, &PrecisionConfig::default());
@@ -733,14 +732,10 @@ fn t08_4_sequential_multichannel_interior_cabinet_contract() {
     let seq_json = sequential_multichannel_cab_json(48_000);
 
     // 1. Direct engine construction of the exterior 1->1 (interior 1->2->1) chain succeeds.
-    let loaded = load_and_build_model_from_bytes_named(
-        seq_json.as_bytes(),
-        "sequential_1_2_1.nam",
-        &sys,
-        true,
-        LoadOptions::default(),
-    )
-    .expect("engine must build Sequential 1->2->1");
+    let loaded = ModelLoader::from_bytes_named(seq_json.as_bytes(), "sequential_1_2_1.nam")
+        .channel_mode(ChannelMode::DualMono)
+        .load(&sys)
+        .expect("engine must build Sequential 1->2->1");
     let engine_l = loaded.model_l.expect("engine left");
     assert_eq!(engine_l.in_channels(), 1);
     assert_eq!(engine_l.num_output_channels(), 1);
@@ -847,7 +842,6 @@ fn t08_4_sequential_multichannel_interior_cabinet_contract() {
         .collect();
 
     let expected_l = oracle_sequential_multichannel_with_prewarm(&seq_json, &sig_l, 16);
-    #[cfg(feature = "dual-mono")]
     let expected_r = oracle_sequential_multichannel_with_prewarm(&seq_json, &sig_r, 16);
 
     // Variable block sizes on .nam slot + reset + incremental prewarm check.
@@ -875,7 +869,6 @@ fn t08_4_sequential_multichannel_interior_cabinet_contract() {
         esr_l < 1e-12 && snr_l > 120.0,
         "L f64 parity: ESR={esr_l:.3e} SNR={snr_l:.2}"
     );
-    #[cfg(feature = "dual-mono")]
     {
         let esr_r = compute_esr(&expected_r, &slot_out_r);
         let snr_r = compute_snr_db(&expected_r, &slot_out_r);
@@ -965,7 +958,6 @@ fn t08_4_sequential_multichannel_interior_cabinet_contract() {
             cpp_esr_l < 1e-12 && cpp_snr_l > 120.0,
             "L C++ parity: ESR={cpp_esr_l:.3e} SNR={cpp_snr_l:.2}"
         );
-        #[cfg(feature = "dual-mono")]
         {
             let cpp_r = render_cpp_sequential(bin, &seq_json, 48_000, &sig_r);
             let cpp_esr_r = compute_esr(&cpp_r[16..], &slot_out_r[16..]);
@@ -1013,7 +1005,6 @@ fn t08_4_sequential_multichannel_interior_cabinet_contract() {
         if host_rate == 48_000 && cab_rate == 48_000 {
             let esr_h_l = compute_esr(&expected_l[..128], h.out_l());
             assert!(esr_h_l < 1e-12, "RtSwapHarness 48k L ESR={esr_h_l:.3e}");
-            #[cfg(feature = "dual-mono")]
             {
                 let esr_h_r = compute_esr(&expected_r[..128], h.out_r());
                 assert!(esr_h_r < 1e-12, "RtSwapHarness 48k R ESR={esr_h_r:.3e}");
@@ -1180,7 +1171,7 @@ fn standalone_1to2_cab_averages_stereo_preserves_mono_bypasses_and_drains_tail()
     const N: usize = 64;
     let sig_l = [0.5f32; N];
     let sig_r = [-0.1f32; N];
-    let expected_in: Vec<f64> = if cfg!(feature = "dual-mono") {
+    let expected_in: Vec<f64> = if true {
         vec![0.2; N] // 0.5 * (0.5 + (-0.1)) = 0.2
     } else {
         vec![0.5; N]

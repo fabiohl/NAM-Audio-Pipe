@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 
 fn make_rs(pw: u32, nam: u32) -> Box<NamResampler> {
-    Box::new(NamResampler::new_simple(pw, nam).unwrap())
+    Box::new(NamResampler::new(pw, nam).unwrap())
 }
 
 fn make_stream(pw: u32, nam: u32) -> Box<StreamingResampleBuffer> {
@@ -21,11 +21,11 @@ fn make_stream(pw: u32, nam: u32) -> Box<StreamingResampleBuffer> {
 }
 
 fn make_payload(generation: u64, pw: u32, nam: u32) -> Box<ResamplerSwapPayload> {
-    Box::new(ResamplerSwapPayload {
+    Box::new(ResamplerSwapPayload::new(
         generation,
-        resampler: make_rs(pw, nam),
-        stream: make_stream(pw, nam),
-    })
+        make_rs(pw, nam),
+        make_stream(pw, nam),
+    ))
 }
 
 #[test]

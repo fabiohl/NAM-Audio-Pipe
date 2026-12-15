@@ -43,12 +43,12 @@ fn fake_wavenet(ch: usize) -> Box<StaticModel> {
 }
 
 fn fake_pair(generation: u64, ch: usize) -> Box<SlimModelPair> {
-    Box::new(SlimModelPair {
+    Box::new(SlimModelPair::new(
         generation,
-        channels: ch,
-        l: Some(fake_wavenet(ch)),
-        r: Some(fake_wavenet(ch)),
-    })
+        ch,
+        Some(fake_wavenet(ch)),
+        Some(fake_wavenet(ch)),
+    ))
 }
 
 /// Loads the engine's free-topology WaveNet fixture (`WavenetDyn`, CH=7) and
@@ -57,7 +57,9 @@ fn load_slimmable_full_model() -> Option<Box<StaticModel>> {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("tests/fixtures/models/wavenet_dyn_free.nam");
     let sys = SystemSnapshot::capture();
-    let loaded = loader::load_and_build_model(&path, &sys, true, loader::LoadOptions::default())
+    let loaded = loader::ModelLoader::from_path(&path)
+        .channel_mode(loader::ChannelMode::DualMono)
+        .load(&sys)
         .expect("slimmable fixture must load");
     loaded.model_l.as_ref().and_then(|m| {
         if let StaticModel::WavenetDyn(w) = m.as_ref() {
@@ -322,7 +324,7 @@ fn slimmable_full_protocol_discards_stale_applies_latest() {
 }
 
 fn make_rs(pw: u32, nam: u32) -> Box<NamResampler> {
-    Box::new(NamResampler::new_simple(pw, nam).unwrap())
+    Box::new(NamResampler::new(pw, nam).unwrap())
 }
 
 fn make_stream(
@@ -336,14 +338,14 @@ fn make_stream(
 }
 
 fn make_payload(generation: u64, pw: u32, nam: u32) -> Box<ResamplerSwapPayload> {
-    Box::new(ResamplerSwapPayload {
+    Box::new(ResamplerSwapPayload::new(
         generation,
-        resampler: make_rs(pw, nam),
-        stream: Box::new(
+        make_rs(pw, nam),
+        Box::new(
             neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer::new(pw, nam, 2048)
                 .unwrap(),
         ),
-    })
+    ))
 }
 
 fn request_rebuild(flags: &RtStatusFlags, host: u32, nam: u32) {
@@ -410,12 +412,7 @@ fn test_pair(ir: &[f32], partition: usize, rate: u32) -> CabSimPair {
         let engine = ConvEngine::new(ir, partition).expect("placeholder engine");
         CabSimAdapter::new(Box::new(engine)).expect("placeholder adapter")
     };
-    CabSimPair {
-        l: Box::new(make()),
-        r: Box::new(make()),
-        sample_rate: rate,
-        ir_is_mono: true,
-    }
+    CabSimPair::new(Box::new(make()), Box::new(make()), rate, true)
 }
 
 #[test]
@@ -426,10 +423,10 @@ fn cabsim_push_full_keeps_needs_for_retry() {
     let ir = [1.0f32, 0.0, 0.0, 0.0];
 
     let (mut prod, mut cons) = rtrb::RingBuffer::<Box<CabSimSwapPayload>>::new(1);
-    prod.push(Box::new(CabSimSwapPayload {
-        generation: 0,
-        pair: Some(Box::new(test_pair(&ir, 64, 48000))),
-    }))
+    prod.push(Box::new(CabSimSwapPayload::new(
+        0,
+        Some(Box::new(test_pair(&ir, 64, 48000))),
+    )))
     .unwrap();
 
     handle_cabsim_rebuild(
@@ -1264,11 +1261,11 @@ fn oversample_channel_full_keeps_flag_for_retry() {
     let mut failures = RebuildFailureTracker::default();
 
     // Saturate the queue
-    prod.push(Box::new(OsEnginePair {
-        generation: 0,
-        l: Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        0,
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+    )))
     .unwrap();
 
     flags
@@ -1401,7 +1398,9 @@ fn slimmable_terminal_rejection_clears_flag_no_retry() {
     // (new generation) is also rejected terminally — still no retry.
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.push("tests/fixtures/models/lstm.nam");
-    let loaded = loader::load_and_build_model(&path, &sys, true, loader::LoadOptions::default())
+    let loaded = loader::ModelLoader::from_path(&path)
+        .channel_mode(loader::ChannelMode::DualMono)
+        .load(&sys)
         .expect("lstm fixture must load");
     let lstm = loaded.model_l.expect("lstm fixture must expose an L model");
     assert!(

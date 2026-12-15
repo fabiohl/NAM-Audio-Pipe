@@ -501,7 +501,7 @@ fn standalone_1to2_amp_sums_l_plus_r_and_matches_f64_oracle() {
     let mut in_r: Vec<f32> = (0..frames)
         .map(|i| -0.15 * ((i as f32) * 0.07).cos())
         .collect();
-    let expected_mono_in: Vec<f64> = if cfg!(feature = "dual-mono") {
+    let expected_mono_in: Vec<f64> = if true {
         in_l.iter()
             .zip(in_r.iter())
             .map(|(&l, &r)| f64::from(l) + f64::from(r))

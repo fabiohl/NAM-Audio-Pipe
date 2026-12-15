@@ -100,12 +100,12 @@ fn cabsim_pair() -> Box<CabSimPair> {
     };
     let ir_l = synth_ir(IR_LEN, 880.0, 14.0);
     let ir_r = synth_ir(IR_LEN, 1760.0, 22.0);
-    Box::new(CabSimPair {
-        l: Box::new(mk(&ir_l)),
-        r: Box::new(mk(&ir_r)),
-        sample_rate: SAMPLE_RATE,
-        ir_is_mono: ir_l == ir_r,
-    })
+    Box::new(CabSimPair::new(
+        Box::new(mk(&ir_l)),
+        Box::new(mk(&ir_r)),
+        SAMPLE_RATE,
+        ir_l == ir_r,
+    ))
 }
 
 /// Deterministic AC excitation: a 440 Hz sine on L and `-0.7 * L` on R, so the

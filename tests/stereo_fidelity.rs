@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
-#![cfg(all(feature = "dual-mono", feature = "testing"))]
+#![cfg(feature = "testing")]
 
 //! Stereo fidelity verification harness.
 //!
@@ -92,12 +92,12 @@ fn adapter_from_ir(ir: &[f32]) -> CabSimAdapter {
 }
 
 fn pair_from_ir(ir_l: &[f32], ir_r: &[f32]) -> Box<CabSimPair> {
-    Box::new(CabSimPair {
-        l: Box::new(adapter_from_ir(ir_l)),
-        r: Box::new(adapter_from_ir(ir_r)),
-        sample_rate: SAMPLE_RATE,
-        ir_is_mono: ir_l == ir_r,
-    })
+    Box::new(CabSimPair::new(
+        Box::new(adapter_from_ir(ir_l)),
+        Box::new(adapter_from_ir(ir_r)),
+        SAMPLE_RATE,
+        ir_l == ir_r,
+    ))
 }
 
 // ── Deterministic signal generators ─────────────────────────────────────────

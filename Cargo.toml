@@ -92,14 +92,8 @@ harness = false
 required-features = ["testing"]
 
 [dependencies]
-# `default-features = false` keeps the engine's `dual-mono` off unless this
-# crate's own `dual-mono` feature (enabled by default) forwards it. Without it,
-# Cargo would pull the engine's default features and `--no-default-features`
-# could never reach the lean single-inference path (the engine default is
-# `dual-mono`).
-NeuralAmpModeler-rs = { version = "4.1.0", default-features = false, features = [
-    "rt-hardening",
-] }
+# Channel topology (stereo vs lean mono) is a runtime choice (`ChannelMode`), not a Cargo feature.
+NeuralAmpModeler-rs = { version = "5.0.0", features = ["rt-hardening"] }
 pipewire = { version = "0.10", features = ["v0_3_41"] }
 lexopt = "0.3.2"
 hound = "3.5"
@@ -120,15 +114,8 @@ serde = { version = "1", optional = true, features = ["derive"] }
 sha2 = { version = "0.11", optional = true }
 
 [features]
-default = ["dual-mono"]
-# True stereo DSP: enables the engine's dual-mono feature so the unified
-# L/R pipeline processes each channel independently instead of folding R as a
-# mono copy of L (mono detection becomes dynamic per-block).
-dual-mono = ["NeuralAmpModeler-rs/dual-mono"]
-# Test-only utilities and receipt tooling. Intentionally independent from
-# `dual-mono`: `cargo test --features testing` still enables the default
-# feature, while `--no-default-features --features testing` exercises the
-# lean single-inference runtime path.
+default = []
+# Test-only utilities and receipt tooling.
 testing = ["NeuralAmpModeler-rs/testing", "dep:serde", "dep:sha2"]
 # Enables the RT heap-audit allocator (CountingAllocator) and the swap
 # zero-allocation gates.
@@ -140,9 +127,7 @@ rt-hardening = ["NeuralAmpModeler-rs/rt-hardening"]
 
 
 [dev-dependencies]
-NeuralAmpModeler-rs = { version = "4.1.0", default-features = false, features = [
-    "testing",
-] }
+NeuralAmpModeler-rs = { version = "5.0.0", features = ["testing"] }
 # Criterion statistical harness for the RT regression gate (benches/rt_gate.rs).
 criterion = { version = "0.8", default-features = false }
 # Property-based testing for AlignedBlock invariants and future fuzz targets.

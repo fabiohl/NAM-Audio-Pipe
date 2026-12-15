@@ -7,7 +7,9 @@
 //! provided by the user via terminal.
 
 use neural_amp_modeler_rs::math::activations::ActivationPrecision;
-use neural_amp_modeler_rs::math::constants::{GAIN_MAX_DB, GAIN_MIN_DB};
+// Gain limits for `--input-gain`/`--output-gain` (previously engine-provided).
+const GAIN_MIN_DB: f32 = -96.0;
+const GAIN_MAX_DB: f32 = 30.0;
 
 pub use super::calibration::{
     CalibrationConfig, INPUT_CALIBRATION_LEVEL_DEFAULT_DBU, OutputMode, parse_calibrate_input,

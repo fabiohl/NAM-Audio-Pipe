@@ -67,9 +67,9 @@
 use neural_amp_modeler_rs::common::params::AdaptiveComputeMode;
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
 use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
-use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
-use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
-use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
+use neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy;
+use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
+use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr;
 use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
 use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
 use neural_amp_modeler_rs::dsp::pipeline::{
@@ -223,37 +223,21 @@ impl CellProgress {
 }
 
 /// Builds the mandatory stereo-decoupled CabSim pair (fail-closed).
-fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> CabSimPair {
-    let ir = match CabSimIr::load(ir_path, target_rate, true) {
-        Ok(ir) => ir,
-        Err(e) => {
-            eprintln!("pgo_workload: FATAL: IR load failed: {e}");
-            process::exit(1);
-        }
-    };
-
-    let build_side = |label: &str| -> Box<CabSimAdapter> {
-        let engine = match ConvEngine::new(&ir.samples, block_size) {
-            Ok(engine) => engine,
+fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> Box<CabSimPair> {
+    let ir =
+        match CabSimLoadedIr::load_from_path(ir_path, target_rate, IrLevelPolicy::PeakNormalized) {
+            Ok(ir) => ir,
             Err(e) => {
-                eprintln!("pgo_workload: FATAL: ConvEngine({label}) init failed: {e}");
+                eprintln!("pgo_workload: FATAL: IR load failed: {e}");
                 process::exit(1);
             }
         };
-        match CabSimAdapter::new(Box::new(engine)) {
-            Ok(adapter) => Box::new(adapter),
-            Err(e) => {
-                eprintln!("pgo_workload: FATAL: CabSimAdapter({label}) init failed: {e:?}");
-                process::exit(1);
-            }
+    match CabSimPair::from_loaded_ir(&ir, block_size) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("pgo_workload: FATAL: CabSimPair init failed: {e}");
+            process::exit(1);
         }
-    };
-
-    CabSimPair {
-        l: build_side("L"),
-        r: build_side("R"),
-        sample_rate: target_rate,
-        ir_is_mono: true, // same IR on both sides (mono WAV loaded via CabSimIr::load)
     }
 }
 
@@ -285,7 +269,7 @@ fn run_cell(
     let quantum = cfg.quantum;
     let blocks = cfg.blocks;
 
-    let mut resampler = match NamResampler::new_simple(cfg.rate, model_sr) {
+    let mut resampler = match NamResampler::new(cfg.rate, model_sr) {
         Ok(r) => r,
         Err(e) => {
             eprintln!(
@@ -383,6 +367,7 @@ fn run_cell(
         let bridge_writer = unsafe { Some(DspBridgeWriter::new(&raw mut *bridge)) };
 
         let ctx = DspPipelineContext {
+            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
             resampler: &mut resampler,
             os_l: &mut os_l,
             os_r: &mut os_r,
@@ -400,7 +385,7 @@ fn run_cell(
             adaptive: &mut adaptive,
             bridge_writer,
             conv: None,
-            conv_pair: conv.as_mut(),
+            conv_pair: conv.as_deref_mut(),
         };
 
         let bufs = StreamingDspBuffers {

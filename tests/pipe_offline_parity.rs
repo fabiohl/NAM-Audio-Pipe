@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
-#![cfg(all(feature = "dual-mono", feature = "testing"))]
+#![cfg(feature = "testing")]
 
 //! Offline end-to-end fidelity: the full NAM-Audio-Pipe DSP chain vs the
 //! engine's f64 reference oracle.
@@ -46,7 +46,7 @@ use nam_audio_pipe::standalone::pw_host::RtSwapHarness;
 use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::loader::nam_json::{NamModelData, parse_nam_json};
-use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model};
+use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
 use neural_amp_modeler_rs::testing::perceptual::{compute_esr, compute_snr_db};
 use neural_amp_modeler_rs::testing::reference_oracle::{PrecisionConfig, oracle_forward};
 
@@ -157,7 +157,7 @@ fn reference_resample(signal: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
     if from_sr == to_sr {
         return signal.to_vec();
     }
-    let mut rs = NamResampler::new_simple(to_sr, from_sr)
+    let mut rs = NamResampler::new(to_sr, from_sr)
         .unwrap_or_else(|e| panic!("reference_resample {from_sr} → {to_sr} failed: {e}"));
     let est = (signal.len() as f64 * to_sr as f64 / from_sr as f64).ceil() as usize + 512;
     let mut out_l = vec![0.0f32; est];
@@ -173,8 +173,8 @@ fn resampler_latency_samples(host_sr: u32, nam_sr: u32) -> usize {
     if host_sr == nam_sr {
         return 0;
     }
-    NamResampler::new_simple(host_sr, nam_sr)
-        .map(|r| r.latency_samples(host_sr) as usize)
+    NamResampler::new(host_sr, nam_sr)
+        .map(|r| r.latency_samples() as usize)
         .unwrap_or(0)
 }
 
@@ -394,13 +394,10 @@ fn run_case(
     assert!(model_path.exists(), "missing fixture {model_path:?}");
 
     // 1. Production load path (same loader the standalone uses), then harness.
-    let pair = load_and_build_model(
-        &model_path,
-        &SystemSnapshot::capture(),
-        true,
-        LoadOptions::default(),
-    )
-    .unwrap_or_else(|e| panic!("{label}: load_and_build_model failed: {e}"));
+    let pair = ModelLoader::from_path(&model_path)
+        .channel_mode(ChannelMode::DualMono)
+        .load(&SystemSnapshot::capture())
+        .unwrap_or_else(|e| panic!("{label}: model load failed: {e}"));
 
     let mut harness = RtSwapHarness::new_with_gate_config(host_rate, nam_rate, GateConfig::Off)
         .unwrap_or_else(|e| panic!("{label}: harness construction failed: {e}"));

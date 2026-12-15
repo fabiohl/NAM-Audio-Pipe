@@ -235,14 +235,14 @@ impl CaptureState {
             clippy::expect_used,
             reason = "48 kHz identity resampler bypass construction is infallible in practice"
         )]
-        let resampler = NamResampler::new_simple_typed(48_000, 48_000).unwrap_or_else(|e| {
+        let resampler = NamResampler::new(48_000, 48_000).unwrap_or_else(|e| {
             NamDiagnostic::new(NamErrorCode::ResamplerBuildFailed, sys)
                 .message("Failed to create initial NamResampler (using 48k bypass).")
                 .hint("The engine remains in bypass mode. The resampler will be recreated upon receiving the actual rate from PipeWire.")
                 .param("initial_rate", 48_000_u32)
                 .param("detail", e)
                 .emit_warning();
-            NamResampler::new_simple_typed(48_000, 48_000).expect("bypass cannot fail")
+            NamResampler::new(48_000, 48_000).expect("bypass cannot fail")
         });
 
         #[expect(
@@ -411,7 +411,7 @@ impl CaptureState {
             cab_dry_delay: Box::new(crate::standalone::cabinet::CabDryDelay::new(0)),
             cab_bypass_state: crate::standalone::cabinet::CabBypassState::new(false),
         };
-        state.apply_gate_resolution(gain_lut::get_gain_lut());
+        state.apply_gate_resolution();
         state
     }
 
@@ -465,14 +465,14 @@ impl CaptureState {
     pub fn configure_gate_mode(&mut self, gate_mode: crate::standalone::cli::GateMode) {
         self.gate_mode = gate_mode;
         self.gate.set_mode(gate_mode.engine_mode());
-        self.apply_gate_resolution(gain_lut::get_gain_lut());
+        self.apply_gate_resolution();
     }
 
     /// Synchronizes the unified gate threshold after initialization or runtime
     /// `GateParams` command updates. The legacy `DynamicHysteresis` squares stay
     /// populated for inspection, but the RT pipeline no longer uses them: every
     /// topology is evaluated by [`UnifiedNoiseGate`].
-    pub fn apply_gate_resolution(&mut self, _lut: &gain_lut::GainLUT) {
+    pub fn apply_gate_resolution(&mut self) {
         let off = self.threshold_open_sq == 0.0 && self.threshold_close_sq == 0.0;
         if matches!(self.gate_mode, crate::standalone::cli::GateMode::Silence) {
             let (open_sq, close_sq) = if off {

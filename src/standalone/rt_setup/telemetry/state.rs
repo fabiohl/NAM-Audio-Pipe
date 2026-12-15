@@ -4,7 +4,7 @@
 //! State structures, episode latches, and latency summaries for RT telemetry.
 
 use crate::standalone::rt_setup::affinity::CpuSelectionReceipt;
-use neural_amp_modeler_rs::dsp::telemetry::{AtomicHistogram, LatencyHistogram};
+use neural_amp_modeler_rs::dsp::telemetry::LatencyHistogram;
 use std::time::{Duration, Instant};
 
 /// Read-only view of the engine latency-histogram surface.
@@ -13,24 +13,6 @@ pub trait LatencyHistogramView {
     fn mean(&self) -> u64;
     fn exact_min(&self) -> u64;
     fn exact_max(&self) -> u64;
-}
-
-impl LatencyHistogramView for AtomicHistogram {
-    fn percentile(&self, p: f32) -> u64 {
-        self.get_percentile(p)
-    }
-
-    fn mean(&self) -> u64 {
-        self.get_mean()
-    }
-
-    fn exact_min(&self) -> u64 {
-        self.get_exact_min()
-    }
-
-    fn exact_max(&self) -> u64 {
-        self.get_exact_max()
-    }
 }
 
 impl LatencyHistogramView for LatencyHistogram {

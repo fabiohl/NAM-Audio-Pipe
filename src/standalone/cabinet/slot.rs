@@ -3,11 +3,7 @@
 
 //! Neural cabinet RT runtime slot, off-RT builder, and SPSC swap payload.
 
-use super::asset::{
-    CabAssetKind, parse_and_validate_cab_nam, prewarm_cab_model,
-    validate_supported_host_model_geometry,
-};
-#[cfg(feature = "dual-mono")]
+use super::asset::{CabAssetKind, parse_and_validate_cab_nam, prewarm_cab_model};
 use anyhow::bail;
 use neural_amp_modeler_rs::SystemSnapshot;
 use neural_amp_modeler_rs::common::spsc::{GcItem, GcSink};
@@ -15,7 +11,7 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
 use neural_amp_modeler_rs::dsp::cabsim::compute_nam_tail_budget;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
-use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model_from_bytes_named};
+use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader, validate_host_model_geometry};
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 
 /// Latency contributed by the single active cabinet source (WAV pair or neural slot).
@@ -38,7 +34,6 @@ pub struct CabNamSlot {
     pub source_rate: u32,
     pub resampler: Box<StreamingResampleBuffer>,
     pub model_l: Box<StaticModel>,
-    #[cfg(feature = "dual-mono")]
     pub model_r: Option<Box<StaticModel>>,
     /// Maximum tail drain budget in host-rate samples after input gate closure.
     pub tail_budget: usize,
@@ -79,7 +74,6 @@ impl CabNamSlot {
     pub fn begin_reset(&mut self) {
         self.resampler.reset();
         self.model_l.prewarm_reset();
-        #[cfg(feature = "dual-mono")]
         if let Some(ref mut model_r) = self.model_r {
             model_r.prewarm_reset();
         }
@@ -90,13 +84,10 @@ impl CabNamSlot {
     pub fn warm_step(&mut self, budget: usize) -> bool {
         self.model_l.prewarm_step(budget);
         let left_warm = self.model_l.prewarm_complete();
-        #[cfg(feature = "dual-mono")]
         let right_warm = self.model_r.as_mut().is_none_or(|model_r| {
             model_r.prewarm_step(budget);
             model_r.prewarm_complete()
         });
-        #[cfg(not(feature = "dual-mono"))]
-        let right_warm = true;
         left_warm && right_warm
     }
 
@@ -114,7 +105,6 @@ impl CabNamSlot {
             return;
         }
         let model_l = &mut self.model_l;
-        #[cfg(feature = "dual-mono")]
         let model_r = &mut self.model_r;
         let is_one_to_two = model_l.in_channels() == 1 && model_l.num_output_channels() == 2;
 
@@ -157,7 +147,6 @@ impl CabNamSlot {
                 }
                 model_l.process(&in_l[..len], &mut out_l[..len]);
                 if !process_mono {
-                    #[cfg(feature = "dual-mono")]
                     if let Some(mr) = model_r.as_mut() {
                         mr.process(&in_r[..len], &mut out_r[..len]);
                         return len;
@@ -211,7 +200,6 @@ impl CabNamSlot {
     #[cold]
     pub fn retire_to_gc(self, gc: &mut GcSink<'_>) {
         gc.retire(GcItem::Model(self.model_l));
-        #[cfg(feature = "dual-mono")]
         if let Some(model_r) = self.model_r {
             gc.retire(GcItem::Model(model_r));
         }
@@ -233,40 +221,37 @@ pub fn build_cab_nam_slot(
         .unwrap_or(48_000.0)
         .round()
         .clamp(1.0, 768_000.0) as u32;
-    let dual_mono = cfg!(feature = "dual-mono");
-    let loaded = load_and_build_model_from_bytes_named(
-        raw_bytes,
-        label,
-        sys,
-        dual_mono,
-        LoadOptions::default(),
-    )
-    .map_err(|e| anyhow::anyhow!("Cabinet model load failed: {e}"))?;
+    let loaded = ModelLoader::from_bytes_named(raw_bytes, label)
+        .channel_mode(ChannelMode::DualMono)
+        .load(sys)
+        .map_err(|e| anyhow::anyhow!("Cabinet model load failed: {e}"))?;
 
     let mut model_l = loaded
         .model_l
         .ok_or_else(|| anyhow::anyhow!("Cabinet model loader produced no left channel"))?;
-    let (_cab_in_ch, _cab_out_ch) =
-        validate_supported_host_model_geometry(&model_l).map_err(|(in_ch, out_ch)| {
-            anyhow::anyhow!(
-                "Cabinet neural models must be 1-in/1-out or 1-in/2-out (built {in_ch}x{out_ch})."
-            )
-        })?;
+    validate_host_model_geometry(&model_l).map_err(|e| {
+        let (in_ch, out_ch) = e.channels();
+        anyhow::anyhow!(
+            "Cabinet neural models must be 1-in/1-out or 1-in/2-out (built {in_ch}x{out_ch})."
+        )
+    })?;
+    let (_cab_in_ch, _cab_out_ch) = (model_l.in_channels(), model_l.num_output_channels());
     model_l
         .set_max_buffer_size(MAX_RESAMP_BUF)
         .map_err(|e| anyhow::anyhow!("Cabinet model_l max buffer init failed: {e}"))?;
     prewarm_cab_model(&mut model_l);
 
-    #[cfg(feature = "dual-mono")]
     let model_r = if _cab_out_ch == 2 {
         None
     } else {
         let mut mr = loaded.model_r;
         if let Some(ref mut model_r) = mr {
-            if let Err((in_ch, out_ch)) =
-                validate_supported_host_model_geometry(model_r).and_then(|(ri, ro)| {
+            if let Err((in_ch, out_ch)) = validate_host_model_geometry(model_r)
+                .map_err(|e| e.channels())
+                .and_then(|()| {
+                    let (ri, ro) = (model_r.in_channels(), model_r.num_output_channels());
                     if ri == _cab_in_ch && ro == _cab_out_ch {
-                        Ok((ri, ro))
+                        Ok(())
                     } else {
                         Err((ri, ro))
                     }
@@ -295,7 +280,6 @@ pub fn build_cab_nam_slot(
         source_rate,
         resampler: Box::new(resampler),
         model_l,
-        #[cfg(feature = "dual-mono")]
         model_r,
         tail_budget,
         remaining_tail: 0,
@@ -310,7 +294,6 @@ pub struct PipeCabNamPayload {
     pub source_rate: u32,
     pub resampler: Option<Box<StreamingResampleBuffer>>,
     pub model_l: Option<Box<StaticModel>>,
-    #[cfg(feature = "dual-mono")]
     pub model_r: Option<Box<StaticModel>>,
     /// Precomputed host-rate tail budget for gate-closed draining.
     pub tail_budget: usize,
@@ -330,7 +313,6 @@ impl PipeCabNamPayload {
             source_rate: slot.source_rate,
             resampler: Some(slot.resampler),
             model_l: Some(slot.model_l),
-            #[cfg(feature = "dual-mono")]
             model_r: slot.model_r,
             tail_budget: slot.tail_budget,
             failed_partition: None,
@@ -347,7 +329,6 @@ impl PipeCabNamPayload {
             source_rate: 0,
             resampler: None,
             model_l: None,
-            #[cfg(feature = "dual-mono")]
             model_r: None,
             tail_budget: 0,
             failed_partition: Some(partition),
@@ -360,7 +341,6 @@ impl PipeCabNamPayload {
         if let Some(m) = self.model_l {
             gc.retire(GcItem::Model(m));
         }
-        #[cfg(feature = "dual-mono")]
         if let Some(m) = self.model_r {
             gc.retire(GcItem::Model(m));
         }

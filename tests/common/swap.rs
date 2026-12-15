@@ -151,12 +151,12 @@ pub fn cabsim_pair() -> Box<CabSimPair> {
         CabSimAdapter::new(Box::new(ConvEngine::new(ir, PARTITION).expect("conv")))
             .expect("adapter")
     };
-    let mut pair = Box::new(CabSimPair {
-        l: Box::new(mk(&ir_l)),
-        r: Box::new(mk(&ir_r)),
-        sample_rate: SAMPLE_RATE,
-        ir_is_mono: ir_l == ir_r,
-    });
+    let mut pair = Box::new(CabSimPair::new(
+        Box::new(mk(&ir_l)),
+        Box::new(mk(&ir_r)),
+        SAMPLE_RATE,
+        ir_l == ir_r,
+    ));
 
     // Pre-touch every convolution page (IR partitions, FDL and FFT scratch) on
     // the producer thread, where demand paging is harmless. A single

@@ -46,12 +46,12 @@ fn make_pair(
         let engine = ConvEngine::new(&ir, partition).expect("test engine");
         CabSimAdapter::new(Box::new(engine)).expect("test adapter")
     };
-    neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair {
-        l: Box::new(make()),
-        r: Box::new(make()),
-        sample_rate: rate,
-        ir_is_mono: true,
-    }
+    neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair::new(
+        Box::new(make()),
+        Box::new(make()),
+        rate,
+        true,
+    )
 }
 
 #[test]

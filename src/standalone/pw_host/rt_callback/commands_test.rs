@@ -22,12 +22,12 @@ fn fake_wavenet(ch: usize) -> Box<StaticModel> {
 }
 
 fn make_pair(generation: u64, ch: usize, stereo: bool) -> Box<SlimModelPair> {
-    Box::new(SlimModelPair {
+    Box::new(SlimModelPair::new(
         generation,
-        channels: ch,
-        l: Some(fake_wavenet(ch)),
-        r: stereo.then(|| fake_wavenet(ch)),
-    })
+        ch,
+        Some(fake_wavenet(ch)),
+        stereo.then(|| fake_wavenet(ch)),
+    ))
 }
 
 fn load_model_payload(
@@ -80,7 +80,6 @@ fn run_receive_commands_full(
     Option<Box<StaticModel>>,
     usize,
 ) {
-    let lut = neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut();
     let (mut gc_p, _gc_c) = rtrb::RingBuffer::<GcItem>::new(64);
     let mut parking_lot: [Option<GcItem>; 16] = Default::default();
     let parking_lot_dirty = AtomicBool::new(false);
@@ -120,7 +119,6 @@ fn run_receive_commands_full(
         &mut gate_params,
         &mut thr_open,
         &mut thr_close,
-        lut,
         &mut adaptive,
     );
     (
@@ -173,11 +171,11 @@ fn drain_os_engines_swaps_and_sets_dirty() {
     let gc_overflow = GcOverflowBuffer::default();
     let flags = RtStatusFlags::new();
 
-    let pair = Box::new(OsEnginePair {
-        generation: 0,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-    });
+    let pair = Box::new(OsEnginePair::new(
+        0,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    ));
     prod.push(pair).unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -911,11 +909,11 @@ fn drain_os_budget_applies_one_and_coalesces_backlog() {
     let flags = RtStatusFlags::new();
 
     let pair = |f: OversampleFactor| {
-        Box::new(OsEnginePair {
-            generation: 0,
-            l: Box::new(OversampleEngine::new(f, 64).unwrap()),
-            r: Box::new(OversampleEngine::new(f, 64).unwrap()),
-        })
+        Box::new(OsEnginePair::new(
+            0,
+            Box::new(OversampleEngine::new(f, 64).unwrap()),
+            Box::new(OversampleEngine::new(f, 64).unwrap()),
+        ))
     };
     prod.push(pair(OversampleFactor::X2)).unwrap();
     prod.push(pair(OversampleFactor::X4)).unwrap();
@@ -963,11 +961,11 @@ fn drain_os_queued_when_budget_exhausted_resolved_next_callback() {
     let gc_overflow = GcOverflowBuffer::default();
     let flags = RtStatusFlags::new();
 
-    prod.push(Box::new(OsEnginePair {
-        generation: 0,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        0,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    )))
     .unwrap();
 
     // Simulate a shared budget already consumed by an earlier drain.
@@ -1026,19 +1024,19 @@ fn drain_os_discards_stale_pair_latest_wins() {
     let flags = RtStatusFlags::new();
 
     // Stale pair stamped with generation 1 (factor 2x)
-    prod.push(Box::new(OsEnginePair {
-        generation: 1,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        1,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    )))
     .unwrap();
 
     // Current pair stamped with generation 2 (factor 4x)
-    prod.push(Box::new(OsEnginePair {
-        generation: 2,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        2,
+        Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
+    )))
     .unwrap();
 
     // RT status reflects requested generation 2
@@ -1094,17 +1092,17 @@ fn drain_os_interleaving_off_2x_4x() {
     flags.requested_os_factor.store(2, Ordering::Relaxed);
 
     // Producer delivered both gen 1 and gen 2
-    prod.push(Box::new(OsEnginePair {
-        generation: 1,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        1,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    )))
     .unwrap();
-    prod.push(Box::new(OsEnginePair {
-        generation: 2,
-        l: Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
-        r: Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
-    }))
+    prod.push(Box::new(OsEnginePair::new(
+        2,
+        Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X4, 64).unwrap()),
+    )))
     .unwrap();
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -1183,7 +1181,7 @@ fn composite_structural_saturation_bound_measurement() {
     let mut cabsim_drain = Some(cabsim_swap_drain(cabsim_cons));
     let mut deferred_model: Option<ParamPayload> = None;
 
-    let mut resampler = Box::new(NamResampler::new_simple(48000, 48000).unwrap());
+    let mut resampler = Box::new(NamResampler::new(48000, 48000).unwrap());
     let mut stream = Box::new(
         neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer::new(48000, 48000, 2048)
             .unwrap(),
@@ -1202,7 +1200,6 @@ fn composite_structural_saturation_bound_measurement() {
     let mut gate_params = GateParams::default();
     let mut thr_open = 0.0f32;
     let mut thr_close = 0.0f32;
-    let lut = neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut();
     let mut adaptive = AdaptiveCompute::new(AdaptiveComputeMode::Off);
 
     for iter in 0..ITERATIONS {
@@ -1226,24 +1223,21 @@ fn composite_structural_saturation_bound_measurement() {
 
         // Channel 1: Resamplers (push up to capacity 4)
         for _ in 0..4 {
-            let _ = resamp_prod.push(Box::new(ResamplerSwapPayload {
-                generation: generation_num,
-                resampler: Box::new(NamResampler::new_simple(48000, 48000).unwrap()),
-                stream: Box::new(
+            let _ = resamp_prod.push(Box::new(ResamplerSwapPayload::new(
+                generation_num,
+                Box::new(NamResampler::new(48000, 48000).unwrap()),
+                Box::new(
                     neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer::new(
                         48000, 48000, 2048,
                     )
                     .unwrap(),
                 ),
-            }));
+            )));
         }
 
         // Channel 2: CabSims (push up to capacity 4)
         for _ in 0..4 {
-            let _ = cabsim_prod.push(Box::new(CabSimSwapPayload {
-                generation: generation_num,
-                pair: None,
-            }));
+            let _ = cabsim_prod.push(Box::new(CabSimSwapPayload::new(generation_num, None)));
         }
 
         // Channel 3: Parameters (push up to 16 scalar + LoadModel items)
@@ -1260,11 +1254,11 @@ fn composite_structural_saturation_bound_measurement() {
 
         // Channel 5: OS engines (push up to capacity 4)
         for _ in 0..4 {
-            let _ = os_prod.push(Box::new(OsEnginePair {
-                generation: generation_num,
-                l: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-                r: Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
-            }));
+            let _ = os_prod.push(Box::new(OsEnginePair::new(
+                generation_num,
+                Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+                Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+            )));
         }
 
         let start = std::time::Instant::now();
@@ -1345,7 +1339,6 @@ fn composite_structural_saturation_bound_measurement() {
             &mut gate_params,
             &mut thr_open,
             &mut thr_close,
-            lut,
             &mut adaptive,
         );
 

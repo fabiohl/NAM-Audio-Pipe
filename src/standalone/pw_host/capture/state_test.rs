@@ -38,6 +38,7 @@ fn capture_state_off_oversample_runs_closed_silence_gate_without_panic() {
         samples_l.fill(0.0);
         samples_r.fill(0.0);
         let ctx = DspPipelineContext {
+            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
             resampler: &mut state.resampler,
             os_l: &mut state.os_l,
             os_r: &mut state.os_r,

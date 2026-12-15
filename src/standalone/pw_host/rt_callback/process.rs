@@ -117,6 +117,7 @@ pub(crate) fn assemble_rt_dsp<'a>(
 
     RtDspParts {
         context: DspPipelineContext {
+            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
             resampler,
             os_l,
             os_r,

@@ -17,16 +17,16 @@ This document details the automated testing architecture, verification suites, r
 
 | Feature Flag       | Purpose                                                               | Operational Scope                                                         |
 |:------------------ |:--------------------------------------------------------------------- |:------------------------------------------------------------------------- |
-| **`default`**      | Enables `dual-mono` by default (`default = ["dual-mono"]`).           | Production builds and baseline compilation checks.                        |
-| **`dual-mono`**    | Propagates `NeuralAmpModeler-rs/dual-mono` for stereo L/R processing. | Default feature enabled across standard builds and audio pipelines.       |
+| **`default`**      | Empty default feature set. Channel topology is a runtime choice (port configuration), not a Cargo feature. | Production builds and baseline compilation checks.                        |
+| *(removed)*      | The former `dual-mono` feature was removed with engine `5.0.0`; stereo `DualMono` processing is always compiled. | Not applicable.                                                           |
 | **`testing`**      | Propagates `NeuralAmpModeler-rs/testing`, `dep:serde`, `dep:sha2`.    | Mandatory for executing unit, integration, and verification tests.        |
 | **`heap-audit`**   | Enables counting allocators to verify 0 heap allocations in RT paths. | Used in the long suite's `heap-audit` phase and RT callback safety tests. |
 | **`rt-hardening`** | Mirrors `NeuralAmpModeler-rs/rt-hardening` for matrix uniformity.     | Unconditionally active in `[dependencies]`; opt-in feature mirror.        |
 
 ### 1.1 Dependency Graph & Binary Targets
 
-- **Engine Feature Graph**: In [`Cargo.toml`](../Cargo.toml), `NeuralAmpModeler-rs` is declared with `version = "4.0.0"`, `default-features = false, features = ["rt-hardening"]`. This ensures the engine's `dual-mono` feature is not unconditionally forced by the dependency line.
-- **`--no-default-features` Behavior**: When compiled with `--lib --no-default-features` (as tested by `utils/lints.sh`), `dual-mono` is disabled, allowing the lean single-inference mono pipeline while retaining `rt-hardening`.
+- **Engine Feature Graph**: In [`Cargo.toml`](../Cargo.toml), `NeuralAmpModeler-rs` is declared with `default-features = false, features = ["rt-hardening"]`. The engine `5.0.0` has no `dual-mono` feature; channel topology is selected at runtime through `ChannelMode`.
+- **`--no-default-features` Behavior**: Because no Cargo feature gates stereo processing any more, `--no-default-features` and default builds compile the same channel topology; only `rt-hardening` (and `testing`/`heap-audit` where requested) change the build.
 - **Target Declarations (`autobins = false`)**: All binary and bench targets are declared explicitly:
   - `nam-audio-pipe` (`src/main.rs`): Production standalone audio host.
   - `io_uring_probe` (`src/bin/io_uring_probe.rs`): Standalone capability probe for Linux `io_uring`.

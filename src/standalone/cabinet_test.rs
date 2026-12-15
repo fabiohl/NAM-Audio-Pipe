@@ -72,11 +72,7 @@ fn validates_1x1_and_gear_tags_and_accepts_wavenet_head() {
         let mut sr = [0.0f32; 8];
         slot.process_block(&mut l, &mut r, 8, false, &mut sl, &mut sr);
         // Output must reflect pure weight 0.5 * input (no amp calibration or loudness offset applied).
-        let expected_r = if cfg!(feature = "dual-mono") {
-            -0.5
-        } else {
-            0.5
-        };
+        let expected_r = if true { -0.5 } else { 0.5 };
         for (vl, vr) in l.iter().zip(r.iter()) {
             assert!((vl - 0.5).abs() < 1e-6);
             assert!((vr - expected_r).abs() < 1e-6);
@@ -491,12 +487,12 @@ fn simultaneous_resampler_wav_and_nam_enforce_single_structural_swap_per_callbac
         || CabSimAdapter::new(Box::new(ConvEngine::new(&ir, 64).expect("conv"))).expect("adapter");
     harness.push_cabsim_with_gen(
         cab_gen,
-        Some(Box::new(CabSimPair {
-            l: Box::new(make_adapter()),
-            r: Box::new(make_adapter()),
-            sample_rate: 48_000,
-            ir_is_mono: true,
-        })),
+        Some(Box::new(CabSimPair::new(
+            Box::new(make_adapter()),
+            Box::new(make_adapter()),
+            48_000,
+            true,
+        ))),
     );
     cab_nam_prod
         .push(PipeCabNamPayload::from_slot(cab_gen, nam_slot))

@@ -10,7 +10,6 @@ use neural_amp_modeler_rs::common::spsc::{
     GcItem, GcSink, RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_NEEDS_RESAMPLER_REBUILD,
     RT_STATUS_RESAMP_SWAP_PENDING, RtStatusFlags, SwapBudget, flush_gc_parking_lot,
 };
-use neural_amp_modeler_rs::math::dsp::gain_lut::GainLUT;
 
 use super::{
     STRUCTURAL_SWAPS_PER_CALLBACK, drain_cabsims_with_slot_status, drain_os_engines_with_status,
@@ -117,7 +116,6 @@ pub fn rt_quantum_prologue(
     parking_lot: &mut [Option<GcItem>; 16],
     parking_lot_dirty: &AtomicBool,
     rt_status: &Arc<RtStatusFlags>,
-    lut: &GainLUT,
 ) -> PrologueOutcome {
     // 1. Fast-path parking-lot flush. The latch is set with `Release` before
     // every cascade retirement, including items sent directly to the SPSC, so
@@ -229,11 +227,10 @@ pub fn rt_quantum_prologue(
         &mut state.gate_params,
         &mut state.threshold_open_sq,
         &mut state.threshold_close_sq,
-        lut,
         &mut state.adaptive_compute,
     );
     if state.gate_params != prev_gate_params {
-        state.apply_gate_resolution(lut);
+        state.apply_gate_resolution();
     }
 
     try_slimmable_rebuild(&mut state.adaptive_compute, rt_status);

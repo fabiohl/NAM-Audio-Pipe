@@ -255,6 +255,148 @@ pub fn pw_play_available() -> bool {
         .unwrap_or(false)
 }
 
+fn apply_pw_dir(cmd: &mut std::process::Command, runtime_dir: Option<&Path>) {
+    cmd.env("LC_ALL", "C");
+    if let Some(dir) = runtime_dir {
+        cmd.env("PIPEWIRE_RUNTIME_DIR", dir)
+            .env("XDG_RUNTIME_DIR", dir)
+            .env("PIPEWIRE_REMOTE", "pipewire-0");
+    }
+}
+
+/// Polls `pw-link <direction_flag>` until `needle` appears in the port listing.
+pub fn wait_for_pw_port_in_dir(
+    runtime_dir: Option<&Path>,
+    direction_flag: &str,
+    needle: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let mut cmd = std::process::Command::new("pw-link");
+        apply_pw_dir(&mut cmd, runtime_dir);
+        if let Ok(out) = cmd.arg(direction_flag).output()
+            && out.status.success()
+            && String::from_utf8_lossy(&out.stdout).contains(needle)
+        {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+
+/// Links two PipeWire ports with `pw-link` in the specified (or current) runtime dir.
+pub fn pw_link_ports_in_dir(
+    runtime_dir: Option<&Path>,
+    src_port: &str,
+    dst_port: &str,
+) -> Result<(), String> {
+    let mut cmd = std::process::Command::new("pw-link");
+    apply_pw_dir(&mut cmd, runtime_dir);
+    let out = cmd
+        .args([src_port, dst_port])
+        .output()
+        .map_err(|e| format!("failed to spawn pw-link {src_port} -> {dst_port}: {e}"))?;
+    if out.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("File exists") {
+        return Ok(());
+    }
+    Err(format!(
+        "pw-link {src_port} -> {dst_port} failed ({:?}): {}",
+        out.status,
+        stderr.trim()
+    ))
+}
+
+/// Links stereo `NAM-Audio-Pipe-playback` outputs into `Private-Null-Sink`.
+pub fn link_nam_playback_to_null_in_dir(
+    runtime_dir: Option<&Path>,
+    timeout: std::time::Duration,
+) -> bool {
+    if !wait_for_pw_port_in_dir(
+        runtime_dir,
+        "-o",
+        "NAM-Audio-Pipe-playback:output_FL",
+        timeout,
+    ) || !wait_for_pw_port_in_dir(runtime_dir, "-i", "Private-Null-Sink:playback_FL", timeout)
+    {
+        return false;
+    }
+    let _ = pw_link_ports_in_dir(
+        runtime_dir,
+        "NAM-Audio-Pipe-playback:output_FL",
+        "Private-Null-Sink:playback_FL",
+    );
+    let _ = pw_link_ports_in_dir(
+        runtime_dir,
+        "NAM-Audio-Pipe-playback:output_FR",
+        "Private-Null-Sink:playback_FR",
+    );
+    true
+}
+
+/// Links `Private-Null-Sink` monitors into `NAM-Audio-Pipe-input`.
+pub fn link_null_monitor_to_nam_input_in_dir(
+    runtime_dir: Option<&Path>,
+    timeout: std::time::Duration,
+) -> bool {
+    if !wait_for_pw_port_in_dir(runtime_dir, "-o", "Private-Null-Sink:monitor_FL", timeout)
+        || !wait_for_pw_port_in_dir(
+            runtime_dir,
+            "-i",
+            "NAM-Audio-Pipe-input:playback_FL",
+            timeout,
+        )
+    {
+        return false;
+    }
+    pw_link_ports_in_dir(
+        runtime_dir,
+        "Private-Null-Sink:monitor_FL",
+        "NAM-Audio-Pipe-input:playback_FL",
+    )
+    .is_ok()
+        && pw_link_ports_in_dir(
+            runtime_dir,
+            "Private-Null-Sink:monitor_FR",
+            "NAM-Audio-Pipe-input:playback_FR",
+        )
+        .is_ok()
+}
+
+/// Links a stereo tone source node's outputs to `NAM-Audio-Pipe-input` and routes playback to `Private-Null-Sink`.
+pub fn link_tone_and_playback_in_current_env(
+    tone_node: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    link_tone_to_target_in_dir(None, tone_node, "NAM-Audio-Pipe-input", timeout)
+        && link_nam_playback_to_null_in_dir(None, timeout)
+}
+
+/// Links stereo output ports of `src_node` to stereo playback ports of `dst_node`.
+pub fn link_tone_to_target_in_dir(
+    runtime_dir: Option<&Path>,
+    src_node: &str,
+    dst_node: &str,
+    timeout: std::time::Duration,
+) -> bool {
+    let src_fl = format!("{src_node}:output_FL");
+    let src_fr = format!("{src_node}:output_FR");
+    let dst_fl = format!("{dst_node}:playback_FL");
+    let dst_fr = format!("{dst_node}:playback_FR");
+    if !wait_for_pw_port_in_dir(runtime_dir, "-o", &src_fl, timeout)
+        || !wait_for_pw_port_in_dir(runtime_dir, "-i", &dst_fl, timeout)
+    {
+        return false;
+    }
+    pw_link_ports_in_dir(runtime_dir, &src_fl, &dst_fl).is_ok()
+        && pw_link_ports_in_dir(runtime_dir, &src_fr, &dst_fr).is_ok()
+}
+
 /// Initializes the `NamLogger` backend once per test binary (best-effort).
 ///
 /// The opt-in daemon-bounce tests spawn the real `run_pipewire_host` and need

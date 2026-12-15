@@ -6,7 +6,7 @@
 use anyhow::{Context, bail};
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::loader::nam_json::{NamModelData, parse_nam_json};
-use neural_amp_modeler_rs::loader::namb::parse_namb_typed;
+use neural_amp_modeler_rs::loader::namb::parse_namb;
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use std::path::Path;
 
@@ -205,29 +205,6 @@ fn resolve_cab_channel_geometry(
     }
 }
 
-/// Validates that a built `StaticModel` exposes `1 -> 1` or `1 -> 2` external
-/// channel geometry and uniform nested `Container` submodel channels.
-pub fn validate_supported_host_model_geometry(
-    model: &StaticModel,
-) -> Result<(usize, usize), (usize, usize)> {
-    let in_ch = model.in_channels();
-    let out_ch = model.num_output_channels();
-    if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
-        return Err((in_ch, out_ch));
-    }
-    if let StaticModel::Container(container) = model {
-        for (_, sub) in container.submodels() {
-            let sub_in = sub.in_channels();
-            let sub_out = sub.num_output_channels();
-            if sub_in != in_ch || sub_out != out_ch {
-                return Err((sub_in, sub_out));
-            }
-            validate_supported_host_model_geometry(sub)?;
-        }
-    }
-    Ok((in_ch, out_ch))
-}
-
 /// Validates that a parsed neural model is an externally `1 -> 1` or `1 -> 2` cabinet candidate.
 ///
 /// Composite `Sequential` chains may traverse multi-channel interior stages
@@ -260,7 +237,7 @@ pub fn parse_and_validate_cab_nam(
             parse_nam_json(text).context("Failed to parse cabinet .nam JSON")?
         }
         CabAssetKind::NambModel => {
-            parse_namb_typed(bytes).context("Failed to parse cabinet .namb binary")?
+            parse_namb(bytes).context("Failed to parse cabinet .namb binary")?
         }
         CabAssetKind::WavIr => bail!("Expected neural cabinet bytes, got WAV IR kind"),
     };

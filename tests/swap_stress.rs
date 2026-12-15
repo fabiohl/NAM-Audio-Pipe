@@ -40,7 +40,6 @@ use neural_amp_modeler_rs::dsp::pipeline::{DspBridgeReader, MAX_BRIDGE_BUF};
 
 use common::swap::*;
 
-#[cfg(feature = "dual-mono")]
 use std::sync::{Arc, Mutex};
 
 // ── 1. Concurrent soak: atomicity, no inversion, no starvation ──────────────
@@ -50,7 +49,6 @@ use std::sync::{Arc, Mutex};
 /// runs continuous audio. Asserts after every callback: L/R channel counts
 /// never desync (atomic pairing), the audio frame counter advances (no
 /// starvation), and the burst is eventually absorbed.
-#[cfg(feature = "dual-mono")]
 fn run_concurrent_soak(total_swaps: usize, callbacks: usize) {
     let mut harness = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
     harness.push_load_model(Some(linear_a()), Some(linear_b()), 1.0, 1.0, SAMPLE_RATE);
@@ -228,7 +226,6 @@ fn run_concurrent_soak(total_swaps: usize, callbacks: usize) {
 }
 
 /// Fast concurrent soak: the default quick-suite pass.
-#[cfg(feature = "dual-mono")]
 #[test]
 fn swap_soak_concurrent_atomicity_and_no_starvation() {
     run_concurrent_soak(4_000, 12_000);
@@ -236,7 +233,6 @@ fn swap_soak_concurrent_atomicity_and_no_starvation() {
 
 /// Extended concurrent soak: 10× swap traffic and 10× callback volume for the
 /// long suite (Phase 1 of `tests-long.sh`). Long-running — `#[ignore]`d.
-#[cfg(feature = "dual-mono")]
 #[test]
 #[ignore = "long: concurrent model/IR swap stress"]
 fn swap_soak_extended_concurrent_stress() {
@@ -248,7 +244,6 @@ fn swap_soak_extended_concurrent_stress() {
 /// Final-state proof: after a pair (A on L, B on R) is installed and settles,
 /// the L output tracks A's steady-state gain (+1.875·x) and the R output tracks
 /// B's (−0.16·x). If the channels were inverted, L would track B instead.
-#[cfg(feature = "dual-mono")]
 #[test]
 fn swap_no_channel_inversion_with_linear_tags() {
     let mut h = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
@@ -299,7 +294,6 @@ fn swap_no_channel_inversion_with_linear_tags() {
 
 /// Pushes an output gain and verifies BOTH channels scale by exactly the same
 /// factor relative to the unity-gain baseline — no L/R gain imbalance.
-#[cfg(feature = "dual-mono")]
 #[test]
 fn swap_gain_balance_symmetric() {
     let mut h = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
@@ -567,7 +561,7 @@ fn swap_soak_heap_audit_zero_alloc() {
 #[cfg(feature = "heap-audit")]
 fn wavenet_dyn_fixture(slimmable: bool) -> Box<neural_amp_modeler_rs::models::StaticModel> {
     use neural_amp_modeler_rs::SystemSnapshot;
-    use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model_from_bytes};
+    use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
 
     let raw = include_str!("fixtures/models/wavenet_dyn_free.nam");
     let json = if slimmable {
@@ -579,13 +573,10 @@ fn wavenet_dyn_fixture(slimmable: bool) -> Box<neural_amp_modeler_rs::models::St
     } else {
         raw.to_owned()
     };
-    let loaded = load_and_build_model_from_bytes(
-        json.as_bytes(),
-        &SystemSnapshot::capture(),
-        true,
-        LoadOptions::default(),
-    )
-    .expect("wavenet dyn fixture must load");
+    let loaded = ModelLoader::from_bytes(json.as_bytes())
+        .channel_mode(ChannelMode::DualMono)
+        .load(&SystemSnapshot::capture())
+        .expect("wavenet dyn fixture must load");
     loaded.model_l.expect("mono fixture yields a left model")
 }
 

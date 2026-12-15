@@ -527,16 +527,22 @@ fn discard_if_marked_without_seat_counts_and_returns_true() {
     }
 
     let exe = std::env::current_exe().expect("test binary path");
-    let status = std::process::Command::new(exe)
+    let output = std::process::Command::new(exe)
         .args([
             "discard_if_marked_without_seat_counts_and_returns_true",
             "--nocapture",
             "--test-threads=1",
         ])
         .env("NAM_PW_DISCARD_NO_SEAT_CHILD", "1")
-        .status()
+        .output()
         .expect("spawn isolated child test");
-    assert!(status.success(), "isolated no-seat child failed: {status}");
+    assert!(
+        output.status.success(),
+        "isolated no-seat child failed: {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn discard_without_seat_child_body() {

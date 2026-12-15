@@ -192,7 +192,6 @@ pub(crate) fn run_capture_dsp_pipeline(
     // this stage only applies gain/mono detection; the unified gate owns gating.
     let saved_process_mono = *ctx.process_mono;
     if amp_is_1to2 {
-        #[cfg(feature = "dual-mono")]
         for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter()) {
             *l += *r;
         }

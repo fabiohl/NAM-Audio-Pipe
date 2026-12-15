@@ -29,7 +29,7 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::loader::nam_json::{WeightsLayout, parse_nam_json};
 use neural_amp_modeler_rs::loader::namb_encoder::encode_namb;
-use neural_amp_modeler_rs::loader::{LoadOptions, load_and_build_model};
+use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
 use neural_amp_modeler_rs::testing::perceptual::compute_esr;
 use neural_amp_modeler_rs::testing::reference_oracle::{PrecisionConfig, oracle_forward};
 use std::path::{Path, PathBuf};
@@ -71,8 +71,10 @@ fn drive_harness(
     stimulus: &[f32],
 ) -> Vec<f32> {
     let sys = SystemSnapshot::capture();
-    let loaded = load_and_build_model(model_path, &sys, true, LoadOptions::default())
-        .expect("load_and_build_model");
+    let loaded = ModelLoader::from_path(model_path)
+        .channel_mode(ChannelMode::DualMono)
+        .load(&sys)
+        .expect("model load");
     let meta = ModelCalibrationMeta {
         has_model: true,
         loudness: loaded.loudness(),
@@ -333,15 +335,17 @@ fn pipe_gate_evaluates_raw_input_and_cabsim_stays_independent() {
 
     let mut ir_samples = vec![0.0f32; 256];
     ir_samples[0] = 1.0;
-    let make_pair = || CabSimPair {
-        l: Box::new(
-            CabSimAdapter::new(Box::new(ConvEngine::new(&ir_samples, 128).unwrap())).unwrap(),
-        ),
-        r: Box::new(
-            CabSimAdapter::new(Box::new(ConvEngine::new(&ir_samples, 128).unwrap())).unwrap(),
-        ),
-        sample_rate: 48_000,
-        ir_is_mono: true,
+    let make_pair = || {
+        CabSimPair::new(
+            Box::new(
+                CabSimAdapter::new(Box::new(ConvEngine::new(&ir_samples, 128).unwrap())).unwrap(),
+            ),
+            Box::new(
+                CabSimAdapter::new(Box::new(ConvEngine::new(&ir_samples, 128).unwrap())).unwrap(),
+            ),
+            48_000,
+            true,
+        )
     };
 
     // Wait past gate hold + fade + 256-sample IR drain on 0.002 (-54 dBFS)

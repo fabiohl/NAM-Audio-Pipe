@@ -4,7 +4,8 @@
 //! CLI domain contracts, input validators, path expansion, and help rendering.
 
 use crate::standalone::colors::Colorize;
-use neural_amp_modeler_rs::math::constants::GAIN_MIN_DB;
+// Gain floor for gate thresholds (previously engine-provided).
+const GAIN_MIN_DB: f32 = -96.0;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 

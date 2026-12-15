@@ -58,7 +58,6 @@ use neural_amp_modeler_rs::dsp::pipeline::{
 };
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
-use neural_amp_modeler_rs::math::dsp::gain_lut::{GainLUT, get_gain_lut};
 use neural_amp_modeler_rs::models::StaticModel;
 
 use rtrb::{Consumer, Producer};
@@ -173,12 +172,7 @@ impl SwapProducer {
         l: Box<StaticModel>,
         r: Option<Box<StaticModel>>,
     ) {
-        let pair = Box::new(SlimModelPair {
-            generation,
-            channels,
-            l: Some(l),
-            r,
-        });
+        let pair = Box::new(SlimModelPair::new(generation, channels, Some(l), r));
         self.attempted.fetch_add(1, Ordering::Relaxed);
         if self.slimmable_producer.push(pair).is_ok() {
             self.enqueued.fetch_add(1, Ordering::Relaxed);
@@ -201,7 +195,7 @@ impl SwapProducer {
     pub fn push_cabsim_with_gen(&mut self, generation: u64, pair: Option<Box<CabSimPair>>) {
         let result = self
             .cabsim_producer
-            .push(Box::new(CabSimSwapPayload { generation, pair }));
+            .push(Box::new(CabSimSwapPayload::new(generation, pair)));
         self.count_push(result);
     }
 
@@ -216,11 +210,11 @@ impl SwapProducer {
 
     /// Pushes an oversampling engine pair with explicit generation timestamp.
     pub fn push_os_with_gen(&mut self, generation: u64, l: OversampleEngine, r: OversampleEngine) {
-        let result = self.os_producer.push(Box::new(OsEnginePair {
+        let result = self.os_producer.push(Box::new(OsEnginePair::new(
             generation,
-            l: Box::new(l),
-            r: Box::new(r),
-        }));
+            Box::new(l),
+            Box::new(r),
+        )));
         self.count_push(result);
     }
 
@@ -235,17 +229,17 @@ impl SwapProducer {
             .rt_status
             .requested_rate_generation
             .load(Ordering::Acquire);
-        let resampler = Box::new(NamResampler::new_simple(host_rate, nam_rate)?);
+        let resampler = Box::new(NamResampler::new(host_rate, nam_rate)?);
         let stream = Box::new(StreamingResampleBuffer::new(
             host_rate,
             nam_rate,
             MAX_RESAMP_BUF,
         )?);
-        let result = self.resampler_producer.push(Box::new(ResamplerSwapPayload {
-            generation,
-            resampler,
-            stream,
-        }));
+        let result = self
+            .resampler_producer
+            .push(Box::new(ResamplerSwapPayload::new(
+                generation, resampler, stream,
+            )));
         self.count_push(result);
         Ok(())
     }
@@ -292,7 +286,6 @@ pub struct SwapRtSide {
     /// once by [`Drop`]; callers must join/stop the RT thread before dropping
     /// this side (see the `RtSwapHarness` constructors).
     pub bridge: NonNull<DspBridge>,
-    pub lut: &'static GainLUT,
     /// Last host rate applied by `run_callback`.
     current_host_rate: u32,
     /// `n_pw` of the most recent `run_callback` (valid output frames).
@@ -329,7 +322,6 @@ impl SwapRtSide {
             &mut self.parking_lot,
             &self.parking_lot_dirty,
             &self.rt_status,
-            self.lut,
         )
     }
 
@@ -880,7 +872,7 @@ impl RtSwapHarness {
             neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 0.0);
         state.smoother_cal_out =
             neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 0.0);
-        state.resampler = Box::new(NamResampler::new_simple(host_rate, nam_rate)?);
+        state.resampler = Box::new(NamResampler::new(host_rate, nam_rate)?);
         state.stream = Box::new(StreamingResampleBuffer::new(
             host_rate,
             nam_rate,
@@ -937,7 +929,6 @@ impl RtSwapHarness {
             rt_status: spsc.rt_status,
             stream_status: Arc::clone(&stream_status),
             bridge,
-            lut: get_gain_lut(),
             current_host_rate: host_rate,
             last_n_pw: 0,
         };

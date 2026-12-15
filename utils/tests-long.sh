@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # tests-long.sh — long audit suite: soak, RT, live PipeWire, io_uring, offline parity and artifact certification. Classe B.
 # Uso: utils/tests-long.sh [--strict] [--artifact] [--only <nome>[,<nome>]] [-h|--help]
-# Orçamento: 405  # extração de evidências env + staging run-scoped, promoção atômica dos recibos e paranoid pós-validação
+# Orçamento: 430  # extração de evidências env + staging run-scoped, execução real do artefato em rt-deadline e PrivatePipewire em pw-live/recording
 # AI AGENTS MUST NEVER EXECUTE THIS SCRIPT DIRECTLY: execution is reserved for the human operator.
 # Structural validation is limited to --help.
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
@@ -261,11 +261,22 @@ body_heap_audit() {
 body_rt_deadline() {
     local to="$1"
     if [ ! -f tests/rt_metrics.rs ]; then NOT_RUN=1; pre_gap rt_metrics_harness_missing; return 0; fi
-    if [ "$USE_ARTIFACT" = 1 ]; then pre_gap rt_deadline_binary_not_executed; fi
     run_cmd "$to" cargo test --locked --features testing --release --no-run --test rt_metrics || return 1
-    run_rt_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
-        --test rt_metrics -- deadline --ignored --nocapture --test-threads=1 || return 1
-    REQS+=(rt_deadline rt_deadline_full)
+    if [ "$USE_ARTIFACT" = 1 ]; then
+        local pre_hash post_hash
+        pre_hash=$(sha256sum "$ARTIFACT_PATH") || return 1
+        [ "${pre_hash%% *}" = "$ARTIFACT_SHA256" ] || { echo "ARTIFACT SHA mismatch before rt-deadline" >&2; return 1; }
+        NAM_ARTIFACT_BIN="$ARTIFACT_PATH" NAM_ARTIFACT_SHA256="$ARTIFACT_SHA256" NAM_RT_REQUIRE_ARTIFACT=1 \
+            run_rt_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
+                --test rt_metrics -- deadline --ignored --nocapture --test-threads=1 || return 1
+        post_hash=$(sha256sum "$ARTIFACT_PATH") || return 1
+        [ "${post_hash%% *}" = "$ARTIFACT_SHA256" ] || { echo "ARTIFACT SHA mismatch after rt-deadline" >&2; return 1; }
+        REQS+=(rt_deadline rt_deadline_full rt_deadline_binary)
+    else
+        run_rt_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
+            --test rt_metrics -- deadline --ignored --nocapture --test-threads=1 --skip rt_deadline_artifact_binary || return 1
+        REQS+=(rt_deadline rt_deadline_full)
+    fi
 }
 body_rt_jitter() {
     local to="$1"
@@ -296,20 +307,11 @@ body_pw_resilience() {
 }
 body_pw_live() {
     local to="$1"
-    # D10 (S6-06): tests that attach to the host PipeWire daemon are
-    # suspended; only the PrivatePipewire-based contract validator runs.
-    pre_gap pw_live_host_daemon_suspended
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
         --test pw_integration --test service_resilience -- \
-        --ignored --test-threads=1 --nocapture \
-        --skip test_pipewire_integration \
-        --skip test_pipewire_follower_chain_ordering \
-        --skip test_pipewire_non_silent_output_and_gate_silence_transition \
-        --skip sigterm_subprocess_finalizes_wav_gracefully \
-        --skip sigterm_subprocess_finalizes_wav_gracefully_gate_off \
-        --skip double_signal_burst_within_grace_window_stays_graceful || return 1
-    TGTS+=(tests/pw_integration.rs)
-    REQS+=(pipewire_contract_validator)
+        --ignored --test-threads=1 --nocapture || return 1
+    TGTS+=(tests/pw_integration.rs tests/service_resilience.rs)
+    REQS+=(pipewire_contract_validator sigterm_acceptance double_signal)
 }
 body_recording() {
     local to="$1" probe_rc=0
@@ -319,7 +321,7 @@ body_recording() {
         1) NOT_RUN=1; pre_gap recording_io_uring_kernel_unsupported; return 0 ;;
         *) return 1 ;;
     esac
-    if ! command -v pw-cli >/dev/null 2>&1 || ! timeout 5 pw-cli info 0 >/dev/null 2>&1; then
+    if ! command -v pipewire >/dev/null 2>&1 || ! command -v pw-play >/dev/null 2>&1 || ! command -v pw-link >/dev/null 2>&1; then
         NOT_RUN=1; pre_gap recording_pipewire_daemon_unavailable; return 0
     fi
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \

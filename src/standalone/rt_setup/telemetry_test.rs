@@ -572,7 +572,8 @@ fn test_5_stage_latency_metrics_and_telemetry_reporting() {
 /// The end-to-end capture↦playback observation uses the log-linear
 /// `LatencyHistogram` (≤ 12.5 % per-bin error), so a right-skewed distribution
 /// resolves **distinct** p50 and p99. The pre-migration power-of-two
-/// `AtomicHistogram` collapsed both onto the same bin edge, hiding tail
+/// The log-linear `LatencyHistogram` resolves distinct percentiles where the
+/// removed power-of-two histogram collapsed both onto the same bin edge, hiding tail
 /// regressions in the E2E gate.
 #[test]
 fn test_e2e_histogram_resolves_distinct_percentiles() {
@@ -1299,7 +1300,7 @@ fn gate_transition_throttle_does_not_rate_limit_spaced_transitions() {
 
 #[test]
 fn latency_histogram_reset_is_per_bucket_atomic_under_concurrent_record() {
-    use neural_amp_modeler_rs::dsp::telemetry::AtomicHistogram;
+    use neural_amp_modeler_rs::dsp::telemetry::LatencyHistogram;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
@@ -1308,7 +1309,7 @@ fn latency_histogram_reset_is_per_bucket_atomic_under_concurrent_record() {
     // `reset()` (swap per bucket) and `latency_summary()`. No bucket can be
     // observed torn and neither side blocks; a sample racing the sweep may be
     // dropped (best-effort reset), which this test tolerates by construction.
-    let hist = Arc::new(AtomicHistogram::new());
+    let hist = Arc::new(LatencyHistogram::new());
     let stop = Arc::new(AtomicBool::new(false));
 
     let writer_hist = Arc::clone(&hist);
@@ -1487,7 +1488,7 @@ fn dsp_core_log_linear_histogram_resolves_sub_octave_p50_and_resets() {
     };
 
     // Both 380 µs and 480 µs fall in the single power-of-2 bucket [256 µs, 512 µs),
-    // which would snap p50 to max on AtomicHistogram; log-linear dsp_hist keeps them separate.
+    // which would snap p50 to max on a power-of-two histogram; log-linear dsp_hist keeps them separate.
     for _ in 0..100 {
         stream_status.dsp_hist.record(380_000);
         rt_status.latency_hist.record(380_000);

@@ -39,6 +39,7 @@ impl From<std::io::Error> for PrivatePwError {
 /// An isolated, sandboxed PipeWire daemon instance running in a temporary directory.
 pub struct PrivatePipewire {
     child: Option<Child>,
+    wp_child: Option<Child>,
     dir: PathBuf,
 }
 
@@ -73,12 +74,57 @@ context.modules = [
     { name = libpipewire-module-client-node }
     { name = libpipewire-module-access }
     { name = libpipewire-module-adapter }
-    { name = libpipewire-module-link-factory }
+  { name = libpipewire-module-link-factory }
+  { name = libpipewire-module-spa-node-factory }
+  { name = libpipewire-module-session-manager }
+]
+context.objects = [
+    {
+        factory = spa-node-factory
+        args = {
+            factory.name    = support.node.driver
+            node.name       = "Dummy-Driver"
+            priority.driver = 20000
+        }
+    }
+    {
+        factory = adapter
+        args = {
+            factory.name     = support.null-audio-sink
+            node.name        = "Private-Null-Sink"
+            node.description = "Private Null Sink"
+            media.class      = "Audio/Sink"
+            object.linger    = true
+            monitor.channel-volumes = true
+            audio.position   = [ FL FR ]
+        }
+    }
 ]
 "#;
         fs::write(&conf_path, minimal_conf)?;
 
-        let mut instance = Self { child: None, dir };
+        let wp_conf_dir = dir.join("wireplumber").join("wireplumber.conf.d");
+        fs::create_dir_all(&wp_conf_dir)?;
+        let wp_conf = r#"
+wireplumber.profiles = {
+  main = {
+    support.dbus = disabled
+    monitor.alsa = disabled
+    monitor.alsa-midi = disabled
+    monitor.bluez = disabled
+    monitor.bluez-midi = disabled
+    monitor.v4l2 = disabled
+    monitor.libcamera = disabled
+  }
+}
+"#;
+        fs::write(wp_conf_dir.join("isolated.conf"), wp_conf)?;
+
+        let mut instance = Self {
+            child: None,
+            wp_child: None,
+            dir,
+        };
         instance.spawn_daemon(&conf_path)?;
         Ok(instance)
     }
@@ -98,6 +144,7 @@ context.modules = [
         // Wait for socket to become available within 5 seconds
         let socket = self.socket_path();
         let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ready = false;
         while Instant::now() < deadline {
             if socket.exists() {
                 let mut cmd = Command::new("pw-cli");
@@ -105,21 +152,52 @@ context.modules = [
                 cmd.args(["info", "0"])
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                if let Ok(st) = cmd.status() {
-                    if st.success() {
-                        return Ok(());
-                    }
-                } else {
-                    std::thread::sleep(Duration::from_millis(50));
-                    return Ok(());
+                if let Ok(st) = cmd.status()
+                    && st.success()
+                {
+                    ready = true;
+                    break;
                 }
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        if !ready {
+            return Err(PrivatePwError::Timeout(
+                "private pipewire socket pipewire-0 did not appear within 5s".into(),
+            ));
+        }
 
-        Err(PrivatePwError::Timeout(
-            "private pipewire socket pipewire-0 did not appear within 5s".into(),
-        ))
+        if Command::new("wireplumber")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+        {
+            let mut wp_cmd = Command::new("wireplumber");
+            self.apply_envs(&mut wp_cmd);
+            wp_cmd
+                .env("HOME", &self.dir)
+                .env("XDG_CONFIG_HOME", &self.dir)
+                .env("XDG_STATE_HOME", &self.dir)
+                .env("XDG_CACHE_HOME", &self.dir)
+                .env("DBUS_SESSION_BUS_ADDRESS", "")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            let wp = wp_cmd.spawn()?;
+            self.wp_child = Some(wp);
+            if !self.wait_for_port(
+                "-i",
+                "Private-Null-Sink:playback_FL",
+                Duration::from_secs(5),
+            ) {
+                return Err(PrivatePwError::Timeout(
+                    "private wireplumber did not expose Private-Null-Sink ports within 5s".into(),
+                ));
+            }
+        }
+
+        Ok(())
     }
 
     /// Path to the isolated temporary runtime directory.
@@ -144,16 +222,18 @@ context.modules = [
             .env("PIPEWIRE_REMOTE", "pipewire-0");
     }
 
-    /// Kills the daemon child process immediately with `SIGKILL` and reaps it.
+    /// Kills the daemon and session manager child processes immediately with `SIGKILL` and reaps them.
     pub fn kill_hard(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let pid = child.id() as libc::pid_t;
-            // SAFETY: `pid` comes from the owned `Child` handle and no memory is
-            // dereferenced; the child is reaped right after.
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+        for handle in [&mut self.wp_child, &mut self.child] {
+            if let Some(mut child) = handle.take() {
+                let pid = child.id() as libc::pid_t;
+                // SAFETY: `pid` comes from the owned `Child` handle and no memory is
+                // dereferenced; the child is reaped right after.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
         }
     }
 
@@ -219,6 +299,26 @@ context.modules = [
         self.wait_for_nam_sink_matching(timeout, None)
     }
 
+    /// Waits until `pw-link <direction_flag>` output contains `needle`.
+    pub fn wait_for_port(&self, direction_flag: &str, needle: &str, timeout: Duration) -> bool {
+        crate::common::wait_for_pw_port_in_dir(Some(&self.dir), direction_flag, needle, timeout)
+    }
+
+    /// Creates a PipeWire link between `src_port` and `dst_port` inside the private graph.
+    pub fn link_ports(&self, src_port: &str, dst_port: &str) -> Result<(), String> {
+        crate::common::pw_link_ports_in_dir(Some(&self.dir), src_port, dst_port)
+    }
+
+    /// Links `NAM-Audio-Pipe-playback` outputs to `Private-Null-Sink` so streams negotiate and advance cleanly.
+    pub fn link_nam_playback_to_null_sink(&self, timeout: Duration) -> bool {
+        crate::common::link_nam_playback_to_null_in_dir(Some(&self.dir), timeout)
+    }
+
+    /// Links `Private-Null-Sink` monitors into `NAM-Audio-Pipe-input` playback ports.
+    pub fn link_null_monitor_to_nam_input(&self, timeout: Duration) -> bool {
+        crate::common::link_null_monitor_to_nam_input_in_dir(Some(&self.dir), timeout)
+    }
+
     /// Spawns `pw-play` connected to the private daemon playing `wav` into
     /// `NAM-Audio-Pipe-input` sink with volume 0 (silent stream).
     pub fn spawn_tone(&self, wav: &Path) -> Option<Child> {
@@ -231,6 +331,62 @@ context.modules = [
             .spawn()
             .ok()
     }
+}
+
+/// Runs `f` in a child invocation of the current test binary bound to a fresh [`PrivatePipewire`].
+///
+/// Inside the child process (`NAM_PRIVATE_PW_CHILD` set before `main`), `f()` runs directly so
+/// in-process `libpipewire` clients connect to the private daemon without calling `std::env::set_var`.
+pub fn run_in_private_pw<F: FnOnce()>(test_name: &str, gap_marker: &str, f: F) {
+    if std::env::var_os("NAM_PRIVATE_PW_CHILD").is_some() {
+        f();
+        return;
+    }
+
+    let pw = match PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(PrivatePwError::BinaryMissing) => {
+            if !gap_marker.is_empty() {
+                println!("TEST_RESULT[{gap_marker}]=GAP:pipewire_binary_missing");
+            }
+            eprintln!("SKIP: pipewire binary is missing");
+            return;
+        }
+        Err(e) => panic!("failed to start private pipewire for {test_name}: {e:?}"),
+    };
+
+    let exe = std::env::current_exe().expect("resolve current test executable");
+    let mut cmd = Command::new(exe);
+    pw.apply_envs(&mut cmd);
+    cmd.env("NAM_PRIVATE_PW_CHILD", pw.dir()).args([
+        "--include-ignored",
+        "--exact",
+        test_name,
+        "--nocapture",
+    ]);
+    let output = cmd.output().expect("spawn isolated test child");
+
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !is_libtest_noise(line) {
+            println!("{line}");
+        }
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.is_empty() {
+        eprint!("{stderr}");
+    }
+    assert!(
+        output.status.success(),
+        "isolated PrivatePipewire child failed for {test_name} ({:?})",
+        output.status
+    );
+}
+
+fn is_libtest_noise(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    trimmed.starts_with("running ")
+        || trimmed.starts_with("test result:")
+        || (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
 }
 
 impl Drop for PrivatePipewire {

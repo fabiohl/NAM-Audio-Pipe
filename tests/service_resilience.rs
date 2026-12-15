@@ -120,11 +120,17 @@ impl Drop for ChildGuard {
 /// capture directory is pinned explicitly with `--record-dir <cwd>` so the
 /// recording worker writes `capture_*.wav` into the temp `cwd` regardless of the
 /// ambient `$XDG_MUSIC_DIR`/`$HOME`.
-fn spawn_host(args: &[&str], cwd: &std::path::Path) -> (ChildGuard, std::path::PathBuf) {
+fn spawn_host_in_pw(
+    pw: &common::private_pw::PrivatePipewire,
+    args: &[&str],
+    cwd: &std::path::Path,
+) -> (ChildGuard, std::path::PathBuf) {
     let stderr_path = cwd.join("child-stderr.log");
     let stderr_file =
         std::fs::File::create(&stderr_path).expect("failed to create child stderr log");
-    let child = Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"))
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"));
+    pw.apply_envs(&mut cmd);
+    let child = cmd
         .args(args)
         .arg("--record-dir")
         .arg(cwd)
@@ -224,32 +230,62 @@ fn generate_tone_wav(path: &std::path::Path) {
     writer.finalize().expect("finalize tone wav");
 }
 
-/// Spawns `pw-play` playing `wav` into the NAM capture sink so the graph
-/// deterministically schedules the capture node and opens the noise gate.
-fn spawn_tone(wav: &std::path::Path) -> Option<Child> {
-    Command::new("pw-play")
-        .args(["--target", "NAM-Audio-Pipe-input", "--volume", "1.0"])
+/// Spawns `pw-play` against the private PipeWire daemon and links its ports explicitly
+/// into `NAM-Audio-Pipe-input` so the graph schedules without WirePlumber.
+fn spawn_tone_in_pw(
+    runtime_dir: &std::path::Path,
+    node_name: &str,
+    wav: &std::path::Path,
+) -> Option<Child> {
+    let child = Command::new("pw-play")
+        .env("PIPEWIRE_RUNTIME_DIR", runtime_dir)
+        .env("XDG_RUNTIME_DIR", runtime_dir)
+        .env("PIPEWIRE_REMOTE", "pipewire-0")
+        .args([
+            "-P",
+            &format!("node.name={node_name} node.autoconnect=false"),
+            "--volume",
+            "1.0",
+        ])
         .arg(wav)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .ok()
+        .ok()?;
+    assert!(
+        common::link_tone_to_target_in_dir(
+            Some(runtime_dir),
+            node_name,
+            "NAM-Audio-Pipe-input",
+            Duration::from_secs(5),
+        ),
+        "failed to link {node_name} into NAM-Audio-Pipe-input in PrivatePipewire"
+    );
+    Some(child)
 }
 
 /// RAII attachment of the tone process (killed on drop, even on panic).
 struct ToneAttacher {
+    runtime_dir: std::path::PathBuf,
+    node_name: String,
     wav: std::path::PathBuf,
     child: Option<Child>,
 }
 
 impl ToneAttacher {
-    fn new(wav: std::path::PathBuf) -> Self {
-        Self { wav, child: None }
+    fn new(runtime_dir: std::path::PathBuf, wav: std::path::PathBuf) -> Self {
+        let node_name = format!("nam_resilience_tone_{}", std::process::id());
+        Self {
+            runtime_dir,
+            node_name,
+            wav,
+            child: None,
+        }
     }
 
     fn attach(&mut self) {
         if self.child.is_none() {
-            self.child = spawn_tone(&self.wav);
+            self.child = spawn_tone_in_pw(&self.runtime_dir, &self.node_name, &self.wav);
         }
     }
 }
@@ -397,18 +433,19 @@ fn assert_valid_finalized_wav(path: &std::path::Path, expect_silence: bool) {
 ///   **closed** `data` chunk and **bit-exact** finite samples (see
 ///   [`assert_valid_finalized_wav`]).
 ///
-/// Requires a running PipeWire daemon, `pw-play` and `io_uring`. Runs in
-/// PHASE8 of `utils/tests-long.sh`.
-// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
-#[expect(unreachable_code)]
+/// Requires `pipewire`, `pw-play` and `io_uring`. Runs in PHASE8 of `utils/tests-long.sh`
+/// against an isolated [`common::private_pw::PrivatePipewire`] daemon.
 #[test]
-#[ignore = "requires a running PipeWire daemon + pw-play + io_uring; runs in tests-long PHASE8"]
+#[ignore = "requires pipewire + pw-play + io_uring; runs in tests-long PHASE8"]
 fn sigterm_subprocess_finalizes_wav_gracefully() {
-    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
-    assert!(
-        common::probe_pipewire_daemon(),
-        "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"
-    );
+    let pw = match common::private_pw::PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(common::private_pw::PrivatePwError::BinaryMissing) => {
+            println!("TEST_RESULT[sigterm_acceptance]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),
+    };
     assert!(
         common::pw_play_available(),
         "pw-play is required; utils/tests-long.sh must declare this capability gap before running the test"
@@ -428,16 +465,18 @@ fn sigterm_subprocess_finalizes_wav_gracefully() {
 
     let tone_path = dir.join("tone.wav");
     generate_tone_wav(&tone_path);
-    let mut tone = ToneAttacher::new(tone_path);
+    let mut tone = ToneAttacher::new(pw.dir().to_path_buf(), tone_path);
 
-    let (mut child, stderr_path) = spawn_host(&["--record"], &dir);
+    let (mut child, stderr_path) = spawn_host_in_pw(&pw, &["--record"], &dir);
 
-    // Attach the tone only once the capture sink is registered in the graph
-    // (same fail-closed discipline as pw_integration: a daemon loss here is a
-    // defect, not a skip — the probe above already gated on the daemon).
     assert!(
-        common::wait_for_nam_sink_pid(Duration::from_secs(10), child.id()),
-        "host capture sink never registered; stderr:\n{}",
+        pw.wait_for_nam_sink_pid(child.id(), Duration::from_secs(10)),
+        "host capture sink never registered in PrivatePipewire; stderr:\n{}",
+        read_child_stderr(&stderr_path)
+    );
+    assert!(
+        pw.link_nam_playback_to_null_sink(Duration::from_secs(5)),
+        "failed to link NAM-Audio-Pipe-playback to Private-Null-Sink; stderr:\n{}",
         read_child_stderr(&stderr_path)
     );
     tone.attach();
@@ -470,19 +509,20 @@ fn sigterm_subprocess_finalizes_wav_gracefully() {
     eprintln!("TEST_RESULT[sigterm_acceptance]=PASS");
 }
 
-/// Spawns `nam-audio-pipe --record --gate off` under live PipeWire, drives the
+/// Spawns `nam-audio-pipe --record --gate off` under `PrivatePipewire`, drives the
 /// capture sink, sends `SIGTERM` via `libc::kill`, and proves graceful exit 0
 /// and full WAV finalization with silence preserved.
-// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
-#[expect(unreachable_code)]
 #[test]
-#[ignore = "requires a running PipeWire daemon + pw-play + io_uring; runs in tests-long PHASE8"]
+#[ignore = "requires pipewire + pw-play + io_uring; runs in tests-long PHASE8"]
 fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
-    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
-    assert!(
-        common::probe_pipewire_daemon(),
-        "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"
-    );
+    let pw = match common::private_pw::PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(common::private_pw::PrivatePwError::BinaryMissing) => {
+            println!("TEST_RESULT[sigterm_acceptance]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),
+    };
     assert!(
         common::pw_play_available(),
         "pw-play is required; utils/tests-long.sh must declare this capability gap before running the test"
@@ -502,13 +542,18 @@ fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
 
     let tone_path = dir.join("tone.wav");
     generate_tone_wav(&tone_path);
-    let mut tone = ToneAttacher::new(tone_path);
+    let mut tone = ToneAttacher::new(pw.dir().to_path_buf(), tone_path);
 
-    let (mut child, stderr_path) = spawn_host(&["--record", "--gate", "off"], &dir);
+    let (mut child, stderr_path) = spawn_host_in_pw(&pw, &["--record", "--gate", "off"], &dir);
 
     assert!(
-        common::wait_for_nam_sink_pid(Duration::from_secs(10), child.id()),
-        "host capture sink never registered; stderr:\n{}",
+        pw.wait_for_nam_sink_pid(child.id(), Duration::from_secs(10)),
+        "host capture sink never registered in PrivatePipewire; stderr:\n{}",
+        read_child_stderr(&stderr_path)
+    );
+    assert!(
+        pw.link_nam_playback_to_null_sink(Duration::from_secs(5)),
+        "failed to link NAM-Audio-Pipe-playback to Private-Null-Sink; stderr:\n{}",
         read_child_stderr(&stderr_path)
     );
     tone.attach();
@@ -555,18 +600,18 @@ fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
 /// level by the staged-handler subprocess test (`signals.rs`); a healthy
 /// service teardown completes in ~100 ms and can never reach that stage.
 ///
-/// Requires a running PipeWire daemon (to bring the host up). Runs in PHASE8
-/// of `utils/tests-long.sh`.
-// D10: corpo preservado para a migração PrivatePipewire (backlog A3b); nunca executável enquanto suspenso.
-#[expect(unreachable_code)]
+/// Requires `pipewire` (private daemon). Runs in PHASE8 of `utils/tests-long.sh`.
 #[test]
-#[ignore = "requires a running PipeWire daemon; runs in tests-long PHASE8"]
+#[ignore = "requires pipewire; runs in tests-long PHASE8"]
 fn double_signal_burst_within_grace_window_stays_graceful() {
-    panic!("suspenso por D10 (S6-06); requer PrivatePipewire (backlog A3b)");
-    assert!(
-        common::probe_pipewire_daemon(),
-        "PipeWire daemon is required; utils/tests-long.sh must declare this capability gap before running the test"
-    );
+    let pw = match common::private_pw::PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(common::private_pw::PrivatePwError::BinaryMissing) => {
+            println!("TEST_RESULT[double_signal]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),
+    };
 
     let _lock = common::TEST_MUTEX
         .lock()
@@ -576,13 +621,13 @@ fn double_signal_burst_within_grace_window_stays_graceful() {
     let dir = common::temp_dir();
     let _guard = common::DirGuard::new(dir.clone());
 
-    let (mut child, stderr_path) = spawn_host(&["--fail-fast"], &dir);
+    let (mut child, stderr_path) = spawn_host_in_pw(&pw, &["--fail-fast"], &dir);
     // Wait until the signal handler is installed (full host startup, sink
     // registered) so the signals are handled cooperatively, not by the
     // default SIGTERM disposition.
     assert!(
-        common::wait_for_nam_sink_pid(Duration::from_secs(10), child.id()),
-        "host capture sink never registered; stderr:\n{}",
+        pw.wait_for_nam_sink_pid(child.id(), Duration::from_secs(10)),
+        "host capture sink never registered in PrivatePipewire; stderr:\n{}",
         read_child_stderr(&stderr_path)
     );
 

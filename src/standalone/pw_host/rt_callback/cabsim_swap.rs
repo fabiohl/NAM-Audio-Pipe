@@ -293,12 +293,12 @@ fn make_pair(ir: &[f32], partition: usize, rate: u32) -> CabSimPair {
         let engine = ConvEngine::new(ir, partition).unwrap();
         CabSimAdapter::new(Box::new(engine)).unwrap()
     };
-    CabSimPair {
-        l: Box::new(make_adapter()),
-        r: Box::new(make_adapter()),
-        sample_rate: rate,
-        ir_is_mono: true,
-    }
+    CabSimPair::new(
+        Box::new(make_adapter()),
+        Box::new(make_adapter()),
+        rate,
+        true,
+    )
 }
 
 #[cfg(test)]

@@ -1718,7 +1718,7 @@ fn gate_custom_threshold_config_runs_without_panic_or_regression() {
 }
 
 #[test]
-#[cfg(all(feature = "testing", feature = "dual-mono"))]
+#[cfg(feature = "testing")]
 fn gate_off_does_not_affect_mono_detection() {
     use crate::standalone::pw_host::RtSwapHarness;
     let mut h = RtSwapHarness::new_with_gate(48000, 48000, false).expect("harness with gate off");
@@ -2001,7 +2001,7 @@ fn rt_quantum_prologue_parking_lot_flushed() {
         .into_parts();
 
     // Park a retired resampler in slot 0 and mark the parking lot dirty
-    let resampler = Box::new(NamResampler::new_simple(48000, 48000).expect("resampler"));
+    let resampler = Box::new(NamResampler::new(48000, 48000).expect("resampler"));
     rt_side.parking_lot[0] = Some(GcItem::Resampler(resampler));
     rt_side.parking_lot_dirty.store(true, Ordering::Release);
 
@@ -2122,6 +2122,7 @@ fn test_silence_gate_closed_drains_neural_cabinet_tail() {
                      slot: &mut crate::standalone::cabinet::CabNamSlot,
                      state: &mut CaptureState| {
         let ctx = DspPipelineContext {
+            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
             resampler: &mut state.resampler,
             os_l: &mut state.os_l,
             os_r: &mut state.os_r,

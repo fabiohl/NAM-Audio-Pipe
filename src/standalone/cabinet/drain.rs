@@ -124,7 +124,6 @@ pub fn drain_cab_nam_payloads(
             return stats;
         }
     };
-    #[cfg(feature = "dual-mono")]
     let model_r = chosen.model_r.take();
 
     if let Some(old_wav) = active_wav.take() {
@@ -140,7 +139,6 @@ pub fn drain_cab_nam_payloads(
         source_rate: chosen.source_rate,
         resampler,
         model_l,
-        #[cfg(feature = "dual-mono")]
         model_r,
         tail_budget: chosen.tail_budget,
         remaining_tail: 0,

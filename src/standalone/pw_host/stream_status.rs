@@ -10,7 +10,7 @@
 
 #[cfg(any(feature = "testing", feature = "heap-audit"))]
 use neural_amp_modeler_rs::dsp::telemetry::ExactLatencyReservoir;
-use neural_amp_modeler_rs::dsp::telemetry::{AtomicHistogram, LatencyHistogram};
+use neural_amp_modeler_rs::dsp::telemetry::LatencyHistogram;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// Host audio streaming telemetry, format latches, and clock synchronization.
@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 #[repr(align(128))]
 pub struct StreamStatusFlags {
     /// Latency histogram for capture stage (callback start → end of host format validation/dequeue).
-    pub capture_hist: AtomicHistogram,
+    pub capture_hist: LatencyHistogram,
 
     /// Latency histogram for record enqueue stage (pre-push → post-push).
-    pub record_hist: AtomicHistogram,
+    pub record_hist: LatencyHistogram,
 
     /// Latency histogram for playback stage (callback start → hardware buffer write).
-    pub playback_hist: AtomicHistogram,
+    pub playback_hist: LatencyHistogram,
 
     /// Log-linear latency histogram (≤ 12.5% resolution) for `2. DSP Core`
     /// telemetry, avoiding the power-of-2 bucket quantization where `p50 == max`
@@ -209,9 +209,9 @@ impl StreamStatusFlags {
     #[cold]
     pub fn new() -> Self {
         Self {
-            capture_hist: AtomicHistogram::new(),
-            record_hist: AtomicHistogram::new(),
-            playback_hist: AtomicHistogram::new(),
+            capture_hist: LatencyHistogram::new(),
+            record_hist: LatencyHistogram::new(),
+            playback_hist: LatencyHistogram::new(),
             dsp_hist: LatencyHistogram::new(),
             e2e_hist: LatencyHistogram::new(),
             #[cfg(any(feature = "testing", feature = "heap-audit"))]

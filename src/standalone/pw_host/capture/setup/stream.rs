@@ -73,8 +73,6 @@ pub fn setup_capture_stream<'c>(
     let backend_for_params = backend_status;
     let mut props_guard = PropsGuardState::default();
 
-    let lut = neural_amp_modeler_rs::math::dsp::gain_lut::get_gain_lut();
-
     // Last callback counter observed by the adaptive cadence guard. Lives per
     // stream instance; a reconnect starts a fresh measurement window.
     let mut adaptive_prev_frame_count: u32 = 0;
@@ -161,7 +159,6 @@ pub fn setup_capture_stream<'c>(
                         parking_lot,
                         parking_lot_dirty,
                         &rt_status_for_process,
-                        lut,
                     );
                     let rt_callback::PrologueOutcome::Proceed {
                         current_host_rate, ..

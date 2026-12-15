@@ -364,6 +364,7 @@ impl Harness {
 
     fn run(&mut self, samples_l: &mut [f32], samples_r: &mut [f32], n: usize) -> BlockInfo {
         let ctx = DspPipelineContext {
+            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
             resampler: &mut self.state.resampler,
             os_l: &mut self.state.os_l,
             os_r: &mut self.state.os_r,
@@ -659,12 +660,12 @@ fn make_wav_pair(
 ) -> Box<CabSimPair> {
     let engine_l = ConvEngine::new(&taps_to_ir(taps_l, ir_len), PARTITION).expect("conv L");
     let engine_r = ConvEngine::new(&taps_to_ir(taps_r, ir_len), PARTITION).expect("conv R");
-    Box::new(CabSimPair {
-        l: Box::new(CabSimAdapter::new(Box::new(engine_l)).expect("adapter L")),
-        r: Box::new(CabSimAdapter::new(Box::new(engine_r)).expect("adapter R")),
-        sample_rate: HOST_RATE,
-        ir_is_mono: taps_l == taps_r,
-    })
+    Box::new(CabSimPair::new(
+        Box::new(CabSimAdapter::new(Box::new(engine_l)).expect("adapter L")),
+        Box::new(CabSimAdapter::new(Box::new(engine_r)).expect("adapter R")),
+        HOST_RATE,
+        taps_l == taps_r,
+    ))
 }
 
 fn build_nam_slot(json: &str) -> Box<CabNamSlot> {

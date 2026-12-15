@@ -241,7 +241,8 @@ fn cmd_append(args: &[String]) {
             )
         }
         None => {
-            let status = match required(&flags, "status").and_then(|s| LongPhaseStatus::from_str(s))
+            let status = match required(&flags, "status")
+                .and_then(|s| LongPhaseStatus::from_str(s).map_err(|e| e.to_string()))
             {
                 Ok(s) => s,
                 Err(e) => die_usage("append", &e),

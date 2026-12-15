@@ -204,19 +204,19 @@ pub fn resolve_model_calibration(
                 });
             }
         }
-        OutputMode::Normalized => {
-            if meta.loudness.filter(|v| v.is_finite()).is_none() {
-                if output_mode_explicit && strict {
-                    return Err(
-                        "Cannot use --output-mode normalized: loaded model metadata is missing 'loudness'."
-                            .to_string(),
-                    );
-                }
-                warning.get_or_insert_with(|| {
-                    "Model metadata lacks 'loudness'; falling back to 0 dB (1.0x) output gain in normalized mode.".to_string()
-                });
+        OutputMode::Normalized if meta.loudness.filter(|v| v.is_finite()).is_none() => {
+            if output_mode_explicit && strict {
+                return Err(
+                    "Cannot use --output-mode normalized: loaded model metadata is missing 'loudness'."
+                        .to_string(),
+                );
             }
+            warning.get_or_insert_with(|| {
+                "Model metadata lacks 'loudness'; falling back to 0 dB (1.0x) output gain in normalized mode.".to_string()
+            });
         }
+        // Engine OutputMode is #[non_exhaustive].
+        _ => {}
     }
 
     let (input_mult, output_mult) = compute_calibration_multipliers(meta, config);

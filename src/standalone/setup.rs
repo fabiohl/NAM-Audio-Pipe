@@ -16,6 +16,7 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::loader;
+use neural_amp_modeler_rs::loader::validate_host_model_geometry;
 use neural_amp_modeler_rs::models::slimmable::clone_wavenet_for_slimmable_storage;
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use rtrb::Producer;
@@ -116,35 +117,34 @@ fn validate_loaded_amp_pair_geometry(loaded: &loader::LoadedModelPair) -> Result
         return Err("Model load failed: model loader produced no left channel.".to_string());
     };
 
-    let (l_in, l_out) =
-        crate::standalone::cabinet::validate_supported_host_model_geometry(model_l).map_err(
-            |(in_ch, out_ch)| {
-                let err = loader::LoadError::InvalidTopology {
-                    code: NamErrorCode::InvalidModelTopology,
-                    reason: format!(
-                        "unsupported amp model channel geometry (left: {in_ch}-in/{out_ch}-out; \
-                         only 1-in/1-out and 1-in/2-out external models are supported)"
-                    ),
-                };
-                format!(
-                    "Model load failed: {err}\nHint: Only 1-in/1-out and 1-in/2-out external amp models \
-                     are supported; multi-input, >2-channel, or mismatched container models are rejected before activation."
-                )
-            },
-        )?;
+    validate_host_model_geometry(model_l).map_err(|e| {
+        let (in_ch, out_ch) = e.channels();
+        let err = loader::LoadError::InvalidTopology {
+            code: NamErrorCode::InvalidModelTopology,
+            reason: format!(
+                "unsupported amp model channel geometry (left: {in_ch}-in/{out_ch}-out; \
+                 only 1-in/1-out and 1-in/2-out external models are supported)"
+            ),
+        };
+        format!(
+            "Model load failed: {err}\nHint: Only 1-in/1-out and 1-in/2-out external amp models \
+             are supported; multi-input, >2-channel, or mismatched container models are rejected before activation."
+        )
+    })?;
+    let (l_in, l_out) = (model_l.in_channels(), model_l.num_output_channels());
 
     if l_out == 1
         && let Some(model_r) = loaded.model_r.as_deref()
-        && let Err((in_ch, out_ch)) =
-            crate::standalone::cabinet::validate_supported_host_model_geometry(model_r).and_then(
-                |(ri, ro)| {
-                    if ri == l_in && ro == l_out {
-                        Ok((ri, ro))
-                    } else {
-                        Err((ri, ro))
-                    }
-                },
-            )
+        && let Err((in_ch, out_ch)) = validate_host_model_geometry(model_r)
+            .map_err(|e| e.channels())
+            .and_then(|()| {
+                let (ri, ro) = (model_r.in_channels(), model_r.num_output_channels());
+                if ri == l_in && ro == l_out {
+                    Ok(())
+                } else {
+                    Err((ri, ro))
+                }
+            })
     {
         let err = loader::LoadError::InvalidTopology {
             code: NamErrorCode::InvalidModelTopology,
@@ -183,9 +183,10 @@ pub fn try_load_initial_model(
 
     if let Some(path) = model_path {
         log::info!("{} Loading model...", "📂".cyan());
-        let mut loaded =
-            loader::load_and_build_model(path, sys, true, loader::LoadOptions::default())
-                .map_err(|e| format!("Model load failed: {e}\nHint: {}", model_load_hint(&e)))?;
+        let mut loaded = loader::ModelLoader::from_path(path)
+            .channel_mode(loader::ChannelMode::DualMono)
+            .load(sys)
+            .map_err(|e| format!("Model load failed: {e}\nHint: {}", model_load_hint(&e)))?;
 
         validate_loaded_amp_pair_geometry(&loaded)?;
 
@@ -457,17 +458,12 @@ pub fn load_initial_cabsim(
                 l.latency_samples() as f64 * 1000.0 / f64::from(source_rate.max(1)),
                 source_rate,
             );
-            let pair = CabSimPair {
-                l: Box::new(l),
-                r: Box::new(r),
-                sample_rate: source_rate,
-                ir_is_mono,
-            };
+            let pair = CabSimPair::new(Box::new(l), Box::new(r), source_rate, ir_is_mono);
             let _ = cabsim_producer.push(Box::new(
-                neural_amp_modeler_rs::common::spsc::CabSimSwapPayload {
-                    generation: 0,
-                    pair: Some(Box::new(pair)),
-                },
+                neural_amp_modeler_rs::common::spsc::CabSimSwapPayload::new(
+                    0,
+                    Some(Box::new(pair)),
+                ),
             ));
             Ok(Some(InitialCabSimIr {
                 raw_samples,

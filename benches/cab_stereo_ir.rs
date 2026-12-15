@@ -48,12 +48,12 @@ fn cab_pair(ir_l: &[f32], ir_r: &[f32]) -> Box<CabSimPair> {
         CabSimAdapter::new(Box::new(ConvEngine::new(ir, PARTITION).expect("conv")))
             .expect("adapter")
     };
-    Box::new(CabSimPair {
-        l: Box::new(mk(ir_l)),
-        r: Box::new(mk(ir_r)),
-        sample_rate: SAMPLE_RATE,
-        ir_is_mono: ir_l == ir_r,
-    })
+    Box::new(CabSimPair::new(
+        Box::new(mk(ir_l)),
+        Box::new(mk(ir_r)),
+        SAMPLE_RATE,
+        ir_l == ir_r,
+    ))
 }
 
 struct MonoBatch {

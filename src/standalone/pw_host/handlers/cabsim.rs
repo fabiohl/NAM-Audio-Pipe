@@ -7,9 +7,7 @@ use super::faults::rearm_if_superseded;
 use crate::standalone::colors::Colorize;
 use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::common::spsc::{self, CabSimSwapPayload, RtStatusFlags};
-use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
-use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
-use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimIr;
+use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use std::sync::atomic::Ordering;
 
@@ -71,10 +69,7 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
                 latency_samples,
                 latency_ms,
             );
-            let payload = Box::new(CabSimSwapPayload {
-                generation,
-                pair: Some(Box::new(pair)),
-            });
+            let payload = Box::new(CabSimSwapPayload::new(generation, Some(Box::new(pair))));
             if cabsim_producer.push(payload).is_err() {
                 log::warn!(
                     "[E3100 | PARAM_CHANNEL_FULL] Cab-sim rebuild channel full — rebuild will \
@@ -102,10 +97,7 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
                 target_host_rate,
                 partition_size,
             );
-            let payload = Box::new(CabSimSwapPayload {
-                generation,
-                pair: None,
-            });
+            let payload = Box::new(CabSimSwapPayload::new(generation, None));
             if cabsim_producer.push(payload).is_err() {
                 log::warn!(
                     "[E3100 | PARAM_CHANNEL_FULL] Cab-sim bypass channel full — rebuild will \
@@ -211,6 +203,19 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
     }
 }
 
+/// Resamples an IR to the target rate, preserving the legacy unit-DC convention:
+/// `resample_ir_aligned` normalizes the resampled kernel for the new rate, so the
+/// samples are scaled by `dst / src` to match the old `CabSimIr::resample` behavior.
+fn resample_ir_unit_dc(samples: &[f32], src: u32, dst: u32) -> anyhow::Result<Vec<f32>> {
+    let mut out = neural_amp_modeler_rs::dsp::cabsim::resample_ir_aligned(samples, src, dst)
+        .map_err(|e| anyhow::anyhow!("IR resample ({src} -> {dst} Hz): {e}"))?;
+    let scale = dst as f32 / src as f32;
+    for s in &mut out {
+        *s *= scale;
+    }
+    Ok(out)
+}
+
 /// Builds a stereo-decoupled [`CabSimPair`] from the preserved original IR.
 fn build_cabsim_pair(
     raw_samples: &[f32],
@@ -225,9 +230,7 @@ fn build_cabsim_pair(
     }
     let resample_or_clone = |samples: &[f32]| -> anyhow::Result<Vec<f32>> {
         if ir_source_rate != 0 && ir_source_rate != target_host_rate {
-            CabSimIr::resample(samples, ir_source_rate, target_host_rate).map_err(|e| {
-                anyhow::anyhow!("IR resample ({ir_source_rate} -> {target_host_rate} Hz): {e}")
-            })
+            resample_ir_unit_dc(samples, ir_source_rate, target_host_rate)
         } else {
             Ok(samples.to_vec())
         }
@@ -252,24 +255,7 @@ fn build_cabsim_pair(
         }
     }
 
-    let build_adapter = |samples: &[f32]| {
-        ConvEngine::new(samples, partition_size)
-            .map_err(|e| anyhow::anyhow!("Cab-sim engine: {e}"))
-            .and_then(|engine| {
-                CabSimAdapter::new(Box::new(engine))
-                    .map_err(|e| anyhow::anyhow!("Cab-sim adapter: {e:?}"))
-            })
-    };
-    let ir_is_mono = right.as_deref().is_none_or(|r| r == left.as_slice());
-    let l = build_adapter(&left)?;
-    let r = match right.as_deref() {
-        Some(right) => build_adapter(right)?,
-        None => build_adapter(&left)?,
-    };
-    Ok(CabSimPair {
-        l: Box::new(l),
-        r: Box::new(r),
-        sample_rate: target_host_rate,
-        ir_is_mono,
-    })
+    let pair = CabSimPair::from_samples(&left, right.as_deref(), target_host_rate, partition_size)
+        .map_err(|e| anyhow::anyhow!("CabSimPair: {e}"))?;
+    Ok(*pair)
 }

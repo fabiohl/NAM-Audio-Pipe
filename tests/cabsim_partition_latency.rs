@@ -56,12 +56,7 @@ fn make_pair(partition: usize, rate: u32) -> CabSimPair {
         let engine = ConvEngine::new(&ir, partition).expect("test engine");
         CabSimAdapter::new(Box::new(engine)).expect("test adapter")
     };
-    CabSimPair {
-        l: Box::new(make()),
-        r: Box::new(make()),
-        sample_rate: rate,
-        ir_is_mono: true,
-    }
+    CabSimPair::new(Box::new(make()), Box::new(make()), rate, true)
 }
 
 /// Exact causal FIR reference.

@@ -180,7 +180,6 @@ pub fn receive_commands(
     gate_params: &mut GateParams,
     threshold_open_sq: &mut f32,
     threshold_close_sq: &mut f32,
-    _lut: &neural_amp_modeler_rs::math::dsp::gain_lut::GainLUT,
     adaptive: &mut AdaptiveCompute,
 ) -> (bool, usize) {
     // Handler-side coalescing locals (canonical "handler owns scalar-coalescing
@@ -292,6 +291,9 @@ pub fn receive_commands(
                     unexpected @ ParamPayload::LoadModel { .. } => {
                         discard_load_model(unexpected, &mut gc, rt_status_for_process);
                     }
+                    // Unknown variants (engine is `#[non_exhaustive]`): retire
+                    // any heap payload off-RT via the GC cascade.
+                    _ => payload.discard_off_rt(&mut gc),
                 }
             }
             continue;
