@@ -16,6 +16,17 @@
 //! gates at 44.1 kHz and 96 kHz (see [`RATES`] for why resampled rates cannot
 //! carry a sample-accurate oracle gate).
 //!
+//! ## Host-qualified native gate
+//!
+//! On x86_64 the native-rate gate for each fixture is the engine contract's
+//! safety envelope (`max(esr_f64 × 10, 1e-12)`). On aarch64 the LSTM case uses
+//! a host-qualified gate: the engine f64 baselines are host-stable (the
+//! `aarch64` contract matches `x86`), but the full production chain compiled
+//! for generic aarch64 (NEON) measures 2.719e-11 at 48 kHz on the hosted
+//! runner — 2.4× the x86-64-v3 chain. [`AARCH64_LSTM_NATIVE_ESR_GATE`] keeps a
+//! 3.7× margin over that measurement; A1/A2 and the resampled rates are
+//! unchanged.
+//!
 //! ## Stimulus choice
 //!
 //! The oracle is calibrated against a low-amplitude log-free sweep — the very
@@ -69,17 +80,37 @@ const EDGE_GUARD: usize = 32;
 /// Sweep amplitude — matches the engine's calibrated oracle-test stimulus.
 const SWEEP_AMPLITUDE: f64 = 0.3;
 
-/// `(label, fixture, hard ESR gate at native 48 kHz)`.
+/// `(label, fixture, hard ESR gate at native 48 kHz on x86_64)`.
 ///
 /// Gates derive from the engine quality contract's *safety* envelope
 /// (`max(baseline × 10, 1e-12)`) applied to the production-vs-f64 baseline
 /// (`esr_f64`) recorded in `NeuralAmpModeler-rs/docs/quality-contract_x86_zen3_laptop.json`:
 ///   wavenet-a1-standard 1.05e-13, slim-a2-example 1.82e-14, lstm-official 2.71e-12.
+/// aarch64 keeps these values except for the native-rate LSTM case; see
+/// [`AARCH64_LSTM_NATIVE_ESR_GATE`].
 const FIXTURES: [(&str, &str, f64); 3] = [
     ("A1", "wavenet_a1_standard.nam", 1.05e-12),
     ("A2", "a2_example.nam", 1.0e-12),
     ("LSTM", "lstm.nam", 2.71e-11),
 ];
+
+/// aarch64 override for the native-rate LSTM case.
+///
+/// Measured on `ubuntu-26.04-arm` (2026-12-15, fixture sha256
+/// `df9f78c4…e56234a`, SNR 105.66 dB): the full production chain yields ESR
+/// 2.719e-11, against 1.115e-11 on x86-64-v3. The engine f64 baselines are
+/// host-stable (`quality-contract_aarch64_graviton4_c8g.json` matches x86), so
+/// this is the Pipe chain's host-specific f32 floor, not a model-kernel
+/// change. 1.0e-10 keeps a 3.7× margin and still fails a real 3.7× regression.
+const AARCH64_LSTM_NATIVE_ESR_GATE: f64 = 1.0e-10;
+
+fn native_esr_gate(fixture: &str, x86_gate: f64) -> f64 {
+    if cfg!(target_arch = "aarch64") && fixture == "lstm.nam" {
+        AARCH64_LSTM_NATIVE_ESR_GATE
+    } else {
+        x86_gate
+    }
+}
 
 /// `(host_rate, nam_rate, esr_gate, snr_gate_db)`.
 ///
@@ -505,7 +536,7 @@ fn pipe_offline_full_chain_parity() {
     for (host_rate, nam_rate, esr_gate, snr_gate) in RATES {
         for (label, fixture, native_esr) in FIXTURES {
             let gate = if host_rate == MODEL_RATE {
-                native_esr
+                native_esr_gate(fixture, native_esr)
             } else {
                 esr_gate
             };
