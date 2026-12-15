@@ -228,9 +228,16 @@ if [ -z "$CONFIG_RUSTFLAGS" ]; then
     fail_phase env_verify 1 "$ENV_LOG"
     die "cannot extract rustflags from .cargo/config.toml"
 fi
+# The awk extraction above is scope-blind: it also collects `-Ctarget-cpu=x86-64-v3`, which
+# `.cargo/config.toml` scopes to `cfg(target_arch = "x86_64")`. On a non-x86_64 host an explicit
+# `-Ctarget-cpu` discards the default target features (NEON), so the CPU selection is dropped here.
+RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
+case "$RUST_HOST" in
+    x86_64-*) ;;
+    *) CONFIG_RUSTFLAGS="$(printf '%s' "$CONFIG_RUSTFLAGS" | tr ' ' '\n' | grep -v '^-Ctarget-cpu=' | tr '\n' ' ' || true)" ;;
+esac
 BASE_RUSTFLAGS="${CONFIG_RUSTFLAGS}${RUSTFLAGS:+ $RUSTFLAGS}"
 
-RUST_HOST=$(rustc -vV | sed -n 's/^host: //p')
 RUST_SYSROOT=$(rustc --print sysroot)
 LLVM_PROFDATA="$RUST_SYSROOT/lib/rustlib/$RUST_HOST/bin/llvm-profdata"
 if [ ! -x "$LLVM_PROFDATA" ]; then LLVM_PROFDATA=$(command -v llvm-profdata 2>/dev/null || true); fi

@@ -18,6 +18,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed [Unreleased]
 
+- **Release build on aarch64:** `utils/build-release.sh` no longer applies `-Ctarget-cpu=x86-64-v3` on non-x86_64 hosts. The `.cargo/config.toml` scope (`cfg(target_arch = "x86_64")`) was lost by the rustflags extraction, and on aarch64 an explicit `target-cpu` discards the default target features, making the engine fail with `NeuralAmpModeler-rs requires NEON on aarch64`.
+
 - **Playback callback has its own RT role:** a playback callback running off the capture RT thread is granted the playback role (at most one live thread), which routes its PipeWire log events and deferred panic reports through a dedicated ring and drainer instead of sharing the capture producer. Divergence telemetry is unchanged.
 - **Stereo WAV cabinet impulse responses are now preserved in the right channel when the amp output is mono.** Previously the left IR was convolved once and mirrored into the right output (including during gate-closed tail drain and the `--record` feed). Now distinct L/R IRs (detected bitwise after level-policy calibration at load time, stored as `ir_is_mono` on `CabSimPair`) convolve both adapters even for mono amp output (two convolutions, by design); bit-identical L/R IRs keep the previous single-convolution mirror path. Mono-IR output is unchanged bit for bit.
 - **Cabinet post-stack `head` coverage corrected:** integration tests now use a well-formed `1→1` WaveNet head fixture (accepted) and separately assert fail-closed rejection of an unbuildable head weight stream, replacing a malformed fixture that made the old rejection assertion pass for the wrong reason.
