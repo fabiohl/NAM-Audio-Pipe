@@ -12,6 +12,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added [Unreleased]
+
+- **Long QA on Linux aarch64:** `long.yml` runs the hosted long suite on `ubuntu-26.04-arm` in parallel with x86-64-v3, using the identical phase list and an independent PipeWire graph per leg.
+
 ### Fixed [Unreleased]
 
 - **Playback callback has its own RT role:** a playback callback running off the capture RT thread is granted the playback role (at most one live thread), which routes its PipeWire log events and deferred panic reports through a dedicated ring and drainer instead of sharing the capture producer. Divergence telemetry is unchanged.
