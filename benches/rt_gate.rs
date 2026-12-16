@@ -953,6 +953,7 @@ impl FullCycle {
 
 fn bench_full_cycle(c: &mut Criterion) {
     let mut group = c.benchmark_group("PIPE_FullCycle");
+    group.measurement_time(Duration::from_secs(7));
 
     for (id, block) in [
         ("RealLoad_4Stage_64", BLOCK),

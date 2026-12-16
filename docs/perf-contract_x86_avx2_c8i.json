@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "schema_notes": "All 13 rt_gate targets batch 64 iterations per Criterion sample (batch_factor=64); persisted values are per-iteration median latencies in microseconds. Envelope: curr_us <= max(base_us * 1.1, base_us + 0.05).",
+  "generated_at": "2026-12-16T04:48:24Z",
+  "bench_suite": "rt_gate",
+  "provenance": {
+    "git_commit": "1fef714284afc43aee41151437cda7b49d8a1b2f",
+    "git_dirty": false,
+    "effective_isa": "x86-64-v3 (AVX2/FMA/F16C/BMI)",
+    "cpu_model": "Intel(R) Xeon(R) 6975P-C",
+    "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+    "host_triple": "x86_64-unknown-linux-gnu",
+    "cargo_profile": "bench",
+    "hardware_class": "x86_avx2_c8i",
+    "frequency_governor": "unknown",
+    "engine_backend": "AVX2",
+    "avx512_feature_active": false
+  },
+  "envelopes": {
+    "latency_mult": 1.1,
+    "latency_floor_us": 0.05
+  },
+  "benchmarks": [
+    {
+      "id": "PIPE_Stage/SPA_Capture_Validate_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.004765092023202315
+    },
+    {
+      "id": "PIPE_Stage/Bridge_Playback_Deliver_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.8424905708117951
+    },
+    {
+      "id": "PIPE_Stage/Recording_Enqueue_Audio_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.012488663778346358
+    },
+    {
+      "id": "PIPE_Stage/Recording_Enqueue_Silence_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.0012276800114242893
+    },
+    {
+      "id": "PIPE_Stage/SPSC_Drain_Saturated",
+      "batch_factor": 64,
+      "median_latency_us": 0.12089304800724637
+    },
+    {
+      "id": "PIPE_Stage/RtLogRing_Push_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.018411984992373617
+    },
+    {
+      "id": "PIPE_Overhead/Passthrough_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.6159424294998899
+    },
+    {
+      "id": "PIPE_Overhead/Passthrough_256",
+      "batch_factor": 64,
+      "median_latency_us": 1.9866952115574368
+    },
+    {
+      "id": "PIPE_Overhead/CabBypass_Crossfade_WAV_64",
+      "batch_factor": 64,
+      "median_latency_us": 1.5140979439831004
+    },
+    {
+      "id": "PIPE_Overhead/CabBypass_Crossfade_NAM_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.7234707412287603
+    },
+    {
+      "id": "PIPE_Overhead/Gate_EcoSilence_Closed_64",
+      "batch_factor": 64,
+      "median_latency_us": 0.441108242152962
+    },
+    {
+      "id": "PIPE_FullCycle/RealLoad_4Stage_64",
+      "batch_factor": 64,
+      "median_latency_us": 58.51931947420635
+    },
+    {
+      "id": "PIPE_FullCycle/RealLoad_4Stage_256",
+      "batch_factor": 64,
+      "median_latency_us": 229.30226587818285
+    }
+  ]
+}
