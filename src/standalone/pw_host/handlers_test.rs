@@ -1205,7 +1205,15 @@ fn oversample_pair_built_stamped_and_pushed_atomically() {
     flags.requested_os_generation.store(7, Ordering::Release);
     flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
 
-    handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, MAX_RESAMP_BUF * 4);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
 
     assert!(
         !flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD),
@@ -1274,7 +1282,15 @@ fn oversample_channel_full_keeps_flag_for_retry() {
     flags.requested_os_generation.store(1, Ordering::Release);
     flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
 
-    handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, MAX_RESAMP_BUF * 4);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
 
     assert!(
         flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD),
@@ -1320,7 +1336,15 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
 
     // N control-loop ticks with the same generation: exactly one build attempt.
     for _ in 0..16 {
-        handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, MAX_RESAMP_BUF * 4);
+        handle_oversample_rebuild(
+            &flags,
+            &sys,
+            &mut prod,
+            &mut failures,
+            MAX_RESAMP_BUF * 4,
+            None,
+            false,
+        );
     }
     assert_eq!(
         super::os_fault::attempts(&flags, 1),
@@ -1344,7 +1368,15 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
     // (a path that today does not exist), the failed-generation latch must
     // suppress the rebuild rather than storm.
     flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
-    handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, MAX_RESAMP_BUF * 4);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
     assert_eq!(
         super::os_fault::attempts(&flags, 1),
         1,
@@ -1355,7 +1387,15 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
     // more latch.
     super::os_fault::arm_fail(&flags, 2);
     request_os_rebuild(&flags, OversampleFactor::X4);
-    handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, MAX_RESAMP_BUF * 4);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
     assert_eq!(
         super::os_fault::attempts(&flags, 2),
         1,
@@ -1519,4 +1559,175 @@ fn slimmable_slice_failure_does_not_retry_every_control_loop_tick() {
     );
     assert_eq!(failures.slimmable_failed_generation, 2);
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD));
+}
+
+/// Loads the WaveNet fixture and returns the parsed root model data retained
+/// by the loader (the Tarefa 4.1 control-thread copy).
+fn load_retained_model_data()
+-> std::sync::Arc<neural_amp_modeler_rs::loader::nam_json::NamModelData> {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/models/wavenet_dyn_free.nam");
+    let sys = SystemSnapshot::capture();
+    let loaded = loader::ModelLoader::from_path(&path)
+        .channel_mode(loader::ChannelMode::DualMono)
+        .load(&sys)
+        .expect("oversampling fixture must load");
+    loaded
+        .model_data
+        .clone()
+        .expect("loader must retain the parsed model data")
+}
+
+fn request_retained_os_rebuild(
+    factor: OversampleFactor,
+    generation: u64,
+) -> (
+    RtStatusFlags,
+    rtrb::Consumer<Box<OsEnginePair>>,
+    Box<OsEnginePair>,
+) {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(2);
+    let mut failures = RebuildFailureTracker::default();
+    flags
+        .requested_os_factor
+        .store(factor.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .store(generation, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+    let data = load_retained_model_data();
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        Some(&data),
+        false,
+    );
+    let pair = cons.pop().expect("one pair delivered");
+    (flags, cons, pair)
+}
+
+/// Retained model data is the input of the off-RT polyphase build: a non-Off
+/// factor attaches a mono SRI bank to the same envelope as the half-band pair.
+#[test]
+fn oversample_rebuild_attaches_sri_bank_from_retained_model_data() {
+    let (_flags, _cons, pair) = request_retained_os_rebuild(OversampleFactor::X2, 3);
+    let sri = pair
+        .sri
+        .as_ref()
+        .expect("retained model data must yield an SRI bank");
+    assert_eq!(sri.generation, 3, "bank must carry the rebuild generation");
+    assert_eq!(sri.l.factor(), OversampleFactor::X2);
+    assert!(sri.r.is_none(), "mono model must not build a right bank");
+}
+
+/// Zero-Touch: an `Off` factor never builds a bank, so the envelope keeps the
+/// legacy half-band path.
+#[test]
+fn oversample_rebuild_off_never_builds_sri_bank() {
+    let (_flags, _cons, pair) = request_retained_os_rebuild(OversampleFactor::Off, 4);
+    assert!(pair.sri.is_none());
+}
+
+/// Loads the retained model data of the `Linear` fixture (a mono `(1,1)`
+/// architecture).
+fn load_retained_linear_model_data()
+-> std::sync::Arc<neural_amp_modeler_rs::loader::nam_json::NamModelData> {
+    let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/models/linear_mono.nam");
+    let sys = SystemSnapshot::capture();
+    let loaded = loader::ModelLoader::from_path(&path)
+        .channel_mode(loader::ChannelMode::DualMono)
+        .load(&sys)
+        .expect("the Linear fixture must load");
+    loaded
+        .model_data
+        .clone()
+        .expect("loader must retain the parsed model data")
+}
+
+/// Drives an oversampling rebuild against explicit retained model data.
+fn request_os_rebuild_with_data(
+    factor: OversampleFactor,
+    generation: u64,
+    data: Option<&neural_amp_modeler_rs::loader::nam_json::NamModelData>,
+) -> Box<OsEnginePair> {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(2);
+    let mut failures = RebuildFailureTracker::default();
+    flags
+        .requested_os_factor
+        .store(factor.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .store(generation, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        data,
+        false,
+    );
+    cons.pop().expect("one pair delivered")
+}
+
+/// A `Linear` model must degrade the applied factor to `Off`: oversampling a
+/// linear system is an identity operation, so the requested rate-shift is
+/// meaningless and would only add a half-band filter (and its group delay) to
+/// the hot-path.
+///
+/// The degradation must be visible in the *effective* factor, never in the
+/// legacy half-band fallback.
+#[test]
+fn oversample_rebuild_linear_model_degrades_factor_to_off() {
+    let data = load_retained_linear_model_data();
+    for factor in [OversampleFactor::X2, OversampleFactor::X4] {
+        let pair = request_os_rebuild_with_data(factor, 7, Some(&data));
+        assert_eq!(
+            pair.l.factor(),
+            OversampleFactor::Off,
+            "a Linear model must degrade the applied factor to Off (requested {factor:?})"
+        );
+        assert_eq!(pair.r.factor(), OversampleFactor::Off);
+        assert!(
+            pair.sri.is_none(),
+            "no bank may be installed for a Linear model"
+        );
+    }
+}
+
+/// A degraded session must declare `0 spl` of oversampling latency: the
+/// half-band engines are built for `Off`, whose native group delay is zero.
+#[test]
+fn oversample_rebuild_linear_model_declares_zero_latency() {
+    let data = load_retained_linear_model_data();
+    let pair = request_os_rebuild_with_data(OversampleFactor::X4, 8, Some(&data));
+    assert_eq!(
+        pair.l.latency_samples(),
+        0,
+        "a degraded session must not run a half-band filter (zero group delay)"
+    );
+    assert_eq!(pair.r.latency_samples(), 0);
+}
+
+/// The missing retained data is the one degradation that must *not* degrade
+/// the factor: the model itself is fine, so the half-band engines carry the
+/// oversampling instead of the session silently losing it.
+#[test]
+fn oversample_rebuild_without_model_data_preserves_factor() {
+    let pair = request_os_rebuild_with_data(OversampleFactor::X2, 9, None);
+    assert_eq!(
+        pair.l.factor(),
+        OversampleFactor::X2,
+        "missing retained data must not degrade the factor"
+    );
+    assert!(pair.sri.is_none());
 }

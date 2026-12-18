@@ -448,6 +448,7 @@ fn main() -> anyhow::Result<()> {
             full_wavenet_model_l: model_setup.full_wavenet_model_l,
             full_wavenet_model_r: model_setup.full_wavenet_model_r,
             has_model_r: model_setup.has_model_r,
+            model_data: model_setup.model_data,
             slimmable_producer: channels.slimmable_producer,
             os_producer: channels.os_producer,
             oversample: args.oversample,

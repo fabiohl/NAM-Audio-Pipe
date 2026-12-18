@@ -383,6 +383,8 @@ impl Harness {
             bridge_writer: None,
             conv: None,
             conv_pair: self.wav_pair.as_deref_mut(),
+            sri_l: None,
+            sri_r: None,
         };
         let bufs = StreamingDspBuffers {
             resamp_out_l: &mut *self.state.resamp_out_l,

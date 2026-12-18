@@ -395,6 +395,7 @@ fn record_e2e_pipewire_wav_header_matches_bytes() {
                         full_wavenet_model_l: None,
                         full_wavenet_model_r: None,
                         has_model_r: false,
+                        model_data: None,
                         slimmable_producer: sl_prod,
                         os_producer: os_prod,
                         oversample: OversampleFactor::Off,

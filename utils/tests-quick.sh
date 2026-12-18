@@ -38,4 +38,11 @@ summary=$(awk '/test result: / { p+=$4; f+=$6; i+=$8 } END { printf "passed=%d f
 [ "$rc_mono" -eq 0 ] && ran_tests "$CUR_LOG" || { FAILS+=(tests-mono); emit "PHASE: tests-mono FAIL rc=$rc_mono log=$CUR_LOG"; finish || exit 1; exit 1; }
 emit "PHASE: tests-mono PASS log=$CUR_LOG"
 
+phase heap-audit "$LOG_DIR/quick-heap-audit.log"
+rc_heap=0
+cargo test --locked --features testing,heap-audit --test oversampling_fallbacks > "$CUR_LOG" 2>&1 || rc_heap=$?
+[ "$rc_heap" -eq 0 ] || capture_fail "$CUR_LOG"
+[ "$rc_heap" -eq 0 ] && ran_tests "$CUR_LOG" || { FAILS+=(heap-audit); emit "PHASE: heap-audit FAIL rc=$rc_heap log=$CUR_LOG"; finish || exit 1; exit 1; }
+emit "PHASE: heap-audit PASS log=$CUR_LOG"
+
 finish || exit 1

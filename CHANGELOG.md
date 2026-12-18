@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Long QA on Linux aarch64:** `long.yml` runs the hosted long suite on `ubuntu-26.04-arm` in parallel with x86-64-v3, using the identical phase list and an independent PipeWire graph per leg.
 
+### Changed [Unreleased]
+
+- **Polyphase (SRI) oversampling bank adoption documented:** `docs/architecture.md` §6.2.1 describes the off-RT bank construction and SPSC delivery, the lock-free swap and the retired bank handing over to the three-tier GC cascade as `GcItem::SriBankPair` (no `drop()` on the RT thread), the Zero-Touch `Off` path, the coupled-topology fallback (D1), the fail-closed behavior on allocation failure (D4) with the measured `memory_bytes()` footprint logged on success, and the latency publication through `SPA_PARAM_ProcessLatency`.
+- **`x4` phase-plane transposition is now a full 4x4 SIMD transpose:** the engine's `deinterleave_x4` / `reinterleave_x4` kernels consume 16 interleaved samples per iteration and write each phase plane with contiguous 128-bit stores instead of the previous broadcast-plus-scalar-store scheme. The transposition is a pure permutation, so the audio output is bit-identical to the scalar reference for every block length. Measured on an isolated core of the reference host: deinterleave −34.0%, reinterleave −20.6%. The `Off` path and the legacy rate-shifting path are untouched.
+
 ### Fixed [Unreleased]
 
 - **Release build on aarch64:** `utils/build-release.sh` no longer applies `-Ctarget-cpu=x86-64-v3` on non-x86_64 hosts. The `.cargo/config.toml` scope (`cfg(target_arch = "x86_64")`) was lost by the rustflags extraction, and on aarch64 an explicit `target-cpu` discards the default target features, making the engine fail with `NeuralAmpModeler-rs requires NEON on aarch64`.

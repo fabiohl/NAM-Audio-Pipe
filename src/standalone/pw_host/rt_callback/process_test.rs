@@ -2141,6 +2141,8 @@ fn test_silence_gate_closed_drains_neural_cabinet_tail() {
             bridge_writer: None,
             conv: None,
             conv_pair: None,
+            sri_l: None,
+            sri_r: None,
         };
         let bufs = StreamingDspBuffers {
             resamp_out_l: &mut *state.resamp_out_l,

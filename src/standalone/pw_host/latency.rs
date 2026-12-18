@@ -37,11 +37,9 @@ pub const fn resolve_effective_host_rate(active_rate: u32, param_rate: u32) -> u
 /// When either rate is zero or oversampling is off (`os_native == 0`), returns `os_native`.
 #[inline]
 pub fn convert_os_latency_to_host(os_native: u32, host_rate: u32, model_rate: u32) -> u32 {
-    if host_rate == 0 || model_rate == 0 || os_native == 0 {
-        os_native
-    } else {
-        ((os_native as u64 * host_rate as u64).div_ceil(model_rate as u64)) as u32
-    }
+    neural_amp_modeler_rs::dsp::oversample::convert_os_latency_to_host(
+        os_native, host_rate, model_rate,
+    )
 }
 
 /// Computes total algorithmic DSP latency in samples and equivalent nanoseconds.

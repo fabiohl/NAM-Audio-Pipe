@@ -57,6 +57,8 @@ fn capture_state_off_oversample_runs_closed_silence_gate_without_panic() {
             bridge_writer: None,
             conv: None,
             conv_pair: None,
+            sri_l: None,
+            sri_r: None,
         };
         let bufs = StreamingDspBuffers {
             resamp_out_l: &mut *state.resamp_out_l,

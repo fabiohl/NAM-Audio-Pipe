@@ -65,6 +65,8 @@ pub(crate) fn assemble_rt_dsp<'a>(
         resampler,
         os_l,
         os_r,
+        sri_bank_l,
+        sri_bank_r,
         active_model_l,
         active_model_r,
         active_cabsim,
@@ -136,6 +138,8 @@ pub(crate) fn assemble_rt_dsp<'a>(
             bridge_writer,
             conv: None,
             conv_pair,
+            sri_l: sri_bank_l.as_deref_mut(),
+            sri_r: sri_bank_r.as_deref_mut(),
         },
         buffers: StreamingDspBuffers {
             resamp_out_l: &mut *resamp_out_l,

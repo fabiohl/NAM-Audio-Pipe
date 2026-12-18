@@ -54,6 +54,7 @@ pub(crate) fn run_control_housekeeping(
     has_model_r: bool,
     slimmable_producer: &mut Producer<Box<SlimModelPair>>,
     os_producer: &mut Producer<Box<OsEnginePair>>,
+    os_model_data: Option<&neural_amp_modeler_rs::loader::nam_json::NamModelData>,
     rebuild_failures: &mut handlers::RebuildFailureTracker,
     os_scratch_len: usize,
     bridge_ptr: neural_amp_modeler_rs::dsp::pipeline::BridgeRef,
@@ -157,6 +158,8 @@ pub(crate) fn run_control_housekeeping(
         os_producer,
         rebuild_failures,
         os_scratch_len,
+        os_model_data,
+        has_model_r,
     );
 
     let dropped_frames = sample_bridge_diagnostics(bridge_ptr);

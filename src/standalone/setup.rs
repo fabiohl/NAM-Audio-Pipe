@@ -16,11 +16,13 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::loader;
+use neural_amp_modeler_rs::loader::nam_json::NamModelData;
 use neural_amp_modeler_rs::loader::validate_host_model_geometry;
 use neural_amp_modeler_rs::models::slimmable::clone_wavenet_for_slimmable_storage;
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use rtrb::Producer;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 /// Isolate the setup of SPSC lock-free communication channels between host and audio thread.
@@ -42,6 +44,10 @@ pub struct InitialModelSetup {
     /// Whether the loaded model includes a right-channel model (stereo config).
     /// The slimmable rebuild slices an R model only when this is true.
     pub has_model_r: bool,
+    /// Parsed root model data retained on the control thread. The polyphase
+    /// (SRI) banks are rebuilt from it off-RT on every oversampling change, so
+    /// the model file is never re-read from disk.
+    pub model_data: Option<Arc<NamModelData>>,
     /// Architecture name string (e.g. "WaveNet", "LSTM", "Linear").
     pub architecture: String,
     /// Resolved input calibration gain in dB (0.0 when uncalibrated/missing).
@@ -179,6 +185,7 @@ pub fn try_load_initial_model(
     let mut full_wavenet_model_r = None;
     let mut architecture = String::new();
     let mut has_model_r = false;
+    let mut model_data: Option<Arc<NamModelData>> = None;
     let mut resolved_cal_db = (0.0f32, 0.0f32);
 
     if let Some(path) = model_path {
@@ -246,6 +253,7 @@ pub fn try_load_initial_model(
         ACTIVE_MODEL_MEMORY_BYTES.store(mem_bytes, Ordering::Relaxed);
 
         has_model_r = loaded.model_r.is_some();
+        model_data = loaded.model_data.clone();
 
         full_wavenet_model_l = loaded.model_l.as_ref().and_then(|m| {
             if let StaticModel::WavenetDyn(w) = m.as_ref() {
@@ -298,6 +306,7 @@ pub fn try_load_initial_model(
         full_wavenet_model_l,
         full_wavenet_model_r,
         has_model_r,
+        model_data,
         architecture,
         input_cal_db,
         output_cal_db,

@@ -252,6 +252,8 @@ pub fn rt_quantum_prologue(
         &mut budget,
         &mut state.os_l,
         &mut state.os_r,
+        &mut state.sri_bank_l,
+        &mut state.sri_bank_r,
         state.stream_status.as_deref(),
         rt_status,
         &mut channels.gc_producer,

@@ -10,8 +10,11 @@ use super::faults::testing::{os_fault, slimmable_fault};
 use crate::standalone::colors::Colorize;
 use neural_amp_modeler_rs::common::diagnostics::{NamErrorCode, SystemSnapshot};
 use neural_amp_modeler_rs::common::spsc::{self, RtStatusFlags, SlimModelPair};
-use neural_amp_modeler_rs::dsp::oversample::{OsEnginePair, OversampleEngine, OversampleFactor};
+use neural_amp_modeler_rs::dsp::oversample::{
+    OsEnginePair, OversampleEngine, OversampleFactor, SriBankPair, SriModelBank,
+};
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
+use neural_amp_modeler_rs::loader::nam_json::NamModelData;
 use neural_amp_modeler_rs::models::StaticModel;
 use neural_amp_modeler_rs::models::slimmable::{SlicingError, slice_wavenet_model};
 use neural_amp_modeler_rs::models::wavenet::WaveNetModelDyn;
@@ -220,13 +223,138 @@ fn build_os_pair(
     )
 }
 
+/// The outcome of resolving the effective oversampling factor for a rebuild.
+struct EffectiveFactor {
+    /// The factor the engines are built for.
+    factor: OversampleFactor,
+    /// The polyphase bank pair, when the requested factor could be honored.
+    sri: Option<SriBankPair>,
+}
+
+/// Resolves the effective oversampling factor and the polyphase bank pair.
+///
+/// This is the single decision point shared by the startup path and the
+/// runtime rebuild path, so the two can never disagree about which factor is
+/// in effect (and therefore about the declared latency).
+///
+/// The rules are:
+///
+/// * `Off` — Zero-Touch. Nothing is built and the half-band engines stay
+///   bypassed.
+/// * A coupled topology (D1), a `Linear` model (intelligent bypass) or an
+///   allocation failure (D4) — the applied factor degrades to `Off`: no
+///   rate-shift, no half-band filter in the hot-path and `0 spl` of
+///   oversampling latency. The model keeps running in its native rate, the
+///   only rate it was trained for, instead of being rate-shifted into a tonal
+///   shift.
+/// * Missing retained data — the factor is preserved and the half-band engines
+///   carry the oversampling, because the degradation is not caused by the model
+///   itself.
+fn resolve_effective_factor(
+    factor: OversampleFactor,
+    generation: u64,
+    model_data: Option<&NamModelData>,
+    has_model_r: bool,
+) -> EffectiveFactor {
+    if factor == OversampleFactor::Off {
+        return EffectiveFactor {
+            factor: OversampleFactor::Off,
+            sri: None,
+        };
+    }
+    let Some(data) = model_data else {
+        log::warn!(
+            "SRI oversampling bank skipped — no retained model data; using the half-band oversampler"
+        );
+        return EffectiveFactor { factor, sri: None };
+    };
+    // A `Linear` model is an identity under oversampling: the factor degrades
+    // to `Off` *before* any bank is built, so no half-band filter can end up
+    // in the hot-path.
+    if data.architecture == "Linear" {
+        log::warn!(
+            "Oversampling factor {factor:?} requested but the model is Linear (oversampling is \
+             an identity); degrading to Off (0 spl)"
+        );
+        return EffectiveFactor {
+            factor: OversampleFactor::Off,
+            sri: None,
+        };
+    }
+    let bank_l = match SriModelBank::from_config(data, factor, MAX_RESAMP_BUF) {
+        Ok(bank) => bank,
+        Err(e) => {
+            log::warn!(
+                "[E5000 | OUT_OF_MEMORY] SRI oversampling bank allocation failed ({e:?}) — \
+                 degrading the applied factor to Off (zero rate-shift, 0 spl)"
+            );
+            return EffectiveFactor {
+                factor: OversampleFactor::Off,
+                sri: None,
+            };
+        }
+    };
+    if !bank_l.is_mono_model() {
+        log::warn!(
+            "Oversampling factor {factor:?} requested but the model has a coupled topology; \
+             degrading to Off (D1)"
+        );
+        return EffectiveFactor {
+            factor: OversampleFactor::Off,
+            sri: None,
+        };
+    }
+    if bank_l.is_bypass() {
+        log::warn!(
+            "Oversampling factor {factor:?} requested but the model degenerates to the \
+             intelligent bypass; degrading to Off (0 spl)"
+        );
+        return EffectiveFactor {
+            factor: OversampleFactor::Off,
+            sri: None,
+        };
+    }
+    let bank_r = if has_model_r {
+        match SriModelBank::from_config(data, factor, MAX_RESAMP_BUF) {
+            Ok(bank) => Some(Box::new(bank)),
+            Err(e) => {
+                log::warn!(
+                    "[E5000 | OUT_OF_MEMORY] SRI oversampling bank allocation failed ({e:?}) — \
+                     degrading the applied factor to Off (zero rate-shift, 0 spl)"
+                );
+                return EffectiveFactor {
+                    factor: OversampleFactor::Off,
+                    sri: None,
+                };
+            }
+        }
+    } else {
+        None
+    };
+    let footprint = bank_l.memory_bytes() + bank_r.as_deref().map_or(0, SriModelBank::memory_bytes);
+    log::info!("SRI oversampling bank built (factor {factor:?}, footprint {footprint} bytes)");
+    EffectiveFactor {
+        factor,
+        sri: Some(SriBankPair {
+            generation,
+            l: Box::new(bank_l),
+            r: bank_r,
+        }),
+    }
+}
+
 /// Handles oversampling engine dynamic rebuild.
+///
+/// The polyphase bank pair, when one can be built, travels in the same
+/// envelope as the half-band engines so both install atomically on the RT side.
 pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
     rt_status: &RtStatusFlags,
     _sys: &SystemSnapshot,
     os_producer: &mut rtrb::Producer<Box<OsEnginePair>>,
     failures: &mut RebuildFailureTracker,
     os_scratch_len: usize,
+    model_data: Option<&NamModelData>,
+    has_model_r: bool,
 ) {
     if !rt_status.check_flag_acquire(spsc::RT_STATUS_NEEDS_OS_REBUILD) {
         return;
@@ -236,15 +364,15 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
         return;
     }
     let factor_val = rt_status.requested_os_factor.load(Ordering::Relaxed);
-    let factor = OversampleFactor::from_f32(factor_val as f32);
-    let required = OversampleEngine::required_scratch_len(factor, MAX_RESAMP_BUF);
+    let requested = OversampleFactor::from_f32(factor_val as f32);
+    let required = OversampleEngine::required_scratch_len(requested, MAX_RESAMP_BUF);
     if required > os_scratch_len {
         log::error!(
             "[E2004 | OS_SCRATCH_CAPACITY] Oversample swap to {factor:?} rejected: the scratch \
              buffers were sized for the initial factor at startup \
              (allocated={os_scratch_len}, required={required}). Audio continues with the \
              previous factor — restart NAM-Audio-Pipe with the new --oversample to apply it.",
-            factor = factor,
+            factor = requested,
             os_scratch_len = os_scratch_len,
         );
         failures.os_failed_generation = generation;
@@ -253,14 +381,20 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
         }
         return;
     }
+    // The effective factor is resolved *before* the half-band engines are
+    // built (Tarefa 6.1): a coupled topology (D1), a `Linear` model or an OOM
+    // (D4) degrades the factor to `Off`, so the engines carry no rate-shift
+    // and the declared oversampling latency is `0 spl`.
+    let effective = resolve_effective_factor(requested, generation, model_data, has_model_r);
+    let factor = effective.factor;
     match build_os_pair(factor, generation, rt_status) {
         (Ok(os_l), Ok(os_r)) => {
             failures.os_failed_generation = 0;
-            let pair = Box::new(OsEnginePair::new(
-                generation,
-                Box::new(os_l),
-                Box::new(os_r),
-            ));
+            let mut pair = OsEnginePair::new(generation, Box::new(os_l), Box::new(os_r));
+            if let Some(sri) = effective.sri {
+                pair = pair.with_sri(sri);
+            }
+            let pair = Box::new(pair);
             log::info!(
                 "{} Oversampling factor changed to {:?}",
                 "🔄".cyan(),

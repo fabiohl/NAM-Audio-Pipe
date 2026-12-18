@@ -70,6 +70,9 @@ pub struct PipewireHostConfig {
     /// Whether the loaded model has a right-channel model (stereo config).
     /// The slimmable rebuild slices an R model only when this is true.
     pub has_model_r: bool,
+    /// Parsed root model data retained on the control thread. Rebuilds the
+    /// polyphase (SRI) banks off-RT on every oversampling change.
+    pub model_data: Option<std::sync::Arc<neural_amp_modeler_rs::loader::nam_json::NamModelData>>,
     /// Producer to send slimmable-rebuilt atomic L/R pairs to the audio thread.
     pub slimmable_producer: rtrb::Producer<Box<neural_amp_modeler_rs::common::spsc::SlimModelPair>>,
     /// Producer to send oversampling engines rebuilt on main thread to the audio thread.

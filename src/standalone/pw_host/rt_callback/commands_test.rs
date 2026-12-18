@@ -197,6 +197,106 @@ fn drain_os_engines_swaps_and_sets_dirty() {
     assert!(gc_c.pop().is_err());
 }
 
+/// Installs a polyphase bank pair atomically with the envelope, then clears it
+/// with an envelope that carries no bank. The replaced bank must be retired as
+/// `GcItem::SriModelBank` so no heap drop happens on the audio thread.
+#[test]
+fn os_swap_installs_and_retires_sri_banks_atomically() {
+    use neural_amp_modeler_rs::dsp::oversample::{SriBankPair, SriModelBank};
+    use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
+
+    let mut path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    path.push("tests/fixtures/models/wavenet_dyn_free.nam");
+    let sys = neural_amp_modeler_rs::common::diagnostics::SystemSnapshot::capture();
+    let loaded = neural_amp_modeler_rs::loader::ModelLoader::from_path(&path)
+        .channel_mode(neural_amp_modeler_rs::loader::ChannelMode::DualMono)
+        .load(&sys)
+        .expect("oversampling fixture must load");
+    let data = loaded.model_data.clone().expect("retained model data");
+
+    let (mut prod, cons) = rtrb::RingBuffer::new(4);
+    let mut drain = Some(os_swap_drain(cons));
+    let mut os_l = Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap());
+    let mut os_r = Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap());
+    let mut sri_l: Option<Box<SriModelBank>> = None;
+    let mut sri_r: Option<Box<SriModelBank>> = None;
+    let (mut gc_p, mut gc_c) = rtrb::RingBuffer::new(8);
+    let mut parking_lot: [Option<GcItem>; 16] = Default::default();
+    let parking_lot_dirty = AtomicBool::new(false);
+    let gc_overflow = GcOverflowBuffer::default();
+    let flags = RtStatusFlags::new();
+
+    let bank = SriModelBank::from_config(&data, OversampleFactor::X2, MAX_RESAMP_BUF).unwrap();
+    let with_bank = OsEnginePair::new(
+        1,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    )
+    .with_sri(SriBankPair {
+        generation: 1,
+        l: Box::new(bank),
+        r: None,
+    });
+    prod.push(Box::new(with_bank)).unwrap();
+    flags.requested_os_generation.store(1, Ordering::Release);
+
+    let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
+    drain_os_engines_with_status(
+        &mut drain,
+        &mut budget,
+        &mut os_l,
+        &mut os_r,
+        &mut sri_l,
+        &mut sri_r,
+        None,
+        &flags,
+        &mut gc_p,
+        &mut parking_lot,
+        &parking_lot_dirty,
+        &gc_overflow,
+    );
+    assert!(sri_l.is_some(), "envelope bank must be installed");
+    assert!(sri_r.is_none(), "mono bank leaves the right slot empty");
+
+    let legacy = OsEnginePair::new(
+        2,
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::X2, 64).unwrap()),
+    );
+    prod.push(Box::new(legacy)).unwrap();
+    flags.requested_os_generation.store(2, Ordering::Release);
+    let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
+    drain_os_engines_with_status(
+        &mut drain,
+        &mut budget,
+        &mut os_l,
+        &mut os_r,
+        &mut sri_l,
+        &mut sri_r,
+        None,
+        &flags,
+        &mut gc_p,
+        &mut parking_lot,
+        &parking_lot_dirty,
+        &gc_overflow,
+    );
+    assert!(
+        sri_l.is_none(),
+        "envelope without a bank restores the legacy path"
+    );
+
+    let mut retired_banks = 0;
+    while let Ok(item) = gc_c.pop() {
+        if matches!(item, GcItem::SriModelBank(_)) {
+            retired_banks += 1;
+        }
+    }
+    assert_eq!(
+        retired_banks, 1,
+        "the replaced bank is retired exactly once"
+    );
+}
+
 /// A stereo pair is consumed with a single `pop()` and BOTH
 /// channels are swapped together — the active L/R always belong to the same
 /// pair (same generation and channel count). The previous complete pair is

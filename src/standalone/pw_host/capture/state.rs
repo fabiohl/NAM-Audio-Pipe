@@ -21,7 +21,7 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
 use neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker;
 use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
 use neural_amp_modeler_rs::dsp::noise_gate::UnifiedNoiseGate;
-use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
+use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor, SriModelBank};
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
@@ -61,6 +61,11 @@ pub struct CaptureState {
     pub stream: Box<StreamingResampleBuffer>,
     pub os_l: Box<OversampleEngine>,
     pub os_r: Box<OversampleEngine>,
+    /// Active polyphase SRI bank (left). `None` keeps the legacy half-band path
+    /// (Zero-Touch). Installed atomically with `os_l`/`os_r` by the OS drain.
+    pub sri_bank_l: Option<Box<SriModelBank>>,
+    /// Active polyphase SRI bank (right). Present only for True Dual-Mono.
+    pub sri_bank_r: Option<Box<SriModelBank>>,
     /// Active stereo-decoupled cab-sim pair (`None` = bypass, zero cost).
     /// Transported `Box`ed end-to-end (state, SPSC channel, GC) so swaps move
     /// the same allocation without RT heap traffic.
@@ -182,6 +187,8 @@ pub(crate) struct CaptureRtView<'a> {
     pub resampler: &'a mut NamResampler,
     pub os_l: &'a mut OversampleEngine,
     pub os_r: &'a mut OversampleEngine,
+    pub sri_bank_l: &'a mut Option<Box<SriModelBank>>,
+    pub sri_bank_r: &'a mut Option<Box<SriModelBank>>,
     pub active_model_l: &'a mut Option<Box<neural_amp_modeler_rs::models::StaticModel>>,
     pub active_model_r: &'a mut Option<Box<neural_amp_modeler_rs::models::StaticModel>>,
     pub active_cabsim: &'a mut Option<Box<CabSimPair>>,
@@ -351,6 +358,8 @@ impl CaptureState {
             stream: Box::new(stream),
             os_l,
             os_r,
+            sri_bank_l: None,
+            sri_bank_r: None,
             active_cabsim: None,
             current_nam_rate: 48_000,
             resamp_out_l: Box::new([0.0f32; MAX_RESAMP_BUF]),
@@ -420,6 +429,8 @@ impl CaptureState {
             resampler: &mut self.resampler,
             os_l: &mut self.os_l,
             os_r: &mut self.os_r,
+            sri_bank_l: &mut self.sri_bank_l,
+            sri_bank_r: &mut self.sri_bank_r,
             active_model_l: &mut self.active_model_l,
             active_model_r: &mut self.active_model_r,
             active_cabsim: &mut self.active_cabsim,

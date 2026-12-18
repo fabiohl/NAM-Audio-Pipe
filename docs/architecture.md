@@ -414,6 +414,43 @@ When executing slimmable neural architectures (e.g. A2 models with dynamic layer
 
 ---
 
+### 6.2.1 Polyphase (SRI) Oversampling Bank
+
+The host can run `M` **native** model instances on the deinterleaved phase
+planes instead of the *dilated* graph at `M × fs` used by the legacy
+rate-shifting path. The result is bit-identical to the dilated graph but free
+of the tonal shift the legacy path introduces in nonlinear models.
+
+1. **Off-RT Construction:** The banks are built off-RT in
+   `src/standalone/pw_host/handlers/slimmable_os.rs` and delivered to the
+   audio thread over the SPSC channel. The audio callback never allocates a
+   bank, and the retired bank is handed to the three-tier GC cascade as
+   `GcItem::SriBankPair`, so no `drop()` runs on the RT thread.
+2. **Lock-Free Swap:** `src/standalone/pw_host/rt_callback/os_swap.rs` installs
+   the new bank atomically and updates `active_os_native_latency` with
+   `bank.effective_latency_samples()`. The `Linear` bypass reports `0`, so a
+   bypassed bank contributes no latency.
+3. **Zero-Touch `Off`:** `OversampleFactor::Off` installs no bank at all
+   (`None`), so the default configuration pays no allocation, copy or
+   indirection for the feature.
+4. **Coupled-Topology Fallback (D1):** `SriModelBank` is mono-only (`M`
+   independent mono instances, one per polyphase class). The delivery
+   therefore covers mono `(1,1)` models and True Dual-Mono (`1×1 + 1×1`) pairs.
+   Coupled topologies — `(1,2)`, `(2,1)` and `(2,2)` — fall back to `Off`
+   explicitly. The fallback is *fail-safe*: the host keeps running and the
+   published latency always matches the factor actually in effect.
+5. **Fail-Closed on OOM (D4):** If the bank cannot be allocated, the host logs
+   the failure and keeps the previous state (falling back to the half-band
+   oversampler). On a successful build, the measured `memory_bytes()` footprint
+   of the bank pair is logged, so the operator can size the budget before
+   committing to a factor.
+6. **Latency Publication:** The effective latency reaches the graph through
+   `SPA_PARAM_ProcessLatency` (§6.3 and §6.4): the native oversampling latency
+   is converted to host samples with `convert_os_latency_to_host` and published
+   together with the resampler and CabSim delays.
+
+---
+
 ### 6.3 Algorithmic Latency Publication & Seqlock Snapshot
 
 Latency compensation in the PipeWire graph requires accurate, lock-free publication of all algorithmic DSP delays:

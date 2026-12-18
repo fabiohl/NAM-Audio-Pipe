@@ -386,6 +386,8 @@ fn run_cell(
             bridge_writer,
             conv: None,
             conv_pair: conv.as_deref_mut(),
+            sri_l: None,
+            sri_r: None,
         };
 
         let bufs = StreamingDspBuffers {
@@ -621,7 +623,10 @@ fn main() {
     // group (`if > 0` guard below) — an unexercised group stays 0 and fails
     // the fail-closed gate when it is mandatory for the invocation.
     let mut progress = ProgressReport::default();
-    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM] {
+    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM]
+        .into_iter()
+        .chain(models.iter().map(|m| m.topology.label()))
+    {
         progress.min_blocks_per_topology.insert(topology, u64::MAX);
         progress.min_frames_per_topology.insert(topology, u64::MAX);
         for group in [
