@@ -1227,7 +1227,7 @@ fn test_pipewire_follower_chain_ordering() {
              idle_muted={idle_muted}"
         );
 
-        // Phase C: producer resume after idle/disconnect (GAP-PW-01).
+        // Phase C: producer resume after idle/disconnect.
         let resume_pre_samples = stream_status.e2e_hist.total_count();
         let mut resume_tone = ToneDriver::new(&dir);
         assert!(
@@ -2067,4 +2067,213 @@ fn test_pipewire_contract_validator() {
             unnegotiated.join(",")
         );
     }
+}
+
+/// Validates that two concurrent `nam-audio-pipe` instances running on the
+/// same private PipeWire daemon stay strictly isolated:
+///
+/// 1. An external `Props` mutation on instance A's input node is detected and
+///    restored by A's `props_guard` without triggering B's guard.
+/// 2. Terminating instance A with `SIGTERM` removes only A's nodes while B's
+///    input and playback nodes remain registered with unity unmuted `Props`.
+/// 3. Terminating instance B afterwards exits cleanly with zero orphan nodes.
+#[test]
+#[ignore = "long: two concurrent instances isolation and teardown under PrivatePipewire"]
+fn test_two_concurrent_instances_isolated_teardown() {
+    let tools_available = ["pw-dump", "pw-cli"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    });
+    if !tools_available {
+        println!("TEST_RESULT[two_instances_isolation]=GAP:pw_tools_unavailable");
+        eprintln!("SKIP: pw-dump/pw-cli unavailable");
+        return;
+    }
+
+    let pw = match common::private_pw::PrivatePipewire::start() {
+        Ok(pw) => pw,
+        Err(common::private_pw::PrivatePwError::BinaryMissing) => {
+            println!("TEST_RESULT[two_instances_isolation]=GAP:pipewire_binary_missing");
+            eprintln!("SKIP: pipewire binary is missing");
+            return;
+        }
+        Err(e) => panic!("failed to start private pipewire: {e:?}"),
+    };
+
+    let _daemon_lock = common::TEST_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    let dir = common::temp_dir();
+    let _dir_guard = common::DirGuard::new(dir.clone());
+    let stderr_a = dir.join("inst-a-stderr.log");
+    let stderr_b = dir.join("inst-b-stderr.log");
+
+    let spawn_inst = |log_path: &std::path::Path| -> ChildGuard {
+        let log_file = std::fs::File::create(log_path).expect("create instance stderr log");
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"));
+        pw.apply_envs(&mut cmd);
+        cmd.arg("--buffer-size")
+            .arg("128")
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(log_file));
+        ChildGuard(cmd.spawn().expect("failed to spawn nam-audio-pipe"))
+    };
+
+    let mut child_a = spawn_inst(&stderr_a);
+    let pid_a = child_a.0.id();
+    assert!(
+        pw.wait_for_nam_sink_pid(pid_a, Duration::from_secs(5)),
+        "instance A capture sink never registered"
+    );
+
+    let mut child_b = spawn_inst(&stderr_b);
+    let pid_b = child_b.0.id();
+    assert!(
+        pw.wait_for_nam_sink_pid(pid_b, Duration::from_secs(5)),
+        "instance B capture sink never registered"
+    );
+    assert_ne!(pid_a, pid_b, "instances must have distinct PIDs");
+
+    const NODE_INPUT: &str = "NAM-Audio-Pipe-input";
+    let dump = pw_dump_json(&pw).expect("pw-dump must return the PipeWire graph");
+    let input_a = pw_owned_node(&dump, NODE_INPUT, pid_a).expect("instance A input node");
+    let input_b = pw_owned_node(&dump, NODE_INPUT, pid_b).expect("instance B input node");
+    let id_a = input_a
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .expect("instance A input node id");
+    let id_b = input_b
+        .get("id")
+        .and_then(serde_json::Value::as_u64)
+        .expect("instance B input node id");
+    assert_ne!(id_a, id_b, "instance input nodes must have distinct IDs");
+
+    // Mutate only instance A's Props.
+    let mut set = std::process::Command::new("pw-cli");
+    pw.apply_envs(&mut set);
+    let mutation = set
+        .args([
+            "s",
+            &id_a.to_string(),
+            "Props",
+            "{ volume: 0.25, mute: true }",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("spawn pw-cli");
+    assert!(mutation.success(), "pw-cli must accept mutation on A");
+
+    let detect_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let log_a = std::fs::read_to_string(&stderr_a).unwrap_or_default();
+        if log_a.contains("External PipeWire volume/mute change detected on capture stream") {
+            break;
+        }
+        assert!(
+            Instant::now() < detect_deadline,
+            "instance A props_guard never reported external mutation"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let restore_deadline = Instant::now() + Duration::from_secs(5);
+    let restored_a = loop {
+        let ok = pw_dump_json(&pw).and_then(|d| {
+            pw_owned_node(&d, NODE_INPUT, pid_a)
+                .ok()
+                .and_then(node_props_zero)
+                .map(|p| {
+                    is_unity(json_as_f64(p.get("volume"))) && json_is_bool(p.get("mute"), false)
+                })
+        });
+        if ok == Some(true) {
+            break true;
+        }
+        if Instant::now() >= restore_deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(restored_a, "instance A must restore unity unmuted Props");
+
+    // Confirm instance B was never touched.
+    let log_b = std::fs::read_to_string(&stderr_b).unwrap_or_default();
+    assert!(
+        !log_b.contains("External PipeWire volume/mute change detected on capture stream"),
+        "instance B props_guard must not react to instance A's mutation"
+    );
+
+    let stop_and_check_clean = |child: &mut ChildGuard, pid: u32| {
+        // SAFETY: `pid` is the live host child tracked by this test.
+        unsafe {
+            libc::kill(pid as libc::pid_t, libc::SIGTERM);
+        }
+        let exit_deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            match child.0.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    assert!(
+                        Instant::now() < exit_deadline,
+                        "host pid {pid} did not exit on SIGTERM within 5s"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("try_wait failed for pid {pid}: {e}"),
+            }
+        };
+        assert!(
+            status.success(),
+            "host pid {pid} must exit 0 on SIGTERM, got {status:?}"
+        );
+        let teardown_deadline = Instant::now() + Duration::from_secs(5);
+        let orphan_free = loop {
+            let residual = match pw_dump_json(&pw) {
+                None => true,
+                Some(d) => d.as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        pw_is_node(item)
+                            && pw_node_name(item).is_some_and(|n| n.starts_with("NAM-Audio-Pipe"))
+                            && pw_node_owner_pid(&d, item) == Some(pid)
+                    })
+                }),
+            };
+            if !residual {
+                break true;
+            }
+            if Instant::now() >= teardown_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            orphan_free,
+            "NAM-Audio-Pipe nodes owned by pid {pid} remained after SIGTERM"
+        );
+    };
+
+    // Tear down A and confirm B remains intact.
+    stop_and_check_clean(&mut child_a, pid_a);
+    let dump_after_a = pw_dump_json(&pw).expect("pw-dump after stopping A");
+    let b_alive = pw_owned_node(&dump_after_a, NODE_INPUT, pid_b)
+        .ok()
+        .and_then(node_props_zero)
+        .is_some_and(|p| {
+            is_unity(json_as_f64(p.get("volume"))) && json_is_bool(p.get("mute"), false)
+        });
+    assert!(
+        b_alive,
+        "instance B input node must remain healthy after instance A teardown"
+    );
+
+    // Tear down B cleanly.
+    stop_and_check_clean(&mut child_b, pid_b);
+    println!("TEST_RESULT[two_instances_isolation]=PASS");
 }

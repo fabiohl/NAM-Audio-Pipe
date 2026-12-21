@@ -2,7 +2,10 @@
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
 #![cfg(feature = "testing")]
-#![allow(unused_imports)]
+#![allow(
+    unused_imports,
+    reason = "re-export shim keeps the common::proc import path stable across test targets"
+)]
 
 //! `/proc` process telemetry readers.
 //!

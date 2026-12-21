@@ -1925,3 +1925,97 @@ fn concurrent_spsc_throughput_swap_accounting() {
          max_backlog={max_backlog} spsc=production mutex=none"
     );
 }
+
+/// Exercises a coupled `1→2` planar WaveNet and a distinct stereo WAV IR pair
+/// through the production `RtSwapHarness`, asserting finite stereo output and
+/// independent L/R IR responses.
+#[test]
+#[ignore = "RT coverage cell: coupled 1x2 planar model and distinct stereo WAV IR — long suite"]
+fn rt_cell_coupled_1x2_and_stereo_ir_finite() {
+    use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
+    use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
+
+    let mut weights = Vec::new();
+    let channels = 2usize;
+    let kernel_size = 2usize;
+    weights.resize(weights.len() + channels, 0.25_f32); // rechannel 2x1
+    weights.resize(weights.len() + channels * channels * kernel_size, 0.1_f32); // conv
+    weights.resize(weights.len() + channels, 0.0_f32); // conv bias
+    weights.resize(weights.len() + channels, 0.2_f32); // input_mixin 2x1
+    weights.resize(weights.len() + channels * channels, 0.1_f32); // 1x1
+    weights.resize(weights.len() + channels, 0.0_f32); // 1x1 bias
+    weights.extend_from_slice(&[0.5_f32, 0.1, -0.1, 0.6, 0.0, 0.0]); // head_rechannel 2x2 + bias
+    weights.push(0.8_f32); // head_scale
+    let json = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "metadata": {},
+        "config": {
+            "layers": [{
+                "input_size": 1,
+                "condition_size": 1,
+                "head_size": 2,
+                "channels": channels,
+                "kernel_size": kernel_size,
+                "dilations": [1],
+                "activation": "Tanh",
+                "gated": false,
+                "head_bias": true
+            }]
+        },
+        "weights": weights,
+        "sample_rate": SAMPLE_RATE
+    });
+    let dir = std::env::temp_dir().join("nam_pipe_rt_cell_1x2");
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let model_path = dir.join("coupled_1x2.nam");
+    std::fs::write(&model_path, serde_json::to_vec(&json).expect("serialize")).expect("write");
+
+    let pair = ModelLoader::from_path(&model_path)
+        .channel_mode(ChannelMode::DualMono)
+        .load(&SystemSnapshot::capture())
+        .expect("coupled 1x2 WaveNet must load");
+    let _ = std::fs::remove_file(&model_path);
+
+    let mut h = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
+    h.push_load_model(
+        pair.model_l,
+        pair.model_r,
+        pair.input_mult_adj,
+        pair.output_mult_adj,
+        pair.sample_rate,
+    );
+    h.push_cabsim(Some(cabsim_pair()));
+    h.push_input_gain(1.0);
+    h.push_output_gain(1.0);
+
+    let mut l_energy = 0.0_f64;
+    let mut r_energy = 0.0_f64;
+    let mut diff_energy = 0.0_f64;
+    for block in 0..8 {
+        let mut in_l = [0.0_f32; BLOCK];
+        let mut in_r = [0.0_f32; BLOCK];
+        for i in 0..BLOCK {
+            let s = 0.25 * ((block * BLOCK + i) as f32 * 0.1).sin();
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        let n = h.run_callback(&mut in_l, &mut in_r, BLOCK);
+        for (&ol, &or) in h.out_l()[..n].iter().zip(&h.out_r()[..n]) {
+            assert!(ol.is_finite() && or.is_finite(), "non-finite stereo output");
+            l_energy += f64::from(ol) * f64::from(ol);
+            r_energy += f64::from(or) * f64::from(or);
+            let d = f64::from(ol - or);
+            diff_energy += d * d;
+        }
+    }
+    h.consume_gc();
+    assert!(
+        l_energy > 0.0 && r_energy > 0.0,
+        "expected non-silent output"
+    );
+    assert!(
+        diff_energy > 0.0,
+        "distinct coupled 1x2 + stereo IR must produce distinct L/R channels"
+    );
+}

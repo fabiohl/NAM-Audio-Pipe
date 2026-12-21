@@ -45,6 +45,7 @@ pub(super) fn create_streams<'c>(
     backend_status: &SharedBackendStatus,
     thread_loop: &pw::thread_loop::ThreadLoopBox,
     output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
+    playback_owner_id: u64,
 ) -> anyhow::Result<StreamSet<'c>> {
     let _lock = thread_loop.lock();
     let latency_str = format!("{}/48000", buffer_size);
@@ -80,6 +81,7 @@ pub(super) fn create_streams<'c>(
         rt_status.clone(),
         backend_for_playback.clone(),
         output_limit,
+        playback_owner_id,
     )?;
 
     Ok((cs, cl, ps, pl, initial_latency_samples, playback_trigger))

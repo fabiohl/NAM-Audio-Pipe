@@ -5,9 +5,6 @@
     "mean": -1.1613643207952231,
     "p99": -0.8748949631753249
   },
-  "bolt_gain_threshold_pct": 5.0,
-  "bolt_gain_threshold_status": "pending_po_approval",
-  "bolt_gain_threshold_used_for_promotion": false,
   "bolt_reproducible_gain": false,
   "effective_reproducible_gain": false,
   "ledger": [

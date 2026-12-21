@@ -14,6 +14,8 @@ pub(super) enum AfterTeardown {
     Reconnect,
 }
 
+pub(super) use crate::standalone::rt_setup::rt_log_mark::PlaybackClaimGuard;
+
 pub(super) fn observe_late_panic(
     rt_status: &RtStatusFlags,
     instance_failure: &mut Option<(&'static str, String)>,

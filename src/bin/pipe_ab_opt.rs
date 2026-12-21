@@ -27,10 +27,11 @@ use nam_audio_pipe::receipt::ab_opt::{
     derive_bolt_lbr, derive_provenance, evaluate_ceremony, fmt, fmt_num, read_runs,
     sum_topology_medians,
 };
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 const USAGE: &str = "usage: pipe_ab_opt compare --dir <dir> --out <file> --runs <N> \
-    [--bolt-applied 0|1] [--bolt-cause <text>]";
+    [--bolt-applied 0|1] [--bolt-cause <text>]\n       \
+    pipe_ab_opt write-bolt-lbr --out <file> --samples <N> --fdata-sha256 <sha> --mode <lbr|instrumented>";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -40,6 +41,7 @@ fn main() {
     };
     match action {
         "compare" => compare(&args[1..]),
+        "write-bolt-lbr" => write_bolt_lbr(&args[1..]),
         "-h" | "--help" => {
             println!("{USAGE}");
             exit(0);
@@ -48,6 +50,58 @@ fn main() {
             eprintln!("{USAGE}");
             exit(2);
         }
+    }
+}
+
+fn write_bolt_lbr(args: &[String]) {
+    let mut out: Option<PathBuf> = None;
+    let mut samples: Option<u64> = None;
+    let mut fdata_sha256: Option<String> = None;
+    let mut mode: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = |idx: usize| -> String {
+            match args.get(idx + 1) {
+                Some(v) => v.clone(),
+                None => {
+                    eprintln!("pipe_ab_opt: {} requires a value", args[idx]);
+                    exit(2);
+                }
+            }
+        };
+        match args[i].as_str() {
+            "--out" => out = Some(PathBuf::from(value(i))),
+            "--samples" => match value(i).parse::<u64>() {
+                Ok(n) => samples = Some(n),
+                Err(_) => {
+                    eprintln!("pipe_ab_opt: --samples requires a non-negative integer");
+                    exit(2);
+                }
+            },
+            "--fdata-sha256" => fdata_sha256 = Some(value(i)),
+            "--mode" => mode = Some(value(i)),
+            flag => {
+                eprintln!("pipe_ab_opt: unknown flag: {flag}\n{USAGE}");
+                exit(2);
+            }
+        }
+        i += 2;
+    }
+    let (Some(out), Some(samples), Some(fdata_sha256), Some(mode)) =
+        (out, samples, fdata_sha256, mode)
+    else {
+        eprintln!("pipe_ab_opt: missing required flag for write-bolt-lbr\n{USAGE}");
+        exit(2);
+    };
+    let doc = json!({
+        "samples": samples,
+        "fdata_sha256": fdata_sha256,
+        "mode": mode,
+    });
+    let pretty = serde_json::to_string_pretty(&doc).unwrap_or_else(|_| "{}".to_string());
+    if let Err(e) = fs::write(&out, format!("{pretty}\n")) {
+        eprintln!("pipe_ab_opt: cannot write {}: {e}", out.display());
+        exit(1);
     }
 }
 

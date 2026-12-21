@@ -224,7 +224,7 @@ pub fn validate_cab_nam_data(data: &NamModelData) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parses `.nam` or `.namb` cabinet bytes, enforcing the 1x1 channel contract while
+/// Parses `.nam` or `.namb` cabinet bytes, enforcing the 1x1 or 1x2 channel contract while
 /// ignoring amp `gear_*` metadata restrictions and calibration fields.
 pub fn parse_and_validate_cab_nam(
     bytes: &[u8],

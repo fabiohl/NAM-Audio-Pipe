@@ -396,8 +396,8 @@ fn producer_for_current_thread() -> Option<&'static RtProducer> {
 }
 
 /// Spawns the playback drainer and publishes its seat. Fail closed: without a
-/// drainer the playback seat stays empty and the playback thread keeps the
-/// synchronous dispatch.
+/// playback seat, marked playback records are discarded and counted in
+/// `pw_log_dropped` (unless `NAM_PW_LOG_SYNC=1` forces synchronous dispatch).
 fn spawn_playback_drainer() {
     let (producer, consumer) = rtrb::RingBuffer::<RtLogRecord>::new(RT_RING_CAPACITY);
     match std::thread::Builder::new()
@@ -409,11 +409,13 @@ fn spawn_playback_drainer() {
                 .set(RtProducer(std::cell::UnsafeCell::new(producer)))
                 .is_err()
             {
-                log::error!("[PW log] playback ring producer already set — synchronous path kept");
+                log::error!(
+                    "[PW log] playback ring producer already set — records without seat are discarded and counted in pw_log_dropped (unless NAM_PW_LOG_SYNC=1)"
+                );
             }
         }
         Err(error) => log::error!(
-            "[PW log] playback ring drainer failed to spawn ({error}) — playback keeps the synchronous path"
+            "[PW log] playback ring drainer failed to spawn ({error}) — playback records are discarded and counted in pw_log_dropped (unless NAM_PW_LOG_SYNC=1)"
         ),
     }
 }

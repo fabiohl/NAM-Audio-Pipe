@@ -6,7 +6,7 @@
 //! The canonical `rt_gate` contract certifies the `1→1` hot paths. This
 //! supplementary suite measures the new `1→2` amp policy (`L + R` input,
 //! stereo output) and the `1→2` neural cabinet policy (`0.5 * (L + R)` input,
-//! stereo output) so the Sprint 5 performance ceremony has real coverage of
+//! stereo output) so the performance ceremony has real coverage of
 //! the changed route instead of inferring it from a `1→1` anchor.
 //!
 //! Every target batches 64 callbacks per Criterion sample (`MICRO_BATCH`), so

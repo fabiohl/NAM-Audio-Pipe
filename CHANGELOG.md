@@ -15,46 +15,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added [Unreleased]
 
 - **Long QA on Linux aarch64:** `long.yml` runs the hosted long suite on `ubuntu-26.04-arm` in parallel with x86-64-v3, using the identical phase list and an independent PipeWire graph per leg.
-
-### Changed [Unreleased]
-
-- **Polyphase (SRI) oversampling bank adoption documented:** `docs/architecture.md` §6.2.1 describes the off-RT bank construction and SPSC delivery, the lock-free swap and the retired bank handing over to the three-tier GC cascade as `GcItem::SriBankPair` (no `drop()` on the RT thread), the Zero-Touch `Off` path, the coupled-topology fallback (D1), the fail-closed behavior on allocation failure (D4) with the measured `memory_bytes()` footprint logged on success, and the latency publication through `SPA_PARAM_ProcessLatency`.
-- **`x4` phase-plane transposition is now a full 4x4 SIMD transpose:** the engine's `deinterleave_x4` / `reinterleave_x4` kernels consume 16 interleaved samples per iteration and write each phase plane with contiguous 128-bit stores instead of the previous broadcast-plus-scalar-store scheme. The transposition is a pure permutation, so the audio output is bit-identical to the scalar reference for every block length. Measured on an isolated core of the reference host: deinterleave −34.0%, reinterleave −20.6%. The `Off` path and the legacy rate-shifting path are untouched.
-
-### Fixed [Unreleased]
-
-- **Release build on aarch64:** `utils/build-release.sh` no longer applies `-Ctarget-cpu=x86-64-v3` on non-x86_64 hosts. The `.cargo/config.toml` scope (`cfg(target_arch = "x86_64")`) was lost by the rustflags extraction, and on aarch64 an explicit `target-cpu` discards the default target features, making the engine fail with `NeuralAmpModeler-rs requires NEON on aarch64`.
-
-- **Host-qualified long QA parity gate on aarch64:** `tests/pipe_offline_parity.rs` keeps the engine contract envelope on x86_64 and applies a dedicated `1.0e-10` ESR gate to the native-rate (48 kHz) LSTM case on aarch64. The full production chain measured `2.719e-11` (SNR 105.66 dB) on `ubuntu-26.04-arm` versus `1.115e-11` on x86-64-v3; the engine f64 baselines are host-stable (the aarch64 contract matches x86), so the difference is the Pipe chain's host-specific f32 floor. A1/A2 and the 44.1/96 kHz gates are unchanged.
-
-- **Playback callback has its own RT role:** a playback callback running off the capture RT thread is granted the playback role (at most one live thread), which routes its PipeWire log events and deferred panic reports through a dedicated ring and drainer instead of sharing the capture producer. Divergence telemetry is unchanged.
-- **Stereo WAV cabinet impulse responses are now preserved in the right channel when the amp output is mono.** Previously the left IR was convolved once and mirrored into the right output (including during gate-closed tail drain and the `--record` feed). Now distinct L/R IRs (detected bitwise after level-policy calibration at load time, stored as `ir_is_mono` on `CabSimPair`) convolve both adapters even for mono amp output (two convolutions, by design); bit-identical L/R IRs keep the previous single-convolution mirror path. Mono-IR output is unchanged bit for bit.
-- **Cabinet post-stack `head` coverage corrected:** integration tests now use a well-formed `1→1` WaveNet head fixture (accepted) and separately assert fail-closed rejection of an unbuildable head weight stream, replacing a malformed fixture that made the old rejection assertion pass for the wrong reason.
-- **Global model-state test isolation:** `test_load_initial_model_none` now takes `GLOBAL_MODEL_STATE_TEST_LOCK`, preventing parallel `--lib` tests from zeroing `ACTIVE_MODEL_MEMORY_BYTES` while `amp_geometry_setup_and_callback_containment` asserts preservation.
-
-### Changed [Unreleased]
-
-- **RT-thread log without a seat is discarded and counted:** a thread marked as real-time whose role has no installed log seat (for example, when the playback drainer fails to spawn) no longer reaches `vsnprintf` or `log::*`; the event is counted in `pw_log_dropped` instead. Explicit `NAM_PW_LOG_SYNC=1` rollback behavior is unchanged.
-- **Loader error hint for E1309 (`SequentialSampleRateMismatch`):** `model_load_hint` in `src/standalone/setup.rs` now maps this code to a dedicated remediation hint (re-export with consistent sample rates across nested submodels) instead of falling through to the generic message. Unknown codes still fall back to the generic hint; no change to the audio path or to any other hint.
-
-## [1.3.0] - Unreleased
-
-### Added [1.3.0]
-
 - **Per-sample gain smoothing:** `ParamSmoother` ramps for input trim, output trim and model input/output calibration, removing clicks on runtime changes and model swaps.
 - **Engine signal conditioning integrated in the RT path:** 5 Hz post-IR `DcBlocker`, stereo-aware `IrLevelPolicy` (new `loudness-normalized` default and `rms`), and playback-only `OutputLimiter` (`soft-clip` default, `true-peak`, `clamp`, `off`). The recording tap remains upstream of the limiter, so `--record` stays raw float.
 - **Stereo WAV cabinet IRs:** left/right channels are resampled and level-policy-calibrated independently.
 - **`--strict-calibration`:** missing requested metadata fails with exit code 3; the default is now a warning plus unity fallback so missing metadata never blocks audio.
 
-### Changed [1.3.0]
+### Changed [Unreleased]
 
+- **Polyphase (SRI) oversampling bank adoption documented:** `docs/architecture.md` §6.2.1 describes the off-RT bank construction and SPSC delivery, the lock-free swap and the retired bank handing over to the three-tier GC cascade as `GcItem::SriBankPair` (no `drop()` on the RT thread), the Zero-Touch `Off` path, coupled `(1,2)` support and `(2,1)`/`(2,2)`/`Linear` fallback (D1), the fail-closed behavior on allocation failure (D4) with the measured `memory_bytes()` footprint logged on success, and the latency publication through `SPA_PARAM_ProcessLatency`.
+- **`x4` phase-plane transposition is now a full 4x4 SIMD transpose:** the engine's `deinterleave_x4` / `reinterleave_x4` kernels consume 16 interleaved samples per iteration and write each phase plane with contiguous 128-bit stores instead of the previous broadcast-plus-scalar-store scheme. The transposition is a pure permutation, so the audio output is bit-identical to the scalar reference for every block length. Measured on an isolated core of the reference host: deinterleave −34.0%, reinterleave −20.6%. The `Off` path and the legacy rate-shifting path are untouched.
+- **RT-thread log without a seat is discarded and counted:** a thread marked as real-time whose role has no installed log seat (for example, when the playback drainer fails to spawn) no longer reaches `vsnprintf` or `log::*`; the event is counted in `pw_log_dropped` instead. Explicit `NAM_PW_LOG_SYNC=1` rollback behavior is unchanged.
+- **Loader error hint for E1309 (`SequentialSampleRateMismatch`):** `model_load_hint` in `src/standalone/setup.rs` now maps this code to a dedicated remediation hint (re-export with consistent sample rates across nested submodels) instead of falling through to the generic message. Unknown codes still fall back to the generic hint; no change to the audio path or to any other hint.
 - **Scientific defaults:** `--gate-mode musical`, gate threshold `-70 dB`, `--ir-level-policy loudness-normalized`, `--output-limit soft-clip`.
 - **Banner signal chain:** startup banner prints `In … dB → Gate … → Model → Cab (IR: …) → DC 5 Hz → Out … dB → Limit …`.
 - **True-peak latency is published:** `OutputLimiter::latency_samples()` is added to SPA latency/PDC only for `--output-limit true-peak`.
 - **Help text and README** document the new policies, defaults and exit-code behavior.
 
-### Fixed [1.3.0]
+### Fixed [Unreleased]
 
+- **Release build on aarch64:** `utils/build-release.sh` no longer applies `-Ctarget-cpu=x86-64-v3` on non-x86_64 hosts. The `.cargo/config.toml` scope (`cfg(target_arch = "x86_64")`) was lost by the rustflags extraction, and on aarch64 an explicit `target-cpu` discards the default target features, making the engine fail with `NeuralAmpModeler-rs requires NEON on aarch64`.
+- **Host-qualified long QA parity gate on aarch64:** `tests/pipe_offline_parity.rs` keeps the engine contract envelope on x86_64 and applies a dedicated `1.0e-10` ESR gate to the native-rate (48 kHz) LSTM case on aarch64. The full production chain measured `2.719e-11` (SNR 105.66 dB) on `ubuntu-26.04-arm` versus `1.115e-11` on x86-64-v3; the engine f64 baselines are host-stable (the aarch64 contract matches x86), so the difference is the Pipe chain's host-specific f32 floor. A1/A2 and the 44.1/96 kHz gates are unchanged.
+- **Playback callback has its own RT role:** a playback callback running off the capture RT thread is granted the playback role (at most one live thread), which routes its PipeWire log events through a dedicated ring and drainer instead of sharing the capture producer; deferred panic reports share the single first-panic-wins slot with capture (no allocation on RT). Divergence telemetry is unchanged.
+- **Stereo WAV cabinet impulse responses are now preserved in the right channel when the amp output is mono.** Previously the left IR was convolved once and mirrored into the right output (including during gate-closed tail drain and the `--record` feed). Now distinct L/R IRs (detected bitwise after level-policy calibration at load time, stored as `ir_is_mono` on `CabSimPair`) convolve both adapters even for mono amp output (two convolutions, by design); bit-identical L/R IRs keep the previous single-convolution mirror path. Mono-IR output is unchanged bit for bit.
+- **Cabinet post-stack `head` coverage corrected:** integration tests now use a well-formed `1→1` WaveNet head fixture (accepted) and separately assert fail-closed rejection of an unbuildable head weight stream, replacing a malformed fixture that made the old rejection assertion pass for the wrong reason.
+- **Global model-state test isolation:** `test_load_initial_model_none` now takes `GLOBAL_MODEL_STATE_TEST_LOCK`, preventing parallel `--lib` tests from zeroing `ACTIVE_MODEL_MEMORY_BYTES` while `amp_geometry_setup_and_callback_containment` asserts preservation.
 - **IR policy parity with the engine:** standalone and plugin now share the same continuous loudness/RMS/peak/preserved/legacy implementations.
 - **Missing calibration metadata no longer terminates startup** in the default configuration.
 
@@ -104,7 +88,7 @@ Version 1.1.0 integrates the `NeuralAmpModeler-rs` v2.0.0 engine core, implement
 - **CLI Domain Extraction:** Refactored CLI argument parsing by separating domain models, path expansion, and argument validation into `src/standalone/cli_domain.rs`, streamlining `src/standalone/cli.rs`.
 - **Release Pipeline Hardening:** Updated `utils/build-release.sh` to enforce ceremony proofs under `--strict`, handle automated fallback to PGO-only when BOLT does not satisfy the 1.0% promotion margin, and ensure non-recompiling `--certify` receipt reconciliation.
 - **Recording & Storage Robustness:** Hardened `RecordingPool` slot pre-allocation, disk space monitoring, and chunk finalization in `src/recording/disk.rs` with safe error handling and clean teardown on termination signals (`SIGINT`, `SIGTERM`).
-- **Host Memory Guard:** Enforced execution under the project's memory guard (`.agents/scripts/mem-guard.sh`) across test and build scripts to protect the host against out-of-memory (OOM) conditions.
+- **Host Memory Guard:** Enforced execution under cgroup memory containment across test and build scripts to protect the host against out-of-memory (OOM) conditions.
 - **CPU Headroom Documentation:** Updated CPU headroom benchmarks and PipeWire host execution metrics in `README.md` reflecting optimized cycle consumption under modern workloads.
 
 ### Fixed [1.1.0]

@@ -20,36 +20,108 @@ import sys
 SECTION_RE = re.compile(r"^\s*Disassembly of section (\S+?):\s*$")
 SYMBOL_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
 INSTR_RE = re.compile(r"^\s+[0-9a-fA-F]+:\s+")
-VFMADD_RE = re.compile(r"vfmadd", re.IGNORECASE)
-CALL_RE = re.compile(r"\bcallq?\b")
-SPILL_RE = re.compile(r"\(%rsp\)")
-# AVX-512 / EVEX: zmm registers, xmm16-31, ymm16-31, opmasks %k0-7, {z}, {1toN}
-ZMM_RE = re.compile(
-    r"\b(zmm\d+|[xy]mm(1[6-9]|2[0-9]|3[01])|%?k[0-7])\b|\{(%?k[0-7]|z|1to\d+)\}",
-    re.IGNORECASE,
-)
-LIBM_RE = re.compile(
-    r"call\w*\s+.*<(tanhf?|expf?|logf?|powf?|sinf?|cosf?|atan2?f?|"
-    r"atanf?|sqrtf?|fmodf?|sincosf?)(@|>)"
-)
-ALLOC_RE = re.compile(
-    r"\bcall\w*\s+.*(__rust_alloc|__rust_dealloc|__rust_realloc|__rg_alloc|"
-    r"<alloc::|\bmalloc\b|\bcalloc\b|\brealloc\b|\bfree\b)"
-)
-DIV_RE = re.compile(r"\b(i?div[bwdlq]?)\b")
-TLS_RE = re.compile(r"\bcall\w*\s+.*__tls_get_addr")
+FILE_FORMAT_RE = re.compile(r"file format elf64-(x86-64|littleaarch64)", re.IGNORECASE)
+FILE_FORMAT_ANY_RE = re.compile(r"file format\s+(\S+)", re.IGNORECASE)
+NEVER_RE = re.compile(r"(?!)")
 
 INSN_RE_FULL = re.compile(r"^\s*([0-9a-fA-F]+):\s+(\S+)\s*(.*)$")
 TARGET_RE = re.compile(r"^([0-9a-fA-F]+)\b")
 UNWIND_SINK_RE = re.compile(r"<(_Unwind_Resume(@\S+)?|core::panicking::panic_in_cleanup)>")
-NORETURN_RE = re.compile(r"<(core::panicking::|std::process::abort|core::option::expect_failed|core::result::unwrap_failed)")
+NORETURN_RE = re.compile(
+    r"<(core::panicking::|std::process::abort|core::option::expect_failed|core::result::unwrap_failed)"
+)
+
+ARCH_SPECS: dict[str, dict[str, re.Pattern[str]]] = {
+    "x86_64": {
+        "vfmadd": re.compile(r"vfmadd", re.IGNORECASE),
+        "call": re.compile(r"\bcallq?\b"),
+        "spill": re.compile(r"\(%rsp\)"),
+        # AVX-512 / EVEX: zmm registers, xmm16-31, ymm16-31, opmasks %k0-7, {z}, {1toN}
+        "zmm": re.compile(
+            r"\b(zmm\d+|[xy]mm(1[6-9]|2[0-9]|3[01])|%?k[0-7])\b|\{(%?k[0-7]|z|1to\d+)\}",
+            re.IGNORECASE,
+        ),
+        "libm": re.compile(
+            r"call\w*\s+.*<(tanhf?|expf?|logf?|powf?|sinf?|cosf?|atan2?f?|"
+            r"atanf?|sqrtf?|fmodf?|sincosf?)(@|>)"
+        ),
+        "alloc": re.compile(
+            r"\bcall\w*\s+.*(__rust_alloc|__rust_dealloc|__rust_realloc|__rg_alloc|"
+            r"<alloc::|\bmalloc\b|\bcalloc\b|\brealloc\b|\bfree\b)"
+        ),
+        "div": re.compile(r"\b(i?div[bwdlq]?)\b"),
+        "tls": re.compile(r"\bcall\w*\s+.*__tls_get_addr"),
+    },
+    "aarch64": {
+        "vfmadd": re.compile(r"\bfmla\b", re.IGNORECASE),
+        "call": re.compile(r"\b(?:bl|blr)\b"),
+        "spill": re.compile(r"\[sp,"),
+        "zmm": NEVER_RE,
+        "libm": re.compile(
+            r"\b(?:bl|blr)\s+.*<(tanhf?|expf?|logf?|powf?|sinf?|cosf?|atan2?f?|"
+            r"atanf?|sqrtf?|fmodf?|sincosf?)(@|>)"
+        ),
+        "alloc": re.compile(
+            r"\b(?:bl|blr)\s+.*(__rust_alloc|__rust_dealloc|__rust_realloc|__rg_alloc|"
+            r"<alloc::|\bmalloc\b|\bcalloc\b|\brealloc\b|\bfree\b)"
+        ),
+        "div": re.compile(r"\b(?:sdiv|udiv)\b"),
+        "tls": re.compile(r"\bmrs\b.*\btpidr_el0\b|\b(?:bl|blr)\s+.*__tls_get_addr"),
+    },
+}
+
+# Backward-compatible aliases for x86_64 patterns.
+VFMADD_RE = ARCH_SPECS["x86_64"]["vfmadd"]
+CALL_RE = ARCH_SPECS["x86_64"]["call"]
+SPILL_RE = ARCH_SPECS["x86_64"]["spill"]
+ZMM_RE = ARCH_SPECS["x86_64"]["zmm"]
+LIBM_RE = ARCH_SPECS["x86_64"]["libm"]
+ALLOC_RE = ARCH_SPECS["x86_64"]["alloc"]
+DIV_RE = ARCH_SPECS["x86_64"]["div"]
+TLS_RE = ARCH_SPECS["x86_64"]["tls"]
 
 DEFAULT_SECTIONS = (".text", ".text.cold")
 GATE_KEYS = ("zmm", "libm", "alloc", "div", "tls")
 SYNTHETIC_VIOLATION = "SYNTHETIC: violation injected by --test-synthetic-violation"
 
 
-def unwind_cold_indices(chunks: list[list[str]]) -> set[int]:
+def detect_arch(lines: list[str], forced_arch: str | None = None) -> str:
+    """Resolve ELF architecture from CLI flag or objdump file format header."""
+    if forced_arch is not None:
+        if forced_arch not in ARCH_SPECS:
+            print(f"[FATAL] unsupported architecture '{forced_arch}'", file=sys.stderr)
+            raise SystemExit(2)
+        return forced_arch
+    for raw in lines[:200]:
+        m = FILE_FORMAT_RE.search(raw)
+        if m:
+            fmt = m.group(1).lower()
+            return "x86_64" if fmt == "x86-64" else "aarch64"
+        any_m = FILE_FORMAT_ANY_RE.search(raw)
+        if any_m:
+            print(
+                f"[FATAL] unsupported objdump file format '{any_m.group(1)}' (expected elf64-x86-64 or elf64-littleaarch64)",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+    print(
+        "[FATAL] cannot auto-detect architecture from objdump header; pass --arch x86_64|aarch64",
+        file=sys.stderr,
+    )
+    raise SystemExit(2)
+
+
+def _target_index_from_ops(ops: str, addr_to_idx: dict[int, int]) -> int | None:
+    """Extract hex branch target address from instruction operands."""
+    # For aarch64 cbz/cbnz/tbz/tbnz, the target is the last hex address token.
+    for tok in reversed(ops.split(",")):
+        tm = TARGET_RE.match(tok.strip())
+        if tm:
+            return addr_to_idx.get(int(tm.group(1), 16))
+    return None
+
+
+def unwind_cold_indices(chunks: list[list[str]], arch: str = "x86_64") -> set[int]:
     """Indices (in flattened chunks) whose every path ends in an unwind sink.
 
     An instruction is a landing-pad (cold unwind) instruction when no path
@@ -89,37 +161,70 @@ def unwind_cold_indices(chunks: list[list[str]]) -> set[int]:
 
     for i, (_addr, mnem, ops) in enumerate(parsed):
         has_next = (i not in chunk_last) and (i + 1 < n)
-        if mnem.startswith("ret"):
-            ret_seed[i] = True
-        elif mnem in ("ud2", "hlt"):
-            continue
-        elif UNWIND_SINK_RE.search(ops):
-            unwind_seed[i] = True
-        elif mnem.startswith("jmp"):
-            if ops.startswith("*"):
+        if arch == "aarch64":
+            if mnem == "ret" or mnem.startswith("ret"):
+                ret_seed[i] = True
+            elif mnem in ("brk", "udf", "hlt"):
+                continue
+            elif UNWIND_SINK_RE.search(ops):
+                unwind_seed[i] = True
+            elif mnem == "br":
                 ret_seed[i] = True
                 continue
-            t = target_index(ops)
-            if t is None:
-                ret_seed[i] = True
-            else:
-                succ[i].append(t)
-        elif mnem.startswith("j"):
-            t = target_index(ops)
-            if t is None:
-                ret_seed[i] = True
-            else:
-                succ[i].append(t)
-            if has_next:
+            elif mnem == "b":
+                t = target_index(ops)
+                if t is None:
+                    ret_seed[i] = True
+                else:
+                    succ[i].append(t)
+            elif mnem.startswith("b.") or mnem in ("cbz", "cbnz", "tbz", "tbnz"):
+                t = _target_index_from_ops(ops, addr_to_idx)
+                if t is None:
+                    ret_seed[i] = True
+                else:
+                    succ[i].append(t)
+                if has_next:
+                    succ[i].append(i + 1)
+                else:
+                    ret_seed[i] = True
+            elif mnem in ("bl", "blr") and NORETURN_RE.search(ops):
+                continue
+            elif has_next:
                 succ[i].append(i + 1)
             else:
                 ret_seed[i] = True
-        elif mnem.startswith("call") and NORETURN_RE.search(ops):
-            continue
-        elif has_next:
-            succ[i].append(i + 1)
         else:
-            ret_seed[i] = True
+            if mnem.startswith("ret"):
+                ret_seed[i] = True
+            elif mnem in ("ud2", "hlt"):
+                continue
+            elif UNWIND_SINK_RE.search(ops):
+                unwind_seed[i] = True
+            elif mnem.startswith("jmp"):
+                if ops.startswith("*"):
+                    ret_seed[i] = True
+                    continue
+                t = target_index(ops)
+                if t is None:
+                    ret_seed[i] = True
+                else:
+                    succ[i].append(t)
+            elif mnem.startswith("j"):
+                t = target_index(ops)
+                if t is None:
+                    ret_seed[i] = True
+                else:
+                    succ[i].append(t)
+                if has_next:
+                    succ[i].append(i + 1)
+                else:
+                    ret_seed[i] = True
+            elif mnem.startswith("call") and NORETURN_RE.search(ops):
+                continue
+            elif has_next:
+                succ[i].append(i + 1)
+            else:
+                ret_seed[i] = True
 
     preds: list[list[int]] = [[] for _ in range(n)]
     for i in range(n):
@@ -147,27 +252,24 @@ def classify_symbol(
     targets: list[dict],
     chunks: list[list[str]],
     matched: dict,
+    arch: str = "x86_64",
 ) -> None:
     """Count per-target stats across all chunks of one symbol, excluding unwind-cold allocs."""
+    spec = ARCH_SPECS[arch]
     flat = [line for chunk in chunks for line in chunk]
-    cold = unwind_cold_indices(chunks) if flat else set()
+    cold = unwind_cold_indices(chunks, arch=arch) if flat else set()
     for t in targets:
         entry = matched[(symbol, t["id"])]
         for idx, line in enumerate(flat):
             entry["stats"]["instructions"] += 1
-            if VFMADD_RE.search(line):
+            if spec["vfmadd"].search(line):
                 entry["stats"]["vfmadd"] += 1
-            if CALL_RE.search(line):
+            if spec["call"].search(line):
                 entry["stats"]["call"] += 1
-            if SPILL_RE.search(line):
+            if spec["spill"].search(line):
                 entry["stats"]["spills"] += 1
-            for k, regex in (
-                ("zmm", ZMM_RE),
-                ("libm", LIBM_RE),
-                ("alloc", ALLOC_RE),
-                ("div", DIV_RE),
-                ("tls", TLS_RE),
-            ):
+            for k in GATE_KEYS:
+                regex = spec[k]
                 if regex.search(line):
                     excs = t["exceptions"].get(k, [])
                     if any(e in line for e in excs):
@@ -176,6 +278,11 @@ def classify_symbol(
                         entry["cold_unwind"].append(line.strip())
                     else:
                         entry["hits"][k].append(line.strip())
+                        lo = max(0, idx - 3)
+                        hi = min(len(flat), idx + 4)
+                        entry.setdefault("contexts", {}).setdefault(k, []).append(
+                            [flat[j].strip() for j in range(lo, hi)]
+                        )
 
 
 def is_primary_section(section: str, sections: tuple[str, ...]) -> bool:
@@ -200,20 +307,107 @@ def is_kept_section(section: str, sections: tuple[str, ...]) -> bool:
 def parse_args() -> argparse.Namespace:
     """Parse CLI options for the disassembly filter."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--full", required=True, help="Full objdump dump input")
-    parser.add_argument("--filtered", required=True, help="Filtered hotspot output")
-    parser.add_argument("--summary", required=True, help="Per-symbol summary output")
+    parser.add_argument("--full", help="Full objdump dump input")
+    parser.add_argument("--filtered", help="Filtered hotspot output")
+    parser.add_argument("--summary", help="Per-symbol summary output")
     parser.add_argument("--symbols", help="Regex selecting hotspot symbols")
     parser.add_argument("--profile", help="JSON profile selecting targets and gates")
     parser.add_argument(
+        "--arch",
+        choices=("x86_64", "aarch64"),
+        help="Target architecture (auto-detected from objdump header when omitted)",
+    )
+    parser.add_argument(
         "--test-synthetic-violation",
         action="store_true",
-        help="Inject synthetic violation to prove gate fails closed",
+        help="Inject synthetic violation to prove gate fails closed (standalone runs both arch self-tests)",
     )
     args = parser.parse_args()
+    if args.test_synthetic_violation and not args.full:
+        return args
+    if not args.full or not args.filtered or not args.summary:
+        parser.error("--full, --filtered, and --summary are required unless running standalone --test-synthetic-violation")
     if not args.symbols and not args.profile:
         parser.error("one of --symbols or --profile is required")
     return args
+
+
+def run_synthetic_self_tests(forced_arch: str | None = None) -> int:
+    """Verify fail-closed detection for both x86_64 and aarch64 synthetic dumps."""
+    cases = {
+        "x86_64": {
+            "header": "libnam_plug.so: file format elf64-x86-64\n",
+            "chunks": [[
+                "    1000: vfmadd231ps %ymm0,%ymm1,%ymm2",
+                "    1004: mov %rax,0x8(%rsp)",
+                "    1009: idiv %rcx",
+                "    100c: call 2000 <__rust_alloc>",
+                "    1011: call 2010 <tanhf@plt>",
+                "    1016: call 2020 <__tls_get_addr@plt>",
+                "    101b: vaddps %zmm0,%zmm1,%zmm2",
+                "    1021: ret",
+            ]],
+            "expect_hits": ("zmm", "libm", "alloc", "div", "tls"),
+            "expect_vfmadd": 1,
+            "expect_spills": 1,
+        },
+        "aarch64": {
+            "header": "nam-audio-pipe: file format elf64-littleaarch64\n",
+            "chunks": [[
+                "    1000: fmla v0.4s, v1.4s, v2.4s",
+                "    1004: str x0, [sp, #16]",
+                "    1008: sdiv w0, w1, w2",
+                "    100c: bl 2000 <__rust_alloc>",
+                "    1010: bl 2010 <tanhf@plt>",
+                "    1014: mrs x0, tpidr_el0",
+                "    1018: cbz w0, 1020",
+                "    101c: ret",
+                "    1020: ret",
+            ]],
+            "expect_hits": ("libm", "alloc", "div", "tls"),
+            "expect_vfmadd": 1,
+            "expect_spills": 1,
+        },
+    }
+    archs = [forced_arch] if forced_arch else ["x86_64", "aarch64"]
+    for arch in archs:
+        case = cases[arch]
+        detected = detect_arch([case["header"]])
+        if detected != arch:
+            print(f"[FATAL] arch auto-detect mismatch: expected {arch}, got {detected}", file=sys.stderr)
+            return 1
+        target = {
+            "id": "synthetic",
+            "pattern": ".*",
+            "required": True,
+            "gates": {k: 0 for k in GATE_KEYS},
+            "expected_methods": [],
+            "exceptions": {},
+        }
+        matched = {
+            ("synthetic_sym", "synthetic"): {
+                "symbol": "synthetic_sym",
+                "target": target,
+                "stats": {"instructions": 0, "vfmadd": 0, "call": 0, "spills": 0},
+                "hits": {k: [] for k in GATE_KEYS},
+                "exceptions": {k: [] for k in GATE_KEYS},
+                "cold_unwind": [],
+            }
+        }
+        classify_symbol("synthetic_sym", [target], case["chunks"], matched, arch=arch)
+        entry = matched[("synthetic_sym", "synthetic")]
+        for k in case["expect_hits"]:
+            if not entry["hits"][k]:
+                print(f"[FATAL] synthetic {arch}: failed to detect {k} violation", file=sys.stderr)
+                return 1
+        if entry["stats"]["vfmadd"] != case["expect_vfmadd"]:
+            print(f"[FATAL] synthetic {arch}: expected vfmadd={case['expect_vfmadd']}, got {entry['stats']['vfmadd']}", file=sys.stderr)
+            return 1
+        if entry["stats"]["spills"] != case["expect_spills"]:
+            print(f"[FATAL] synthetic {arch}: expected spills={case['expect_spills']}, got {entry['stats']['spills']}", file=sys.stderr)
+            return 1
+        print(f"  OK synthetic violation gate PASS ({arch}): detected={list(case['expect_hits'])}")
+    return 0
 
 
 def load_profile(args: argparse.Namespace) -> tuple[list[dict], tuple[str, ...]]:
@@ -297,6 +491,8 @@ def load_profile(args: argparse.Namespace) -> tuple[list[dict], tuple[str, ...]]
 def main() -> int:
     """Filter, summarize and enforce gates on the dump; return exit code."""
     args = parse_args()
+    if args.test_synthetic_violation and not args.full:
+        return run_synthetic_self_tests(args.arch)
     targets, sections = load_profile(args)
     try:
         with open(args.full, "r", encoding="utf-8", errors="replace") as h:
@@ -304,6 +500,7 @@ def main() -> int:
     except OSError as exc:
         print(f"[FATAL] cannot read {args.full}: {exc}", file=sys.stderr)
         return 1
+    arch = detect_arch(lines, args.arch)
 
     # Partition dump into section blocks: (section_name, lines_in_section)
     section_blocks: list[tuple[str, list[str]]] = []
@@ -420,7 +617,7 @@ def main() -> int:
                 flush_chunk(cur_symbol, cur_targets, cur_body)
 
         for sym, chunks in symbol_chunks.items():
-            classify_symbol(sym, list(symbol_targets[sym].values()), chunks, matched)
+            classify_symbol(sym, list(symbol_targets[sym].values()), chunks, matched, arch=arch)
 
     collect_pass(primary_blocks, False, set())
     primary_matched = set(matched.keys())
@@ -430,6 +627,7 @@ def main() -> int:
         "# DSP hotspot report (filtered) — critical DSP loops only\n"
         f"# Source full dump: {args.full}\n"
         f"# Sections: {', '.join(sections)} (pre-BOLT duplicates excluded)\n"
+        f"# Arch: {arch}\n"
         f"# Targets: {', '.join(t['id'] for t in targets)}\n"
         "# Generator: utils/dsp-hotpath-filter.py (unified NAM codegen filter)\n"
     )
@@ -493,7 +691,7 @@ def main() -> int:
                 f"symbols={len(matched)} instructions={total_instr} "
                 f"vfmadd={total_vfmadd} call={total_call}\n"
             )
-            h.write("symbol | target | instructions | vfmadd | call | spills(%rsp)\n")
+            h.write("symbol | target | instructions | vfmadd | call | spills\n")
             for key in sorted(matched):
                 e = matched[key]
                 h.write(
@@ -519,12 +717,16 @@ def main() -> int:
             for key in GATE_KEYS:
                 if entry["target"]["gates"].get(key) is None:
                     continue
-                for l in entry["hits"][key][:1]:
-                    print(f"  hit[{key}]: {l}", file=sys.stderr)
+                ctxs = entry.get("contexts", {}).get(key, [])
+                for i, l in enumerate(entry["hits"][key][:6]):
+                    print(f"  hit[{key}] in {entry['target']['id']}: {l}", file=sys.stderr)
+                    if i < len(ctxs):
+                        for cl in ctxs[i]:
+                            print(f"      {cl}", file=sys.stderr)
                     shown += 1
-                    if shown >= 10:
+                    if shown >= 24:
                         break
-            if shown >= 10:
+            if shown >= 24:
                 break
         return 1
 

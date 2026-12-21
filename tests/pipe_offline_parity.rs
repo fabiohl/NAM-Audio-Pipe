@@ -544,3 +544,75 @@ fn pipe_offline_full_chain_parity() {
         }
     }
 }
+
+/// Per-stage diagnostic for LSTM precision at native 48 kHz (useful for
+/// inspecting the aarch64 2.4x floor vs x86-64-v3) and at 192 kHz (4x host
+/// resampling path).
+#[test]
+#[ignore = "diagnostic: compares LSTM native 48 kHz and resampled 192 kHz stages against the f64 oracle"]
+fn pipe_offline_lstm_stage_diagnostics() {
+    let model_path = fixture_model("lstm.nam");
+    assert!(model_path.exists(), "missing fixture {model_path:?}");
+    let sys = SystemSnapshot::capture();
+    let oracle_data = oracle_model_data(&model_path);
+
+    for (label, host_rate) in [("LSTM@48k", MODEL_RATE), ("LSTM@192k", 192_000u32)] {
+        let pair = ModelLoader::from_path(&model_path)
+            .channel_mode(ChannelMode::DualMono)
+            .load(&sys)
+            .unwrap_or_else(|e| panic!("{label}: model load failed: {e}"));
+        let mut harness =
+            RtSwapHarness::new_with_gate_config(host_rate, MODEL_RATE, GateConfig::Off)
+                .unwrap_or_else(|e| panic!("{label}: harness construction failed: {e}"));
+        harness.push_load_model(
+            pair.model_l,
+            pair.model_r,
+            pair.input_mult_adj,
+            pair.output_mult_adj,
+            pair.sample_rate,
+        );
+
+        let sweep = gen_sweep(WARMUP_48K + MEASURE, MODEL_RATE as f64);
+        let host_input = reference_resample(&sweep, MODEL_RATE, host_rate);
+        let mut produced = Vec::with_capacity(host_input.len() + BLOCK * 4);
+        let mut offset = 0usize;
+        while offset < host_input.len() {
+            let n = BLOCK.min(host_input.len() - offset);
+            let mut in_l = host_input[offset..offset + n].to_vec();
+            let mut in_r = host_input[offset..offset + n].to_vec();
+            let n_pw = harness.run_callback(&mut in_l, &mut in_r, n);
+            if n_pw > 0 {
+                produced.extend_from_slice(&harness.out_l()[..n_pw]);
+            }
+            offset += n;
+        }
+
+        let oracle_input = reference_resample(&host_input, host_rate, MODEL_RATE);
+        let oracle_in_f64: Vec<f64> = oracle_input
+            .iter()
+            .map(|&s| (s as f64) * (pair.input_mult_adj as f64))
+            .collect();
+        let oracle_out = oracle_forward(&oracle_data, &oracle_in_f64, &PrecisionConfig::default());
+        let oracle_scaled: Vec<f32> = oracle_out
+            .iter()
+            .map(|&s| (s * pair.output_mult_adj as f64) as f32)
+            .collect();
+        let expected = reference_resample(&oracle_scaled, MODEL_RATE, host_rate);
+        let latency = resampler_latency_samples(host_rate, MODEL_RATE);
+        let start = (WARMUP_48K as f64 * host_rate as f64 / MODEL_RATE as f64) as usize;
+        let max_len = produced.len().min(expected.len().saturating_sub(latency));
+        assert!(max_len > start + EDGE_GUARD, "{label}: insufficient tail");
+        let p_slice = &produced[start..max_len - EDGE_GUARD];
+        let e_slice = &expected[start + latency..max_len + latency - EDGE_GUARD];
+        let esr = compute_esr(p_slice, e_slice);
+        let snr = compute_snr_db(p_slice, e_slice);
+        println!(
+            "STAGE_DIAG[{label}] arch={} latency={latency} esr={esr:.3e} snr_db={snr:.2}",
+            std::env::consts::ARCH
+        );
+        assert!(
+            esr.is_finite() && snr.is_finite(),
+            "{label}: non-finite metric"
+        );
+    }
+}

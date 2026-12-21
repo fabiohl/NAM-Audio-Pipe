@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
-//! Sprint 6 — fechamento dos fallbacks de oversampling (`Linear` / D1 / D4) e
-//! `heap-audit` da troca SRI no PipeWire.
+//! Closure of oversampling fallbacks (`Linear` / D1 / D4) and
+//! `heap-audit` of the SRI swap on PipeWire.
 //!
-//! Invariantes cobertos:
+//! Covered invariants:
 //!
-//! 1. **Ciclo `Off → 2x → 4x → Off`** — cada troca instala um par de engines
-//!    novo e não deixa o par anterior retido: o envelope antigo é descartado e
-//!    o footprint de heap não cresce a cada ciclo.
-//! 2. **RT-safety da troca** — o callback não aloca heap durante a troca de
-//!    fator, nem depois dela.
-//! 3. **Latência coerente** — o fator aplicado é o que está em vigor: um
-//!    fator degradado para `Off` declara `0 spl` de latência de oversampling.
-//! 4. **D1 / `Linear` / D4** — o fator efetivo degrada para `Off` (sem
-//!    rate-shift, sem meio-banda na hot-path) em vez de cair no caminho
-//!    legado de meio-banda, que deslocaria tonalmente um modelo que não foi
-//!    treinado para a taxa deslocada.
+//! 1. **`Off → 2x → 4x → Off` cycle** — each swap installs a new engine pair
+//!    and does not retain the previous one: the old envelope is dropped and the
+//!    heap footprint does not grow across cycles.
+//! 2. **Swap RT-safety** — the callback does not allocate on the heap during or
+//!    after a factor swap.
+//! 3. **Coherent latency** — the applied factor is the active one: a factor
+//!    degraded to `Off` reports `0 spl` of oversampling latency.
+//! 4. **D1 / `Linear` / D4** — the effective factor degrades to `Off` (no
+//!    rate-shift, no half-band on the hot path) instead of falling back to the
+//!    legacy half-band path, which would tonally shift a model not trained for
+//!    the shifted rate.
 
 #![cfg(feature = "testing")]
 

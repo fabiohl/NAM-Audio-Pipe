@@ -31,7 +31,10 @@ type SpaVaList = pipewire::spa::sys::va_list;
 // The same libc `vsnprintf` symbol is declared with two ABI-identical views:
 // the C-variadic entry point above receives Rust's `VaList`, while SPA hands us
 // the bindgen-generated platform `va_list`. Keep both for zero-copy dispatch.
-#[expect(clashing_extern_declarations)]
+#[expect(
+    clashing_extern_declarations,
+    reason = "same libc vsnprintf symbol bound with Rust VaList and SPA va_list views for zero-copy dispatch"
+)]
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 unsafe extern "C" {
     #[link_name = "vsnprintf"]

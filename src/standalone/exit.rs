@@ -44,22 +44,6 @@ pub const BACKEND_UNREACHABLE_HINT: &str = "Check that the PipeWire daemon is ru
      wireplumber`); start or restart it if needed. Inside Flatpak, grant socket \
      access (`--filesystem=xdg-run/pipewire-0`).";
 
-/// Rollback switch for the classified runtime errors.
-///
-/// When set to `true`, [`exit_runtime_error`] degrades to the legacy printer:
-/// the message is printed through
-/// [`crate::standalone::cli::exit_with_error`] and the process exits with the
-/// usage code. The switch only affects [`exit_runtime_error`] call sites —
-/// argument errors ([`crate::standalone::cli::exit_with_error`]) and recording
-/// failures ([`crate::recording::guard::RecordingWorkerOutcome::exit_code`])
-/// keep their own codes regardless. Flipping this single constant reverts the
-/// classification without touching any call site.
-///
-/// The `true` branch is intentionally compile-time-gated by this constant: it is
-/// not exercised in normal builds, only when an operator flips it during a
-/// problematic rollout.
-pub const RUNTIME_ERRORS_USE_LEGACY: bool = false;
-
 /// Runtime failure classes and their process exit codes.
 ///
 /// The discriminants are the process exit codes (`ExitKind::Model as i32 == 3`).
@@ -127,9 +111,6 @@ pub fn exit_runtime_error(
     msg: impl std::fmt::Display,
     hint: impl std::fmt::Display,
 ) -> ! {
-    if RUNTIME_ERRORS_USE_LEGACY {
-        crate::standalone::cli::exit_with_error(msg);
-    }
     eprintln!(
         "{}",
         format_runtime_error(kind, &msg.to_string(), &hint.to_string())

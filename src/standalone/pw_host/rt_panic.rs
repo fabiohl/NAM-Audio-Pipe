@@ -57,10 +57,37 @@ static DEFERRED: DeferredSlot = DeferredSlot {
     state: AtomicU8::new(EMPTY),
 };
 
-/// Copies `payload` into the deferred buffer. Returns `false` when another RT
-/// panic already armed the slot (the first panic is the diagnostically useful
-/// one; later contained panics are already suppressed by the RT latch).
-fn defer_payload(payload: &str) -> bool {
+/// Appends `src` to `dst[*pos..]`, clamping at `dst.len()`. Zero allocations.
+#[inline]
+fn push_bytes(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let avail = dst.len().saturating_sub(*pos);
+    let n = src.len().min(avail);
+    dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+    *pos += n;
+}
+
+/// Formats `value` as ASCII decimal into a stack buffer and appends it to `dst`.
+#[inline]
+fn push_u32(dst: &mut [u8], pos: &mut usize, mut value: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = tmp.len();
+    if value == 0 {
+        push_bytes(dst, pos, b"0");
+        return;
+    }
+    while value > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    push_bytes(dst, pos, &tmp[i..]);
+}
+
+/// Copies optional `location` (`file:line:col`) and `payload` into the deferred
+/// buffer. Returns `false` when another RT panic already armed the slot (the
+/// first panic is the diagnostically useful one; later contained panics are
+/// already suppressed by the RT latch).
+fn defer_payload(location: Option<&std::panic::Location<'_>>, payload: &str) -> bool {
     if DEFERRED
         .state
         .compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Relaxed)
@@ -68,13 +95,20 @@ fn defer_payload(payload: &str) -> bool {
     {
         return false;
     }
-    let bytes = payload.as_bytes();
-    let n = bytes.len().min(DEFERRED_CAP);
     // SAFETY: the `EMPTY -> WRITING` CAS above gives this call the unique writer
     // role; no consumer can enter `CONSUMING` until `READY` is published.
     let dst = unsafe { &mut *DEFERRED.buf.get() };
-    dst[..n].copy_from_slice(&bytes[..n]);
-    DEFERRED.len.store(n, Ordering::Relaxed);
+    let mut pos = 0usize;
+    if let Some(loc) = location {
+        push_bytes(dst, &mut pos, loc.file().as_bytes());
+        push_bytes(dst, &mut pos, b":");
+        push_u32(dst, &mut pos, loc.line());
+        push_bytes(dst, &mut pos, b":");
+        push_u32(dst, &mut pos, loc.column());
+        push_bytes(dst, &mut pos, b": ");
+    }
+    push_bytes(dst, &mut pos, payload.as_bytes());
+    DEFERRED.len.store(pos, Ordering::Relaxed);
     DEFERRED.state.store(READY, Ordering::Release);
     true
 }
@@ -106,11 +140,16 @@ pub(crate) fn deferred_panic_pending() -> bool {
     DEFERRED.state.load(Ordering::Acquire) != EMPTY
 }
 
-/// Routes one panic: on the marked RT thread only the payload is copied into
-/// the pre-allocated slot; elsewhere the heavy hook runs immediately.
-fn route_panic(is_rt_thread: bool, payload: &str, heavy: &mut dyn FnMut()) {
+/// Routes one panic: on the marked RT thread only the location and payload are
+/// copied into the pre-allocated slot; elsewhere the heavy hook runs immediately.
+fn route_panic(
+    is_rt_thread: bool,
+    location: Option<&std::panic::Location<'_>>,
+    payload: &str,
+    heavy: &mut dyn FnMut(),
+) {
     if is_rt_thread {
-        defer_payload(payload);
+        defer_payload(location, payload);
     } else {
         heavy();
     }
@@ -124,7 +163,7 @@ pub fn install_deferred_rt_hook() {
     std::panic::set_hook(Box::new(move |info| {
         let payload = info.payload_as_str().unwrap_or("Box<dyn Any>");
         let is_rt_thread = rt_is_current_thread_marked();
-        route_panic(is_rt_thread, payload, &mut || prev(info));
+        route_panic(is_rt_thread, info.location(), payload, &mut || prev(info));
     }));
 }
 
@@ -233,10 +272,19 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let mut heavy_calls = 0u32;
-        route_panic(true, "rt boom", &mut || heavy_calls += 1);
+        route_panic(
+            true,
+            Some(std::panic::Location::caller()),
+            "rt boom",
+            &mut || heavy_calls += 1,
+        );
         assert_eq!(heavy_calls, 0, "heavy hook must not run on the RT thread");
         assert!(deferred_panic_pending());
         let text = take_deferred_panic_text().expect("deferred payload must be present");
+        assert!(
+            text.contains("rt_panic.rs:"),
+            "expected location prefix, got: {text}"
+        );
         assert!(text.contains("rt boom"));
         assert!(!deferred_panic_pending(), "flush must clear the latch");
     }
@@ -248,12 +296,18 @@ mod tests {
         let _claim_guard = crate::standalone::rt_setup::rt_log_mark::PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let worker = std::thread::spawn(|| {
-            assert!(crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread());
+        let owner_id = crate::standalone::rt_setup::rt_log_mark::next_playback_owner_id();
+        let _release =
+            crate::standalone::rt_setup::rt_log_mark::PlaybackClaimReleaseGuard(owner_id);
+        let worker = std::thread::spawn(move || {
+            assert!(crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread(owner_id));
             let mut heavy_calls = 0u32;
-            route_panic(rt_is_current_thread_marked(), "playback boom", &mut || {
-                heavy_calls += 1
-            });
+            route_panic(
+                rt_is_current_thread_marked(),
+                Some(std::panic::Location::caller()),
+                "playback boom",
+                &mut || heavy_calls += 1,
+            );
             heavy_calls
         });
         assert_eq!(
@@ -271,7 +325,7 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let mut heavy_calls = 0u32;
-        route_panic(false, "cold boom", &mut || heavy_calls += 1);
+        route_panic(false, None, "cold boom", &mut || heavy_calls += 1);
         assert_eq!(heavy_calls, 1, "off-RT panics keep the heavy hook");
         assert!(!deferred_panic_pending());
     }
@@ -334,8 +388,8 @@ mod tests {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         let long = "x".repeat(DEFERRED_CAP + 64);
-        assert!(defer_payload(&long));
-        assert!(!defer_payload("second"));
+        assert!(defer_payload(None, &long));
+        assert!(!defer_payload(None, "second"));
         let text = take_deferred_panic_text().expect("payload present");
         assert_eq!(text.len(), DEFERRED_CAP);
     }
@@ -351,7 +405,7 @@ mod tests {
         );
         DEFERRED.state.store(CONSUMING, Ordering::Release);
         assert!(
-            !defer_payload("late panic"),
+            !defer_payload(None, "late panic"),
             "producer must not overwrite while the consumer is reading"
         );
         reset();
@@ -366,7 +420,7 @@ mod tests {
             let payload = "A".repeat(DEFERRED_CAP);
             let mut acked = 0usize;
             while acked < ROUNDS {
-                if defer_payload(&payload) {
+                if defer_payload(None, &payload) {
                     acked += 1;
                 }
                 std::hint::spin_loop();

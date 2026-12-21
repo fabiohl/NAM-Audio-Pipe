@@ -29,6 +29,8 @@ modules:
       - install -Dm644 icons/hicolor/128x128/apps/io.github.fabiohl.NAMAudioPipe.png ${FLATPAK_DEST}/share/icons/hicolor/128x128/apps/io.github.fabiohl.NAMAudioPipe.png
       - install -Dm644 icons/hicolor/256x256/apps/io.github.fabiohl.NAMAudioPipe.png ${FLATPAK_DEST}/share/icons/hicolor/256x256/apps/io.github.fabiohl.NAMAudioPipe.png
       - install -Dm644 icons/hicolor/512x512/apps/io.github.fabiohl.NAMAudioPipe.png ${FLATPAK_DEST}/share/icons/hicolor/512x512/apps/io.github.fabiohl.NAMAudioPipe.png
+      - install -Dm644 LICENSE.txt ${FLATPAK_DEST}/share/licenses/io.github.fabiohl.NAMAudioPipe/LICENSE.txt
+      - install -Dm644 NOTICE ${FLATPAK_DEST}/share/licenses/io.github.fabiohl.NAMAudioPipe/NOTICE
     sources:
       - type: file
         path: nam-audio-pipe
@@ -38,3 +40,7 @@ modules:
         path: io.github.fabiohl.NAMAudioPipe.metainfo.xml
       - type: dir
         path: icons
+      - type: file
+        path: LICENSE.txt
+      - type: file
+        path: NOTICE

@@ -343,7 +343,7 @@ Audio Input (PipeWire Host Buffer)
        ▼
 [Stage 4: Output Gain Stage & Envelope Protection]
   - Output Gain LUT scaling + Gate envelope smoothing
-  - Optional playback-only hard clamp (`--output-limit clamp`, preserves `--record` float WAV)
+  - Playback-only output limiter (`--output-limit`: `soft-clip` default, `true-peak` adding look-ahead latency to SPA PDC, `clamp`, or `off`; preserves `--record` float WAV)
        │
        ▼
 [Stage 5: Final Delivery to DspBridge] ──► Audio Output (PipeWire Playback Stream)
@@ -368,7 +368,7 @@ playback delivery (separate thread)
 
 - **Recording invariance:** `--record` reads the float stream before the playback limiter, so peaks above 1.0 are preserved even when playback is limited.
 - **Latency:** only `--output-limit true-peak` contributes `OutputLimiter::latency_samples()` to the published SPA latency; all other policies are zero-latency.
-- **IR policies:** `--ir-level-policy loudness-normalized` (default), `rms-normalized`, `peak-normalized`, `preserved`, `legacy-nam-plugin`; stereo WAV channels are calibrated independently.
+- **IR policies:** `--ir-level-policy loudness-normalized` (default), `rms`, `peak-normalized`, `preserved`, `legacy-nam-plugin`; stereo WAV channels are calibrated independently.
 - **DC blocker:** `--dc-blocker on` (default) or `off`, 5 Hz.
 
 #### Calibration quick guide (dBu)
@@ -387,7 +387,7 @@ Enable with `--calibrate-input on`; missing model metadata warns and falls back 
 | Policy | Meaning |
 | --- | --- |
 | `loudness-normalized` | continuous K-weighted energy target (default) |
-| `rms-normalized` | flat RMS target |
+| `rms` | flat RMS target |
 | `peak-normalized` | peak → 0 dBFS |
 | `preserved` | 1:1 WAV amplitude |
 | `legacy-nam-plugin` | historical `-18 dB` C++ scaling |
@@ -433,10 +433,10 @@ of the tonal shift the legacy path introduces in nonlinear models.
 3. **Zero-Touch `Off`:** `OversampleFactor::Off` installs no bank at all
    (`None`), so the default configuration pays no allocation, copy or
    indirection for the feature.
-4. **Coupled-Topology Fallback (D1):** `SriModelBank` is mono-only (`M`
-   independent mono instances, one per polyphase class). The delivery
-   therefore covers mono `(1,1)` models and True Dual-Mono (`1×1 + 1×1`) pairs.
-   Coupled topologies — `(1,2)`, `(2,1)` and `(2,2)` — fall back to `Off`
+4. **Coupled-Topology Support & Fallback (D1):** `SriModelBank` handles mono
+   `(1,1)` models, True Dual-Mono (`1×1 + 1×1`) pairs, and coupled `(1,2)`
+   models (built as a single left bank with `r: None`). Remaining coupled
+   topologies — `(2,1)` and `(2,2)` — and `Linear` models fall back to `Off`
    explicitly. The fallback is *fail-safe*: the host keeps running and the
    published latency always matches the factor actually in effect.
 5. **Fail-Closed on OOM (D4):** If the bank cannot be allocated, the host logs

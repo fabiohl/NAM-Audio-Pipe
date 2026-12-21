@@ -29,9 +29,11 @@
 //! **playback** role is granted to a thread that runs the playback callback
 //! on a different thread than capture (`rt_mark_playback_thread`); it is
 //! exclusive across threads, so at most one playback thread holds the
-//! playback producer at a time, and the claim is released when that thread
-//! exits. Each role owns its own off-RT log ring, so every SPSC producer keeps
-//! a single writer.
+//! playback producer at a time. The claim is released off-RT during host
+//! teardown via [`rt_release_playback_claim`] after `ThreadLoop::stop()`
+//! joins the data threads — avoiding any TLS `Drop` destructor (and
+//! `__cxa_thread_atexit` allocation) on the RT playback thread. Each role
+//! owns its own off-RT log ring, so every SPSC producer keeps a single writer.
 //!
 //! # Consultation contract
 //!
@@ -41,18 +43,20 @@
 //! direct thread-storage read without lazy-init machinery.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Process-wide claim on the playback role: at most one live thread holds it.
-static PLAYBACK_CLAIMED: AtomicBool = AtomicBool::new(false);
+/// Process-wide owner ID holding the playback role (`0` = unclaimed).
+static PLAYBACK_OWNER: AtomicU64 = AtomicU64::new(0);
+/// Monotonic generator for non-zero playback role owner IDs.
+static NEXT_PLAYBACK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Releases the playback claim when the owning thread exits.
-struct PlaybackClaim(Cell<bool>);
-
-impl Drop for PlaybackClaim {
-    fn drop(&mut self) {
-        if self.0.replace(false) {
-            PLAYBACK_CLAIMED.store(false, Ordering::Release);
+/// Allocates a unique non-zero owner ID for a host instance's playback claim.
+#[inline]
+pub fn next_playback_owner_id() -> u64 {
+    loop {
+        let id = NEXT_PLAYBACK_OWNER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
         }
     }
 }
@@ -63,7 +67,6 @@ thread_local! {
     static RT_MARK: Cell<bool> = const { Cell::new(false) };
     /// Per-thread role: `true` only on the playback RT thread.
     static PLAYBACK_ROLE: Cell<bool> = const { Cell::new(false) };
-    static PLAYBACK_CLAIM: PlaybackClaim = const { PlaybackClaim(Cell::new(false)) };
 }
 
 /// Marks the calling thread as the RT callback thread. Idempotent.
@@ -78,29 +81,46 @@ pub fn rt_mark_current_thread() -> bool {
     true
 }
 
-/// Grants the playback RT role to the calling thread.
+/// Grants the playback RT role to the calling thread for `owner_id`.
 ///
 /// Returns `true` when the calling thread holds the playback role afterwards.
-/// Returns `false` when another live thread already holds it, or when the
-/// calling thread is the capture-marked RT thread (a thread holds one role).
-/// A refused thread stays unmarked and keeps the synchronous log path.
-pub fn rt_mark_playback_thread() -> bool {
+/// Returns `false` when `owner_id == 0`, when another live owner already holds
+/// the role, or when the calling thread is the capture-marked RT thread (a
+/// thread holds one role). A refused thread stays unmarked and keeps the
+/// synchronous log path.
+pub fn rt_mark_playback_thread(owner_id: u64) -> bool {
+    if owner_id == 0 {
+        return false;
+    }
     if PLAYBACK_ROLE.with(Cell::get) {
         return true;
     }
     if RT_MARK.with(Cell::get) {
         return false;
     }
-    if PLAYBACK_CLAIMED
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+    if PLAYBACK_OWNER
+        .compare_exchange(0, owner_id, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return false;
     }
-    PLAYBACK_CLAIM.with(|claim| claim.0.set(true));
     PLAYBACK_ROLE.with(|role| role.set(true));
     RT_MARK.with(|mark| mark.set(true));
     true
+}
+
+/// Releases the process-wide playback claim off-RT if still held by `owner_id`.
+///
+/// Called during host teardown after `ThreadLoop::stop()` has joined all
+/// PipeWire data threads so a subsequent reconnect cycle can claim the role
+/// without registering a TLS destructor (`__cxa_thread_atexit`) on the RT
+/// playback thread. A rejected instance passing its own `owner_id` can never
+/// clear the active owner's claim.
+pub fn rt_release_playback_claim(owner_id: u64) {
+    if owner_id == 0 {
+        return;
+    }
+    let _ = PLAYBACK_OWNER.compare_exchange(owner_id, 0, Ordering::Release, Ordering::Relaxed);
 }
 
 /// Clears the calling thread's RT mark. Idempotent.
@@ -112,12 +132,9 @@ pub fn rt_mark_playback_thread() -> bool {
 #[inline]
 pub fn rt_unmark_current_thread() -> bool {
     RT_MARK.with(|mark| mark.set(false));
-    PLAYBACK_ROLE.with(|role| role.set(false));
-    PLAYBACK_CLAIM.with(|claim| {
-        if claim.0.replace(false) {
-            PLAYBACK_CLAIMED.store(false, Ordering::Release);
-        }
-    });
+    if PLAYBACK_ROLE.with(|role| role.replace(false)) {
+        PLAYBACK_OWNER.store(0, Ordering::Release);
+    }
     false
 }
 
@@ -145,6 +162,53 @@ pub fn rt_is_current_thread_marked() -> bool {
 /// Serializes tests that claim the process-wide playback role or depend on it.
 #[cfg(test)]
 pub(crate) static PLAYBACK_CLAIM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII guard that releases the process-wide playback claim for `owner_id` on drop.
+///
+/// Must be constructed off-RT before starting `ThreadLoop` and dropped only
+/// after `ThreadLoop::stop()` / `drop(thread_loop)` has joined all RT threads.
+pub struct PlaybackClaimGuard {
+    owner_id: u64,
+}
+
+impl PlaybackClaimGuard {
+    /// Allocates a fresh non-zero owner ID and arms the off-RT release guard.
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            owner_id: next_playback_owner_id(),
+        }
+    }
+
+    /// Returns the unique owner ID bound to this guard.
+    #[inline]
+    pub fn owner_id(&self) -> u64 {
+        self.owner_id
+    }
+}
+
+impl Default for PlaybackClaimGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PlaybackClaimGuard {
+    fn drop(&mut self) {
+        rt_release_playback_claim(self.owner_id);
+    }
+}
+
+/// RAII test guard that releases the process-wide playback claim on drop.
+#[cfg(test)]
+pub(crate) struct PlaybackClaimReleaseGuard(pub(crate) u64);
+
+#[cfg(test)]
+impl Drop for PlaybackClaimReleaseGuard {
+    fn drop(&mut self) {
+        rt_release_playback_claim(self.0);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -187,14 +251,18 @@ mod tests {
     }
 
     #[test]
-    fn playback_role_is_exclusive_and_released_with_its_thread() {
+    fn playback_role_is_exclusive_and_released_off_rt() {
         let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let owner_a = next_playback_owner_id();
+        let owner_b = next_playback_owner_id();
+        let _release_a = PlaybackClaimReleaseGuard(owner_a);
+
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            assert!(rt_mark_playback_thread());
+            assert!(rt_mark_playback_thread(owner_a));
             assert!(rt_is_current_thread_playback());
             assert!(!rt_is_current_thread_capture());
             assert!(rt_is_current_thread_marked());
@@ -203,8 +271,8 @@ mod tests {
         });
         ready_rx.recv().expect("holder ready");
 
-        let contender = std::thread::spawn(|| {
-            let granted = rt_mark_playback_thread();
+        let contender = std::thread::spawn(move || {
+            let granted = rt_mark_playback_thread(owner_b);
             (granted, rt_is_current_thread_marked())
         });
         assert_eq!(
@@ -213,13 +281,92 @@ mod tests {
             "a second live thread must not share the playback producer"
         );
 
+        // A rejected owner releasing its own ID must never clear owner A's claim.
+        rt_release_playback_claim(owner_b);
+        let third_contender = std::thread::spawn(move || rt_mark_playback_thread(owner_b));
+        assert!(
+            !third_contender.join().expect("third contender"),
+            "rejected owner B must not release owner A's active claim"
+        );
+
         done_tx.send(()).expect("release holder");
         holder.join().expect("holder");
 
-        let successor = std::thread::spawn(rt_mark_playback_thread);
+        // Releasing off-RT after the owning thread stops allows a successor.
+        rt_release_playback_claim(owner_a);
+
+        let owner_c = next_playback_owner_id();
+        let _release_c = PlaybackClaimReleaseGuard(owner_c);
+        let successor = std::thread::spawn(move || rt_mark_playback_thread(owner_c));
         assert!(
             successor.join().expect("successor"),
-            "the claim must be released when its thread exits"
+            "the claim must be reusable after off-RT release"
+        );
+    }
+
+    #[test]
+    fn playback_claim_guard_releases_on_unwind() {
+        let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let unwind_result = std::panic::catch_unwind(|| {
+            let guard = PlaybackClaimGuard::new();
+            let owner_id = guard.owner_id();
+            assert_ne!(owner_id, 0);
+            let worker = std::thread::spawn(move || rt_mark_playback_thread(owner_id));
+            assert!(worker.join().expect("worker"));
+            panic!("simulated host unwind before normal teardown");
+        });
+        assert!(unwind_result.is_err());
+
+        let next_guard = PlaybackClaimGuard::new();
+        let next_owner = next_guard.owner_id();
+        let successor = std::thread::spawn(move || rt_mark_playback_thread(next_owner));
+        assert!(
+            successor.join().expect("successor"),
+            "guard Drop during unwind must release the claim for the next instance"
+        );
+    }
+
+    #[cfg(feature = "heap-audit")]
+    #[test]
+    fn playback_mark_divergent_thread_is_zero_alloc() {
+        use neural_amp_modeler_rs::common::alloc_audit::{
+            TrackingGuard, get_alloc_count, get_dealloc_count, get_realloc_count,
+        };
+
+        let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let owner_id = next_playback_owner_id();
+        let _release = PlaybackClaimReleaseGuard(owner_id);
+
+        let handle = std::thread::spawn(move || {
+            let _guard = TrackingGuard::new();
+            let claimed = rt_mark_playback_thread(owner_id);
+            let is_pb = rt_is_current_thread_playback();
+            let is_cap = rt_is_current_thread_capture();
+            let is_marked = rt_is_current_thread_marked();
+            let (allocs, deallocs, reallocs) =
+                (get_alloc_count(), get_dealloc_count(), get_realloc_count());
+            (
+                claimed, is_pb, is_cap, is_marked, allocs, deallocs, reallocs,
+            )
+        });
+        let (claimed, is_pb, is_cap, is_marked, allocs, deallocs, reallocs) =
+            handle.join().expect("divergent playback thread");
+        assert!(claimed);
+        assert!(is_pb);
+        assert!(!is_cap);
+        assert!(is_marked);
+        assert_eq!(
+            allocs, 0,
+            "divergent playback role marking must not allocate (no TLS Drop / __cxa_thread_atexit)"
+        );
+        assert_eq!(deallocs, 0, "divergent playback role marking must not free");
+        assert_eq!(
+            reallocs, 0,
+            "divergent playback role marking must not realloc"
         );
     }
 
@@ -228,12 +375,13 @@ mod tests {
         let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let handle = std::thread::spawn(|| {
+        let owner_id = next_playback_owner_id();
+        let handle = std::thread::spawn(move || {
             rt_mark_current_thread();
             assert!(rt_is_current_thread_capture());
             assert!(!rt_is_current_thread_playback());
             assert!(
-                !rt_mark_playback_thread(),
+                !rt_mark_playback_thread(owner_id),
                 "a capture-marked thread must not also take the playback role"
             );
             assert!(!rt_is_current_thread_playback());

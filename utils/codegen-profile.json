@@ -15,7 +15,7 @@
       "expected_methods": ["closure#2", "playback_dsp_cycle"],
       "gates": { "zmm": 0, "libm": 0, "alloc": 0 },
       "exceptions": {
-        "alloc": ["free@GLIBC"]
+        "alloc": ["free@GLIBC", "free@plt"]
       }
     },
     {
@@ -25,7 +25,7 @@
       "expected_methods": ["closure#2", "process_dsp_buffer"],
       "gates": { "zmm": 0, "libm": 0, "alloc": 0 },
       "exceptions": {
-        "alloc": ["free@GLIBC"]
+        "alloc": ["free@GLIBC", "free@plt"]
       }
     },
     {

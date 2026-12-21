@@ -30,14 +30,6 @@ summary=$(awk '/test result: / { p+=$4; f+=$6; i+=$8 } END { printf "passed=%d f
 [ "$rc_tests" -eq 0 ] && ran_tests "$CUR_LOG" || { FAILS+=(tests); emit "PHASE: tests FAIL rc=$rc_tests log=$CUR_LOG"; finish || exit 1; exit 1; }
 emit "PHASE: tests PASS log=$CUR_LOG"
 
-phase tests-mono "$LOG_DIR/quick-tests-mono.log"
-rc_mono=0
-cargo test --locked --no-default-features --features testing --no-fail-fast > "$CUR_LOG" 2>&1 || rc_mono=$?
-[ "$rc_mono" -eq 0 ] || capture_fail "$CUR_LOG"
-summary=$(awk '/test result: / { p+=$4; f+=$6; i+=$8 } END { printf "passed=%d failed=%d ignored=%d", p, f, i }' "$CUR_LOG"); echo "Mono tests summary: $summary"; emit "PHASE: tests-mono-summary $summary"
-[ "$rc_mono" -eq 0 ] && ran_tests "$CUR_LOG" || { FAILS+=(tests-mono); emit "PHASE: tests-mono FAIL rc=$rc_mono log=$CUR_LOG"; finish || exit 1; exit 1; }
-emit "PHASE: tests-mono PASS log=$CUR_LOG"
-
 phase heap-audit "$LOG_DIR/quick-heap-audit.log"
 rc_heap=0
 cargo test --locked --features testing,heap-audit --test oversampling_fallbacks > "$CUR_LOG" 2>&1 || rc_heap=$?

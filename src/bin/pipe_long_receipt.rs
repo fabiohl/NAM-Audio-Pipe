@@ -27,7 +27,6 @@ use std::str::FromStr;
 
 use nam_audio_pipe::receipt::LONG_ROSTER;
 use nam_audio_pipe::receipt::build::{validate_ab_opt_ceremony_receipt, validate_pgo_matrix};
-use nam_audio_pipe::receipt::fail_reasons::{self, FailReasonRecord};
 use nam_audio_pipe::receipt::jsonl::{verify_long_jsonl, verify_long_jsonl_strict};
 use nam_audio_pipe::receipt::phase_log::{self, Requirement, Verdict};
 use nam_audio_pipe::receipt::release::{
@@ -313,27 +312,12 @@ fn cmd_append(args: &[String]) {
         artifact_sha256: flags.get("artifact-sha256").cloned(),
         run_id,
         reason,
+        fail_reason,
         ..Default::default()
     };
     if let Err(e) = append_line(&out, &receipt.render_jsonl_line()) {
         eprintln!("append: failed to write receipt to {out}: {e}");
         exit(1);
-    }
-    // Typed FAIL cause: the engine-owned unified schema has no `fail_reason`
-    // field, so it is written to a sibling JSONL (see receipt::fail_reasons).
-    if let Some(reason) = fail_reason {
-        let record = FailReasonRecord {
-            phase_id: receipt.phase_id.clone(),
-            fail_reason: reason,
-            timestamp: receipt.timestamp.clone(),
-        };
-        if let Err(e) = fail_reasons::append(&out, &record) {
-            eprintln!(
-                "append: failed to write fail reason to {}: {e}",
-                fail_reasons::path(&out).display()
-            );
-            exit(1);
-        }
     }
     eprintln!(
         "✓ pipe long-audit receipt: {} {} ({} tests, {} ms)",
@@ -435,22 +419,18 @@ fn cmd_validate(args: &[String]) {
     };
     match result {
         Ok(audit) => {
-            // The typed FAIL causes live in a sibling file; absence is valid
-            // (no FAIL, or a legacy receipt), a malformed sibling fails closed.
-            let fail_reasons = match fail_reasons::load(&out) {
-                Ok(r) => r,
-                Err(e) => {
-                    eprintln!("validate: {e}");
-                    exit(1);
-                }
-            };
+            let fail_reason_count = audit
+                .phases
+                .iter()
+                .filter(|phase| phase.fail_reason.is_some())
+                .count();
             let label = if strict { "STRICT: PASSED" } else { "VALID" };
             println!(
                 "{label}: {} receipt line(s) in {out} ({} tests, {} ms, {} fail_reason(s)) | OVERALL: {}",
                 audit.phases.len(),
                 audit.tests_executed_total(),
                 audit.duration_ms_total(),
-                fail_reasons.len(),
+                fail_reason_count,
                 audit.summary_receipt().status.as_str()
             );
             exit(0);

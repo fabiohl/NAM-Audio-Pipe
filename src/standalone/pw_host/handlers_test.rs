@@ -712,6 +712,60 @@ fn cabsim_full_protocol_installs_latest_and_gcs_retired_pair() {
 }
 
 #[test]
+fn cabsim_initial_rate_mismatch_is_gated_and_rebuilds_to_host_rate_gain() {
+    use crate::standalone::cli_domain::IrLevelPolicy;
+    use crate::standalone::pw_host::rt_callback::cabsim_rebuild_needed;
+
+    let mut impulse = vec![0.0f32; 64];
+    impulse[0] = 1.0;
+    let host_rate = 48_000u32;
+    let expected_dc = 10.0f32.powf(-18.0 / 20.0) * (48_000.0 / host_rate as f32);
+
+    for source_rate in [44_100u32, 96_000u32] {
+        let initial = test_pair(&impulse, 64, source_rate);
+        assert_ne!(initial.sample_rate, host_rate);
+        assert!(
+            cabsim_rebuild_needed(Some(&initial), true, 64, host_rate, 64, None, false),
+            "initial IR at {source_rate} Hz must request rebuild for {host_rate} Hz host"
+        );
+        // Same rate gate used by rt_callback::process prevents stale-rate IR from running.
+        assert!(
+            Some(&initial)
+                .filter(|pair| pair.sample_rate == host_rate)
+                .is_none(),
+            "stale-rate initial IR ({source_rate} Hz) must be gated out at {host_rate} Hz"
+        );
+
+        let flags = RtStatusFlags::new();
+        let sys = SystemSnapshot::capture();
+        let (mut prod, mut cons) = rtrb::RingBuffer::new(2);
+        request_cabsim_rebuild(&flags, 64, host_rate);
+        handle_cabsim_rebuild(
+            &flags,
+            Some(&impulse),
+            None,
+            source_rate,
+            IrLevelPolicy::LegacyNamPlugin,
+            &sys,
+            &mut prod,
+        );
+        let payload = cons.pop().expect("rebuilt cabsim payload");
+        let mut pair = payload.pair.expect("rebuilt cabsim pair");
+        assert_eq!(pair.sample_rate, host_rate);
+
+        let mut buf = vec![1.0f32; 512];
+        pair.l.process_block(&mut buf, None);
+        // Steady-state DC output after the impulse response settles equals the net kernel DC gain.
+        let dc_out = buf[buf.len() - 1];
+        let err = (dc_out - expected_dc).abs();
+        assert!(
+            err < 2e-3,
+            "LegacyNamPlugin {source_rate}->{host_rate} Hz DC gain mismatch: got {dc_out:.6}, expected {expected_dc:.6}, err={err:.3e}"
+        );
+    }
+}
+
+#[test]
 fn resampler_push_success_clears_needs() {
     let flags = RtStatusFlags::new();
     request_rebuild(&flags, 44100, 48000);
@@ -1730,4 +1784,124 @@ fn oversample_rebuild_without_model_data_preserves_factor() {
         "missing retained data must not degrade the factor"
     );
     assert!(pair.sri.is_none());
+}
+
+fn synthetic_coupled_wavenet(
+    input_size: usize,
+    head_size: usize,
+) -> neural_amp_modeler_rs::loader::nam_json::NamModelData {
+    let mut weights = Vec::new();
+    let channels = 2usize;
+    let kernel_size = 2usize;
+    // rechannel: channels * input_size
+    weights.resize(weights.len() + channels * input_size, 0.25_f32);
+    // layer 0 conv: channels * channels * kernel_size + bias
+    weights.resize(weights.len() + channels * channels * kernel_size, 0.1_f32);
+    weights.resize(weights.len() + channels, 0.0_f32);
+    // layer 0 input_mixin: channels * input_size
+    weights.resize(weights.len() + channels * input_size, 0.2_f32);
+    // layer 0 1x1: channels * channels + bias
+    weights.resize(weights.len() + channels * channels, 0.1_f32);
+    weights.resize(weights.len() + channels, 0.0_f32);
+    // head_rechannel: head_size * channels + bias
+    weights.resize(weights.len() + head_size * channels, 0.3_f32);
+    weights.resize(weights.len() + head_size, 0.0_f32);
+    // head_scale: 1
+    weights.push(0.8_f32);
+
+    let json = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "WaveNet",
+        "metadata": {},
+        "config": {
+            "layers": [{
+                "input_size": input_size,
+                "condition_size": input_size,
+                "head_size": head_size,
+                "channels": channels,
+                "kernel_size": kernel_size,
+                "dilations": [1],
+                "activation": "Tanh",
+                "gated": false,
+                "head_bias": true
+            }]
+        },
+        "weights": weights,
+        "sample_rate": 48000
+    });
+    serde_json::from_value(json).expect("synthetic coupled WaveNet config must parse")
+}
+
+fn request_os_rebuild_with_data_and_r(
+    factor: OversampleFactor,
+    generation: u64,
+    data: Option<&neural_amp_modeler_rs::loader::nam_json::NamModelData>,
+    has_model_r: bool,
+) -> Box<OsEnginePair> {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(2);
+    let mut failures = RebuildFailureTracker::default();
+    flags
+        .requested_os_factor
+        .store(factor.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .store(generation, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        data,
+        has_model_r,
+    );
+    cons.pop().expect("one pair delivered")
+}
+
+#[test]
+fn oversample_rebuild_coupled_1x2_builds_single_bank() {
+    let data = synthetic_coupled_wavenet(1, 2);
+    for (idx, factor) in [OversampleFactor::X2, OversampleFactor::X4]
+        .into_iter()
+        .enumerate()
+    {
+        let pair = request_os_rebuild_with_data_and_r(factor, 10 + idx as u64, Some(&data), true);
+        assert_eq!(pair.l.factor(), factor);
+        assert_eq!(pair.r.factor(), factor);
+        let sri = pair
+            .sri
+            .as_ref()
+            .expect("coupled 1x2 WaveNet must install an SRI bank");
+        assert!(sri.l.is_coupled_1x2(), "left bank must report coupled 1x2");
+        assert!(
+            sri.r.is_none(),
+            "coupled 1x2 must not allocate a duplicate right bank even when has_model_r=true"
+        );
+    }
+}
+
+#[test]
+fn oversample_rebuild_coupled_2x2_degrades_to_off_with_zero_latency() {
+    let data = synthetic_coupled_wavenet(2, 2);
+    for (idx, factor) in [OversampleFactor::X2, OversampleFactor::X4]
+        .into_iter()
+        .enumerate()
+    {
+        let pair = request_os_rebuild_with_data_and_r(factor, 20 + idx as u64, Some(&data), true);
+        assert_eq!(
+            pair.l.factor(),
+            OversampleFactor::Off,
+            "coupled 2x2 must degrade fail-closed to Off"
+        );
+        assert_eq!(pair.r.factor(), OversampleFactor::Off);
+        assert_eq!(pair.l.latency_samples(), 0);
+        assert_eq!(pair.r.latency_samples(), 0);
+        assert!(
+            pair.sri.is_none(),
+            "coupled 2x2 must not install an SRI bank"
+        );
+    }
 }

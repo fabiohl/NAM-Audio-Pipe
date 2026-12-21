@@ -28,16 +28,19 @@ use std::sync::atomic::Ordering;
 ///
 /// A divergent thread (anything but the capture RT thread) is counted on every
 /// quantum and, when no other live thread holds it, receives the playback role:
-/// its RT events and panics then use the playback seat (own ring, own deferred
-/// report) instead of the capture seat. The thread is still not promoted to
-/// SCHED_FIFO here. Steady-state cost: TLS reads and one `Relaxed` increment on
+/// its RT events use the playback seat's own log ring, while deferred panics
+/// share the single first-panic-wins slot with capture (no allocation on RT).
+/// The thread is still not promoted to SCHED_FIFO here. Steady-state cost: TLS reads and one `Relaxed` increment on
 /// divergence; the claim CAS runs only on a thread that lacks any role.
 #[inline]
-pub(crate) fn observe_playback_thread(stream_status: &super::StreamStatusFlags) {
+pub(crate) fn observe_playback_thread(
+    stream_status: &super::StreamStatusFlags,
+    playback_owner_id: u64,
+) {
     stream_status.note_playback_thread_divergence(
         crate::standalone::rt_setup::rt_log_mark::rt_is_current_thread_capture(),
     );
-    let _ = crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread();
+    let _ = crate::standalone::rt_setup::rt_log_mark::rt_mark_playback_thread(playback_owner_id);
 }
 
 /// Handles playback stream state changes — feeds the backend state machine.
@@ -169,7 +172,10 @@ pub(crate) fn create_playback_properties(
 ///
 /// The `process()` closure reads from `DspBridge` (filled by the capture stream)
 /// and delivers to hardware via `playback_dsp_cycle`.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PipeWire stream setup wires explicit host handles without a throwaway context struct"
+)]
 pub fn setup_playback_stream<'c>(
     core: &'c pw::core::Core,
     bridge_ptr: BridgeRef,
@@ -179,6 +185,7 @@ pub fn setup_playback_stream<'c>(
     rt_status: Arc<RtStatusFlags>,
     backend_status: Arc<SharedBackendStatus>,
     output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
+    playback_owner_id: u64,
 ) -> anyhow::Result<(pw::stream::StreamBox<'c>, pw::stream::StreamListener<()>)> {
     // SAFETY: the PipeWire playback callback is the sole SPSC consumer on `bridge_ptr`.
     let bridge_ptr_playback = unsafe { DspBridgeReader::from_ref(bridge_ptr) }
@@ -227,7 +234,7 @@ pub fn setup_playback_stream<'c>(
             rt_callback::run_rt_callback_body(
                 &rt_status_playback,
                 std::panic::AssertUnwindSafe(|| {
-                    observe_playback_thread(&stream_status_playback);
+                    observe_playback_thread(&stream_status_playback, playback_owner_id);
                     if (pb_callback_count & 0x3F) == 0
                         && let Ok(pw_time) = stream.time()
                     {
@@ -315,7 +322,8 @@ pub fn setup_playback_stream<'c>(
 mod tests {
     use super::*;
     use crate::standalone::rt_setup::rt_log_mark::{
-        PLAYBACK_CLAIM_TEST_LOCK, rt_is_current_thread_playback,
+        PLAYBACK_CLAIM_TEST_LOCK, PlaybackClaimReleaseGuard, next_playback_owner_id,
+        rt_is_current_thread_playback,
     };
     use crate::standalone::rt_setup::{rt_mark_current_thread, rt_unmark_current_thread};
     use std::sync::Arc;
@@ -346,12 +354,14 @@ mod tests {
         let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let owner_id = next_playback_owner_id();
+        let _release = PlaybackClaimReleaseGuard(owner_id);
         let status = Arc::new(super::super::StreamStatusFlags::new());
         let worker_status = Arc::clone(&status);
         let handle = std::thread::spawn(move || {
             rt_unmark_current_thread();
             for _ in 0..5 {
-                observe_playback_thread(&worker_status);
+                observe_playback_thread(&worker_status, owner_id);
             }
         });
         handle.join().unwrap_or_else(|_| panic!("worker panicked"));
@@ -367,12 +377,14 @@ mod tests {
         let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let owner_id = next_playback_owner_id();
+        let _release = PlaybackClaimReleaseGuard(owner_id);
         let status = Arc::new(super::super::StreamStatusFlags::new());
         let worker_status = Arc::clone(&status);
         let handle = std::thread::spawn(move || {
             rt_unmark_current_thread();
             for _ in 0..5 {
-                observe_playback_thread(&worker_status);
+                observe_playback_thread(&worker_status, owner_id);
             }
             assert!(
                 rt_is_current_thread_playback(),
@@ -392,12 +404,13 @@ mod tests {
         let _claim_guard = PLAYBACK_CLAIM_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let owner_id = next_playback_owner_id();
         let status = Arc::new(super::super::StreamStatusFlags::new());
         let worker_status = Arc::clone(&status);
         let handle = std::thread::spawn(move || {
             rt_mark_current_thread();
             for _ in 0..5 {
-                observe_playback_thread(&worker_status);
+                observe_playback_thread(&worker_status, owner_id);
             }
             assert!(!rt_is_current_thread_playback());
             rt_unmark_current_thread();

@@ -26,11 +26,6 @@ pub mod jsonl;
 #[cfg(feature = "testing")]
 pub mod release;
 
-/// Sibling-file carrier for typed long-audit FAIL causes. Testing-only:
-/// it is written by `src/bin/pipe_long_receipt.rs` and the long suite.
-#[cfg(feature = "testing")]
-pub mod fail_reasons;
-
 /// Typed phase verdicts derived from long-suite logs (`append --from-log`).
 /// Testing-only: it reuses the engine's log counters and gap markers.
 #[cfg(feature = "testing")]

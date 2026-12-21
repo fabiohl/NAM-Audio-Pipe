@@ -20,11 +20,11 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
     <p>Key features include:</p>
     <ul>
       <li>Direct native PipeWire integration (libpipewire-0.3) at low quantum buffer sizes down to 64 samples (1.33 ms).</li>
-      <li>Embedded NeuralAmpModeler-rs v4.1.0 DSP engine supporting WaveNet (A1/A2), LSTM, ConvNet, Linear FIR, and Sequential topologies in standard .nam and binary .namb v2 formats.</li>
+      <li>Embedded NeuralAmpModeler-rs v5.0.0 DSP engine supporting WaveNet (A1/A2), LSTM, ConvNet, Linear FIR, and Sequential topologies in standard .nam and binary .namb v2 formats.</li>
       <li>Strict real-time safety: zero heap allocations, zero mutex locks, and zero blocking calls on the audio loop.</li>
       <li>Exclusive cabinet slot supporting partitioned UPOLS convolution for .wav IRs (32–256 sample partitions) or unity-gain .nam/.namb neural cabinets, with constant-latency --cab-bypass and configurable --ir-level-policy.</li>
       <li>PipeWire SPA latency reporting with live graph feedback and exact sample delay compensation.</li>
-      <li>Concurrent asynchronous 32-bit float stereo WAV recording powered by Linux io_uring with pre-allocated slot pools, 4 GiB auto-split, and selectable noise gate modes (silence or musical).</li>
+      <li>Concurrent asynchronous 32-bit float stereo WAV recording powered by Linux io_uring with pre-allocated slot pools, 4 GiB auto-split, and selectable noise gate modes (silence, musical, or legacy).</li>
       <li>Half-band polyphase anti-aliasing oversampling (2× and 4×), adaptive compute auto-slimming under CPU pressure, dBu input/output calibration, and optional playback-only output clamping.</li>
       <li>Hardware-accelerated SIMD AVX2/FMA baseline vectorization (x86-64-v3) with Profile-Guided Optimization (PGO) and LLVM BOLT code reordering.</li>
     </ul>
@@ -75,7 +75,7 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
       <description>
         <p>NAM-Audio-Pipe 1.3.0:</p>
         <ul>
-          <li>Updated to NeuralAmpModeler-rs 4.1.0.</li>
+          <li>Updated to NeuralAmpModeler-rs 5.0.0.</li>
           <li>Per-sample gain/calibration smoothing, 5 Hz DC blocker, loudness/RMS IR policies with stereo WAV support and playback-only soft-clip/true-peak limiting while recording stays raw.</li>
           <li>Musical gate by default, resilient calibration with --strict-calibration (exit 3) and a resolved signal-chain banner.</li>
         </ul>

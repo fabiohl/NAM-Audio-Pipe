@@ -87,7 +87,7 @@ pub fn run_pipewire_host(
     )
 }
 
-/// Runs the full PipeWire host loop with single-slot cabinet (WAV or 1x1 NAM/NAMB) and bypass support.
+/// Runs the full PipeWire host loop with single-slot cabinet (WAV or 1x1/1x2 NAM/NAMB) and bypass support.
 ///
 /// Architecture: Apps → [Capture: Audio/Sink] → process(DSP) → DspBridge → [Playback: Stream/Output] → Hardware.
 /// Both streams share `node.group` / `node.link-group`, while `StreamFlags::TRIGGER`
@@ -283,6 +283,10 @@ pub fn run_pipewire_host_with_cabinet(
         let parking_lot_ptr: *mut [Option<GcItem>; 16] = &raw mut rt_parking_lot;
         let parking_lot_dirty_ptr: *const AtomicBool = &raw const rt_parking_lot_dirty;
 
+        // Declared before `thread_loop` so unwind drop order joins all PipeWire
+        // threads before releasing this instance's playback role claim.
+        let playback_claim_guard = teardown::PlaybackClaimGuard::new();
+
         // SAFETY: `pipewire::init()` was called in `main()`, `PW_THREAD_LOOP_NAME` is
         // static null-terminated, and the loop is stopped & dropped at instance teardown.
         let thread_loop = unsafe {
@@ -335,6 +339,7 @@ pub fn run_pipewire_host_with_cabinet(
             &backend_status,
             &thread_loop,
             output_limit,
+            playback_claim_guard.owner_id(),
         ) {
             Ok(res) => res,
             Err(e) => match handle_attempt_error(
@@ -455,6 +460,7 @@ pub fn run_pipewire_host_with_cabinet(
         drop(context);
         drop(thread_loop_pin);
         drop(thread_loop);
+        drop(playback_claim_guard);
         // A panic may have been deferred in the final instants before the RT
         // thread stopped; observe and flush it once more off-RT (the first
         // observe ran before `stop()`) so it is neither lost nor reported as a

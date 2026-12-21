@@ -106,7 +106,12 @@ if [ "$DO_CERTIFY" != 1 ]; then
     rm -f "$LOG_DIR/build-run-id"
 fi
 VERSION=$(awk -F'"' '/^version = / {print $2; exit}' Cargo.toml)
-ARCHIVE_NAME="nam-audio-pipe-v${VERSION}-linux-x86_64-v3"
+HOST_ARCH=$(uname -m)
+case "$HOST_ARCH" in
+    x86_64) ARCH_TAG="x86_64-v3" ;;
+    *) ARCH_TAG="$HOST_ARCH" ;;
+esac
+ARCHIVE_NAME="nam-audio-pipe-v${VERSION}-linux-${ARCH_TAG}"
 TARBALL="$DIST_DIR/$ARCHIVE_NAME.tar.zst"
 FLATPAK_BUNDLE="$DIST_DIR/$ARCHIVE_NAME.flatpak"
 GIT_COMMIT=$(git rev-parse HEAD 2>/dev/null || echo unknown)
@@ -822,7 +827,7 @@ EOF
     fi
     LC_ALL=C flatpak build-bundle "$FLATPAK_REPO_DIR" "$FLATPAK_BUNDLE" "$APP_ID" stable >> "$PKG_LOG" 2>&1
     FLATPAK_PATH="$FLATPAK_BUNDLE"
-    APP_REF="app/$APP_ID/x86_64/stable"
+    APP_REF="app/$APP_ID/$HOST_ARCH/stable"
     mkdir -p "$FLATPAK_SMOKE_DIR/objects" "$FLATPAK_SMOKE_DIR/refs/heads" "$FLATPAK_SMOKE_DIR/refs/remotes" \
         "$FLATPAK_SMOKE_DIR/refs/mirrors" "$FLATPAK_SMOKE_DIR/tmp" "$FLATPAK_SMOKE_DIR/state"
     printf '[core]\nrepo_version=1\nmode=archive-z2\n' > "$FLATPAK_SMOKE_DIR/config"

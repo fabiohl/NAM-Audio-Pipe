@@ -294,10 +294,10 @@ fn resolve_effective_factor(
             };
         }
     };
-    if !bank_l.is_mono_model() {
+    if !bank_l.is_sri_supported() {
         log::warn!(
-            "Oversampling factor {factor:?} requested but the model has a coupled topology; \
-             degrading to Off (D1)"
+            "Oversampling factor {factor:?} requested but the model has an unsupported coupled topology; \
+             degrading to Off"
         );
         return EffectiveFactor {
             factor: OversampleFactor::Off,
@@ -314,7 +314,7 @@ fn resolve_effective_factor(
             sri: None,
         };
     }
-    let bank_r = if has_model_r {
+    let bank_r = if has_model_r && !bank_l.is_coupled_1x2() {
         match SriModelBank::from_config(data, factor, MAX_RESAMP_BUF) {
             Ok(bank) => Some(Box::new(bank)),
             Err(e) => {

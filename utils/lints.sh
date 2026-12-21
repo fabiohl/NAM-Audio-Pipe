@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # lints.sh — formatação, análise estática e conformidade textual. Classe A.
 # Uso: utils/lints.sh [-h|--help]
-# Orçamento: 110  # Margem segura para matriz de lints e packaging
+# Orçamento: 135  # Margem segura para matriz de lints, políticas #[allow]/#[expect] e packaging
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -20,7 +20,6 @@ run_step fmt phase_fmt
 
 phase_check() {
   cargo check --locked --all-targets --all-features
-  cargo check --locked --lib --no-default-features
   cargo check --locked --all-targets --no-default-features
 }
 run_step check phase_check
@@ -28,7 +27,6 @@ run_step check phase_check
 phase_clippy() {
   cargo clippy --locked --all-targets --all-features -- -D warnings
   cargo clippy --locked --all-targets -- -D warnings
-  cargo clippy --locked --lib --no-default-features -- -D warnings
   cargo clippy --locked --all-targets --no-default-features -- -D warnings
 }
 run_step clippy phase_clippy
@@ -56,13 +54,28 @@ run_step spdx phase_spdx
 phase_policies() {
   local bad
   bad=$(git ls-files '*.rs' | xargs awk '
-    FNR == 1 { ok = 0 }
-    /^[[:space:]]*#\[allow\(clippy::/ { if (!ok) print FILENAME ":" FNR ": " $0; ok = 0; next }
-    /^[[:space:]]*(\/\/|\/\*)/ { ok = 1; next }
-    /^[[:space:]]*$/ { next }
-    { ok = 0 }')
+    FNR == 1 { in_attr = 0; attr_start = 0; attr_buf = ""; has_reason = 0 }
+    in_attr {
+      attr_buf = attr_buf " " $0
+      if ($0 ~ /reason[[:space:]]*=/) has_reason = 1
+      if ($0 ~ /\]/) {
+        if (!has_reason) print FILENAME ":" attr_start ": " attr_buf
+        in_attr = 0; attr_buf = ""; has_reason = 0
+      }
+      next
+    }
+    /^[[:space:]]*#!?\[(cfg_attr\([^)]*,[[:space:]]*)?(allow|expect)\(/ {
+      attr_start = FNR; attr_buf = $0; has_reason = ($0 ~ /reason[[:space:]]*=/)
+      if ($0 ~ /\]/) {
+        if (!has_reason) print FILENAME ":" attr_start ": " attr_buf
+        attr_buf = ""; has_reason = 0
+      } else {
+        in_attr = 1
+      }
+      next
+    }')
   if [ -n "$bad" ]; then
-    echo "Undocumented #[allow(clippy::)] (add a justification comment above):" >&2
+    echo "Undocumented #[allow(...)] / #[expect(...)] (add reason = \"...\"):" >&2
     echo "$bad" >&2; return 1
   fi
   bad=$(grep -rnE '\bset_max_level\s*\(' src tests 2>/dev/null \
@@ -71,6 +84,16 @@ phase_policies() {
     | grep -v 'src/main.rs:' || true)
   if [ -n "$bad" ]; then
     echo "Unauthorized log::set_max_level (use test_logger::with_logger_level):" >&2
+    echo "$bad" >&2; return 1
+  fi
+  bad=$(git ls-files ':!:utils/lints.sh' | xargs grep -nE '(\.agents/|xerj)' 2>/dev/null || true)
+  if [ -n "$bad" ]; then
+    echo "Forbidden private governance reference (.agents/ or xerj) in public files:" >&2
+    echo "$bad" >&2; return 1
+  fi
+  bad=$(git ls-files ':!:CHANGELOG.md' ':!:utils/lints.sh' | xargs grep -nE '\bSprint [0-9]+\b' 2>/dev/null || true)
+  if [ -n "$bad" ]; then
+    echo "Forbidden internal sprint reference (Sprint N) outside CHANGELOG.md:" >&2
     echo "$bad" >&2; return 1
   fi
 }

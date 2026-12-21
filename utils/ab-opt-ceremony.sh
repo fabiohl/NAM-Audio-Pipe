@@ -305,13 +305,11 @@ if [ "$BOLT_APPLIED" = 1 ]; then
         LBR_MODE="instrumented"
     fi
     [ -n "$LBR_SAMPLES" ] || LBR_SAMPLES=0
-    cat > "$AB_DIR/ab-opt-bolt-lbr.json" <<EOF
-{
-  "samples": $LBR_SAMPLES,
-  "fdata_sha256": "$FDATA_SHA",
-  "mode": "$LBR_MODE"
-}
-EOF
+    "$COMPARE_BIN" write-bolt-lbr \
+        --out "$AB_DIR/ab-opt-bolt-lbr.json" \
+        --samples "$LBR_SAMPLES" \
+        --fdata-sha256 "$FDATA_SHA" \
+        --mode "$LBR_MODE"
 fi
 
 if [ "$USE_PGO" = 1 ]; then

@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
-#![cfg_attr(not(target_arch = "x86_64"), allow(dead_code, unused_imports))]
+#![cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "benchmark harness uses architecture-specific counters on x86_64 and aarch64"
+    )
+)]
 
 //! A/B optimization benchmark — measures the DSP hot-path envelope of the
 //! **current binary** so `plain → PGO → PGO+BOLT` builds can be compared.
@@ -74,7 +81,9 @@ use nam_audio_pipe::standalone::pw_host::{
     RtSwapHarness, handle_spa_pair_fail_closed, resolve_capture_chunk_window, send_recording_audio,
 };
 use nam_audio_pipe::standalone::rt_setup::affinity::select_optimal_cpu;
-use nam_audio_pipe::testing::bench::{Stats, measure_freq_ghz_x1000, pin_thread, rdtsc_cycles};
+use nam_audio_pipe::testing::bench::{
+    Stats, counter_freq_hz, cycles_to_ns, cycles_to_ns_f64, pin_thread, rdtsc_cycles,
+};
 use nam_audio_pipe::testing::json::{JsonValue, kv, obj};
 use pipewire::spa::sys::spa_chunk;
 
@@ -757,7 +766,7 @@ fn parse_args() -> Cfg {
 
 // ── Main ────────────────────────────────────────────────────────────────────
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn main() -> ExitCode {
     neural_amp_modeler_rs::dsp::pipeline::DISABLE_GATE
         .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -766,7 +775,8 @@ fn main() -> ExitCode {
         eprintln!("ab_opt_bench: FATAL: {e}");
         return ExitCode::FAILURE;
     }
-    let freq = measure_freq_ghz_x1000();
+    let freq_hz = counter_freq_hz();
+    let freq = freq_hz / 1_000_000;
     let models = resolve_models();
     let ir_path = resolve_ir_path();
 
@@ -838,7 +848,7 @@ fn main() -> ExitCode {
             );
             let counts = pmcs.counts();
             let st = Stats::of(cycles);
-            let to_ns = |c: u64| c * 1000 / freq;
+            let to_ns = |c: u64| cycles_to_ns(c, freq_hz);
 
             let mut run_obj = vec![
                 kv("event", JsonValue::Str("run".into())),
@@ -864,7 +874,7 @@ fn main() -> ExitCode {
                         kv("p99", JsonValue::Int(to_ns(st.p99))),
                         kv("p999", JsonValue::Int(to_ns(st.p999))),
                         kv("max", JsonValue::Int(to_ns(st.max))),
-                        kv("mean", JsonValue::Num(st.mean * 1000.0 / freq as f64)),
+                        kv("mean", JsonValue::Num(cycles_to_ns_f64(st.mean, freq_hz))),
                     ]),
                 ),
                 kv(
@@ -982,10 +992,10 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn main() -> ExitCode {
     eprintln!(
-        "GAP: ab_opt_bench is supported only on x86_64 (TSC and PMU counters unavailable on this architecture)"
+        "GAP: ab_opt_bench is supported only on x86_64 and aarch64 (cycle counter and PMU unavailable on this architecture)"
     );
     println!("GAP ab_opt_bench_unsupported_arch");
     ExitCode::from(10u8)

@@ -203,17 +203,14 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
     }
 }
 
-/// Resamples an IR to the target rate, preserving the legacy unit-DC convention:
-/// `resample_ir_aligned` normalizes the resampled kernel for the new rate, so the
-/// samples are scaled by `dst / src` to match the old `CabSimIr::resample` behavior.
+/// Resamples an IR to the target rate with unit DC gain.
+///
+/// `resample_ir_aligned` already preserves unit DC gain because the
+/// interpolating resampler cancels its internal `src / dst` factor; an
+/// extra `dst / src` scaling would double-scale the convolution gain.
 fn resample_ir_unit_dc(samples: &[f32], src: u32, dst: u32) -> anyhow::Result<Vec<f32>> {
-    let mut out = neural_amp_modeler_rs::dsp::cabsim::resample_ir_aligned(samples, src, dst)
-        .map_err(|e| anyhow::anyhow!("IR resample ({src} -> {dst} Hz): {e}"))?;
-    let scale = dst as f32 / src as f32;
-    for s in &mut out {
-        *s *= scale;
-    }
-    Ok(out)
+    neural_amp_modeler_rs::dsp::cabsim::resample_ir_aligned(samples, src, dst)
+        .map_err(|e| anyhow::anyhow!("IR resample ({src} -> {dst} Hz): {e}"))
 }
 
 /// Builds a stereo-decoupled [`CabSimPair`] from the preserved original IR.

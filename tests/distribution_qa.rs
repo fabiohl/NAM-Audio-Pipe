@@ -203,6 +203,29 @@ fn appstream_metainfo_rejects_truncated_document() {
     );
 }
 
+#[test]
+fn flatpak_manifest_installs_license_and_notice() {
+    let manifest_path = repo_root().join("packaging/flatpak/io.github.fabiohl.NAMAudioPipe.yml");
+    let manifest = std::fs::read_to_string(&manifest_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+    assert!(
+        manifest.contains("install -Dm644 LICENSE.txt ${FLATPAK_DEST}/share/licenses/io.github.fabiohl.NAMAudioPipe/LICENSE.txt"),
+        "Flatpak manifest must install LICENSE.txt"
+    );
+    assert!(
+        manifest.contains("install -Dm644 NOTICE ${FLATPAK_DEST}/share/licenses/io.github.fabiohl.NAMAudioPipe/NOTICE"),
+        "Flatpak manifest must install NOTICE"
+    );
+    assert!(
+        manifest.contains("path: LICENSE.txt"),
+        "Flatpak manifest must list LICENSE.txt in sources"
+    );
+    assert!(
+        manifest.contains("path: NOTICE"),
+        "Flatpak manifest must list NOTICE in sources"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // (b) Distribution binary smoke
 // ---------------------------------------------------------------------------
@@ -210,8 +233,7 @@ fn appstream_metainfo_rejects_truncated_document() {
 /// Candidate locations of the `--profile dist` (stripped, LTO fat; panic =
 /// "unwind" so the catch_unwind containment is effective in the
 /// shipped artifact) binary, in preference order: explicit override, cargo's
-/// standard dist output, the atomically installed binary, then the PGO/BOLT
-/// build tree.
+/// standard dist output, then the PGO/BOLT build tree.
 fn dist_bin_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(override_path) = std::env::var("NAM_DIST_BIN") {
@@ -219,9 +241,6 @@ fn dist_bin_candidates() -> Vec<PathBuf> {
     }
     let root = repo_root();
     out.push(root.join("target/dist/nam-audio-pipe"));
-    if let Some(home) = std::env::var_os("HOME") {
-        out.push(PathBuf::from(home).join(".local/bin/nam-audio-pipe"));
-    }
     out.push(root.join("target/pgo-build/dist/nam-audio-pipe"));
     out
 }
@@ -237,7 +256,7 @@ fn dist_bin_candidates() -> Vec<PathBuf> {
 fn dist_binary_smoke_under_dist_profile() {
     let Some(bin) = dist_bin_candidates().into_iter().find(|p| p.is_file()) else {
         eprintln!(
-            "TEST_RESULT[dist_bin_smoke]=SKIP:dist_binary_not_found (expected at target/dist/nam-audio-pipe, ~/.local/bin/nam-audio-pipe or $NAM_DIST_BIN; run cargo build --profile dist or ./utils/build-release.sh)"
+            "TEST_RESULT[dist_bin_smoke]=GAP:dist_binary_not_found (expected at target/dist/nam-audio-pipe, target/pgo-build/dist/nam-audio-pipe or $NAM_DIST_BIN; run cargo build --profile dist or ./utils/build-release.sh)"
         );
         return;
     };

@@ -457,7 +457,8 @@ fn playback_and_capture_roles_use_separate_seats_and_both_drain() {
         queued
     });
     let playback = std::thread::spawn(|| {
-        assert!(rt_mark_playback_thread());
+        let owner_id = crate::standalone::rt_setup::rt_log_mark::next_playback_owner_id();
+        assert!(rt_mark_playback_thread(owner_id));
         let queued = try_offload(
             SPA_LOG_LEVEL_INFO,
             std::ptr::null(),
@@ -492,15 +493,17 @@ fn playback_role_without_claim_keeps_synchronous_path() {
     install();
     let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let owner_a = crate::standalone::rt_setup::rt_log_mark::next_playback_owner_id();
+    let owner_b = crate::standalone::rt_setup::rt_log_mark::next_playback_owner_id();
     let holder = std::thread::spawn(move || {
-        assert!(rt_mark_playback_thread());
+        assert!(rt_mark_playback_thread(owner_a));
         ready_tx.send(()).expect("ready");
         done_rx.recv().expect("release");
         rt_unmark_current_thread();
     });
     ready_rx.recv().expect("holder ready");
-    let refused = std::thread::spawn(|| {
-        let granted = rt_mark_playback_thread();
+    let refused = std::thread::spawn(move || {
+        let granted = rt_mark_playback_thread(owner_b);
         let queued = try_offload(
             SPA_LOG_LEVEL_INFO,
             std::ptr::null(),

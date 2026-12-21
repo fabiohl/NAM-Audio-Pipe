@@ -132,10 +132,9 @@ if [ "$STRICT" = 1 ]; then export NAM_RT_STRICT=1; fi
 # a full run whose summary+validate succeed promotes the staging files.
 RECEIPT="$LOG_DIR/long-audit-receipt.${NAM_RUN_ID}.partial.jsonl"
 TEXT_RECEIPT="$LOG_DIR/long-receipt.${NAM_RUN_ID}.partial.txt"
-FAIL_REASONS="$LOG_DIR/long-audit-receipt.${NAM_RUN_ID}.partial.fail-reasons.json"
 [ ${#ONLY_PHASES[@]} -gt 0 ] && SCOPE="partial"
 if [ ${#ONLY_PHASES[@]} -eq 0 ] && [ "$LONG_TARGET_DIR" = "target/long" ]; then rm -rf target/long; fi
-rm -f "$RECEIPT" "$FAIL_REASONS" "$TEXT_RECEIPT"
+rm -f "$RECEIPT" "$TEXT_RECEIPT"
 if [ "$USE_ARTIFACT" = 1 ]; then
     [ -f "$ARTIFACT_PATH" ] || fail_precondition "--artifact especificado mas $ARTIFACT_PATH não existe."
     _hash_line=$(sha256sum "$ARTIFACT_PATH") || fail_precondition "sha256sum falhou em $ARTIFACT_PATH"
@@ -250,12 +249,20 @@ body_soak() {
     return "$rc"
 }
 body_heap_audit() {
-    local to="$1" rc=0
+    local to="$1" rc=0 f name
+    for f in tests/*.rs; do
+        grep -q 'feature = "heap-audit"' "$f" || continue
+        name=$(basename "$f" .rs)
+        case "$name" in
+            swap_stress|oversampling_latency|oversampling_fallbacks|musical_gate_parity_test|cabinet_slot_and_bypass_test|pw_integration) ;;
+            *) echo "ERROR: tests/$name.rs has feature = \"heap-audit\" but is not listed in body_heap_audit" >&2; return 1 ;;
+        esac
+    done
     run_cmd "$to" cargo test --locked --features "testing heap-audit" --release --no-fail-fast \
         --lib -- --nocapture || rc=1
     run_cmd "$to" cargo test --locked --features "testing heap-audit" --release --no-fail-fast \
-        --test swap_stress --test oversampling_latency --test musical_gate_parity_test --test cabinet_slot_and_bypass_test -- --nocapture || rc=1
-    TGTS+=("unittests src/lib.rs" tests/swap_stress.rs tests/oversampling_latency.rs tests/musical_gate_parity_test.rs tests/cabinet_slot_and_bypass_test.rs)
+        --test swap_stress --test oversampling_latency --test oversampling_fallbacks --test musical_gate_parity_test --test cabinet_slot_and_bypass_test -- --nocapture || rc=1
+    TGTS+=("unittests src/lib.rs" tests/swap_stress.rs tests/oversampling_latency.rs tests/oversampling_fallbacks.rs tests/musical_gate_parity_test.rs tests/cabinet_slot_and_bypass_test.rs)
     return "$rc"
 }
 body_rt_deadline() {
@@ -332,9 +339,13 @@ body_recording() {
 body_offline_parity() {
     local to="$1"
     if [ -z "${NAM_CORE_RENDER_BIN:-}" ] || [ ! -x "${NAM_CORE_RENDER_BIN:-}" ]; then
-        NOT_RUN=1; pre_gap offline_parity:missing_cpp_oracle; return 0
+        if [ "$STRICT" = 1 ]; then
+            NOT_RUN=1; pre_gap offline_parity:missing_cpp_oracle; return 0
+        fi
+        pre_gap offline_parity:missing_cpp_oracle
+    else
+        [ "$STRICT" = 1 ] && export NAM_REQUIRE_CPP_ORACLE=1
     fi
-    [ "$STRICT" = 1 ] && export NAM_REQUIRE_CPP_ORACLE=1
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
         --test pipe_offline_parity -- --ignored --nocapture --test-threads=1 || return 1
     TGTS+=(tests/pipe_offline_parity.rs)

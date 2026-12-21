@@ -74,7 +74,7 @@ path = "benches/rt_gate.rs"
 harness = false
 required-features = ["testing"]
 
-# Supplementary Sprint 5 suite for the new standalone 1→2 amp/cabinet policies.
+# Supplementary suite for the standalone 1→2 amp/cabinet policies.
 # Not part of the certified rt_gate contract; evidence only.
 [[bench]]
 name = "multichannel_gate"
@@ -101,12 +101,10 @@ rtrb = "0.4.1"
 tokio = { version = "1", features = ["rt", "time", "macros", "sync"] }
 tokio-uring = "0.5"
 anyhow = "1.0.105"
-libc = "0.2.191"
+libc = "0.2.192"
 log = "0.4.35"
-# Typed FAIL-cause carrier for the long audit (src/receipt/fail_reasons.rs):
-# the engine-owned unified receipt schema has no `fail_reason` field, so
-# the cause is emitted to a sibling `*.fail-reasons.json` JSONL. Already in the
-# dependency tree transitively via NeuralAmpModeler-rs.
+# JSON serialization for typed receipts, CLI diagnostics, and integration tests.
+# Already in the dependency tree transitively via NeuralAmpModeler-rs.
 serde_json = "1"
 # Typed build/release receipts (`receipt::build`, `receipt::release`):
 # derive-based (de)serialization and file hashing for the artifact chain.

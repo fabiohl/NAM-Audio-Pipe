@@ -300,7 +300,7 @@ pub fn render_help() -> String {
         &mut out,
         "  -c, --cab <FILE>",
         &[
-            "Path to cabinet asset (.wav IR, or 1-in/1-out .nam/.namb model);",
+            "Path to cabinet asset (.wav IR, or 1x1 / 1x2 .nam/.namb model);",
             "neural cabs run at unity gain; supports ~ and ../",
         ],
     );
@@ -403,8 +403,9 @@ pub fn render_help() -> String {
         &mut out,
         "      --oversample <off|2x|4x>",
         &[
-            "Half-band polyphase oversampling around the neural stage",
-            "'2x'/'4x' are experimental until SRI: fixed-rate models shift timbre",
+            "Half-band polyphase oversampling (SRI) around the neural stage",
+            "for (1,1), dual-mono, and coupled (1,2) topologies;",
+            "(2,1)/(2,2) and Linear models degrade to 'off'",
             "[default: off]",
         ],
     );
@@ -459,7 +460,7 @@ pub fn render_help() -> String {
     write_help_option(
         &mut out,
         "      --record",
-        &["Record raw PipeWire input to a 32-bit float WAV file"],
+        &["Record processed audio (pre-output-limiter) to a 32-bit float WAV file"],
     );
     write_help_option(
         &mut out,

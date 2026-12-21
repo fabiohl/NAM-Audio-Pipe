@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration test helper items are each consumed by a subset of test binaries"
+)]
 
 //! Shared helpers for NAM-Audio-Pipe integration test binaries.
 //!
