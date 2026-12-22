@@ -672,6 +672,12 @@ mod tests {
         let zen3 = load_and_validate_contract(Path::new("docs/perf-contract_x86_zen3_laptop.json"))
             .expect("zen3 contract must load");
         assert_eq!(zen3.provenance.hardware_class, "x86_zen3_laptop");
-        assert!(zen3.provenance.engine_commit.is_none());
+        assert!(!zen3.provenance.git_dirty);
+        assert!(
+            zen3.provenance.engine_commit.as_deref().is_some_and(|sha| {
+                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        );
+        assert_eq!(zen3.provenance.engine_dirty, Some(false));
     }
 }

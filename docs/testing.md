@@ -239,16 +239,17 @@ Executable verification scripts in [`utils/`](../utils/) automate testing across
 
 ### 3.1 Static Quality Gate ([`utils/lints.sh`](../utils/lints.sh))
 
-Class A script. Budget: 110 lines. It runs the following steps in order and aborts on the first failure:
+Class A script. Budget: 150 lines. It runs the following steps in order and aborts on the first failure:
 
 1. **Formatting (`fmt`):** `cargo fmt --all` is applied during local development; with `CI=true` it verifies via `-- --check`.
 2. **Compilation matrix (`check`):** `cargo check --locked` for all-targets/all-features, lib/no-default-features, and all-targets/no-default-features.
 3. **Strict Clippy (`clippy`):** The same compilation matrix with `-- -D warnings`, plus a native default-feature pass (`cargo clippy --locked --all-targets -- -D warnings`) that does not enable `testing`, so the `unwrap_used`/`expect_used` lints stay active as in production.
-4. **Documentation (`doc`):** `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` must build with zero warnings.
-5. **SPDX headers (`spdx`):** Every tracked `.rs`, `.sh`, `.py`, `build.rs`, and `Cargo.toml` must carry `GPL-3.0-or-later` or `MIT`.
-6. **Text policies (`policies`):** Verifies documented `#[allow(clippy::...)]` suppressions and enforces centralized `log::set_max_level`.
-7. **Packaging (`packaging`):** Mandatory Flatpak/AppStream/desktop paths, plus `appstreamcli validate --no-net --strict` and `desktop-file-validate`.
-8. **Script budget (`script-budget`):** Verifies that every `utils/*.sh` script declares `# Orçamento: <n>` and stays within its budget.
+4. **Cross-target Clippy (`cross_target_check`):** On Linux x86_64/aarch64 hosts with the opposite Rust target and cross C sysroot installed (`/usr/<multiarch>/include/bits/wordsize.h`), runs `PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --locked --lib --target <cross_target> -- -D warnings`; a missing target or sysroot is a declared `GAP`, never a silent pass.
+5. **Documentation (`doc`):** `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` must build with zero warnings.
+6. **SPDX headers (`spdx`):** Every tracked `.rs`, `.sh`, `.py`, `build.rs`, and `Cargo.toml` must carry `GPL-3.0-or-later` or `MIT`.
+7. **Text policies (`policies`):** Verifies documented `#[allow(clippy::...)]` suppressions and enforces centralized `log::set_max_level`.
+8. **Packaging (`packaging`):** Mandatory Flatpak/AppStream/desktop paths, plus `appstreamcli validate --no-net --strict` and `desktop-file-validate`.
+9. **Script budget (`script-budget`):** Verifies that every `utils/*.sh` script declares `# Orçamento: <n>` and stays within its budget.
 
 ### 3.2 Quick Discipline ([`utils/tests-quick.sh`](../utils/tests-quick.sh))
 
@@ -304,9 +305,9 @@ Pending operator acceptance (not executed by the AI): two host instances on the 
 #### 3.3.1 Hosted CI and Manual Long Workflow (GitHub Actions)
 
 - **`ci.yml`:** Static analysis and fast test disciplines execute across isolated matrix jobs:
-  - `x86_64-linux-lints`: Runs `utils/lints.sh` with strict Clippy, AppStream, and doc gates (blocking).
+  - `x86_64-linux-lints`: Runs `utils/lints.sh` with strict Clippy, cross-target aarch64 Clippy, AppStream, and doc gates (blocking).
   - `x86_64-linux-quick`: Runs `utils/tests-quick.sh` across both `dual-mono` and lean mono profiles (blocking).
-  - `linux-arm64-lints`: Validates compilation and lints on ARM64 architecture (blocking gate).
+  - `linux-arm64-lints`: Validates compilation and lints on ARM64 architecture, including cross-target x86_64 Clippy (blocking gate).
   - `linux-arm64-quick`: Blocking quick test gate on ARM64 (`ubuntu-26.04-arm`; bare-metal hardware and RT-deadline certification remain unperformed on ARM).
   - `msrv`: Enforces minimum supported Rust version (`1.99.0`) using `--locked --all-targets --all-features`.
   - **Deterministic Provenance**: Each job sources [`variables.env`](../variables.env) (`ENGINE_COMMIT`), writes `target/logs/ci-provenance.log`, and uploads `target/logs/**` (including `*-status.tsv` carriers).
@@ -451,7 +452,7 @@ cargo bench --locked --features testing --bench rt_gate -- --test
 
 The expected group prefixes are pinned 1:1 in `benches/rt_gate.manifest`. Local regression tracking against a versioned hardware-class contract (`docs/perf-contract_<hardware_class>.json`, tolerance $\max(\text{base} \times 1.1, \text{base} + 0.05\text{ µs})$ across all 13 `MICRO_BATCH = 64` targets) is executed via `utils/perf-contract.sh --check` / `--save` (`pipe_perf_gate contract`).
 
-Provenance of the committed `docs/perf-contract_x86_zen3_laptop.json`: it records `git_commit` `2a14ed9…` with `git_dirty: true`, so it was captured from a tree with uncommitted changes. The commit alone does not reconstruct the measured sources. The file is kept byte-for-byte and is read as a historical record, not as a reproducible reference. New captures for `--save` must come from a clean tree (`git status --porcelain` empty) with a verifiable commit. `perf-contract.sh --save` refuses a dirty tree (`pipe_perf_gate contract --save` exits `2` with `REFUSED git_dirty=true` and writes nothing); this rule was decided by the product owner on 2026-12-13. The committed historical contract is unchanged and remains readable.
+Provenance of the committed `docs/perf-contract_x86_zen3_laptop.json`: it records `git_commit` `80ced2c…` with `git_dirty: false` and `engine_commit` `fd9a0fe…` with `engine_dirty: false`, so it was captured from clean trees with verifiable commits in both repositories. New captures for `--save` must come from a clean tree (`git status --porcelain` empty) with a verifiable commit. `perf-contract.sh --save` refuses a dirty tree (`pipe_perf_gate contract --save` exits `2` with `REFUSED git_dirty=true` and writes nothing) and refuses a dirty engine sibling (`REFUSED engine_dirty=true`); this rule was decided by the product owner on 2026-12-13.
 
 **GitHub CI vs. notebook separation:** `long.yml` runs exactly the
 `-- --test` smoke above as a dedicated `Benchmark smoke (functional, non-RT)`

@@ -47,11 +47,13 @@ jobs:
             runner: ubuntu-26.04
             timeout: 25
             cross_target: aarch64-unknown-linux-gnu
+            cross_toolchain: "gcc-aarch64-linux-gnu libc6-dev-arm64-cross"
             note: ''
           - label: linux-arm64-lints
             runner: ubuntu-26.04-arm
             timeout: 40
             cross_target: x86_64-unknown-linux-gnu
+            cross_toolchain: "gcc-x86-64-linux-gnu libc6-dev-amd64-cross"
             note: 'ARM64 compilation: blocking CI gate (D1).'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -68,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libclang-dev \
             libpipewire-0.3-dev libspa-0.2-dev pipewire pipewire-bin \
-            appstream desktop-file-utils
+            appstream desktop-file-utils ${{ matrix.cross_toolchain }}
       # Runner images can ship an older preinstalled stable; the crate needs rust-version 1.99.
       - name: Update Rust toolchain
         run: rustup update --no-self-update stable && rustc --version

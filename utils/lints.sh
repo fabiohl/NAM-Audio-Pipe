@@ -47,10 +47,10 @@ if [ -z "$CROSS_ARCH" ]; then
   gap "cross_target_check:unsupported-host-$HOST_ARCH"
 elif ! rustup target list --installed | grep -qx "$CROSS_ARCH"; then
   gap "cross_target_check:target-$CROSS_ARCH-not-installed"
-elif [ ! -f "/usr/include/$CROSS_MULTIARCH/bits/wordsize.h" ]; then
+elif [ ! -f "/usr/include/$CROSS_MULTIARCH/bits/wordsize.h" ] && [ ! -f "/usr/$CROSS_MULTIARCH/include/bits/wordsize.h" ]; then
   gap "cross_target_check:sysroot-$CROSS_MULTIARCH-absent"
 else
-  run_step cross_target_check env PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --locked --lib --target "$CROSS_ARCH" -- -D warnings
+  run_step cross_target_check env -u CFLAGS -u CXXFLAGS -u LDFLAGS PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --locked --lib --target "$CROSS_ARCH" -- -D warnings
 fi
 phase_doc() { RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features; }
 run_step doc phase_doc
