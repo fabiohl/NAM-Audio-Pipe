@@ -176,7 +176,7 @@ pub(crate) fn assemble_rt_dsp<'a>(
 }
 
 /// Executes the DSP pipeline on the dequeued PipeWire audio buffer.
-#[inline(always)]
+#[inline]
 pub fn process_dsp_buffer(
     stream: &pw::stream::Stream,
     rt: RtDspParts<'_>,

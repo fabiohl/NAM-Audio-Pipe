@@ -185,6 +185,11 @@ fn run_smoke_session(buffer_size: u32) -> (u64, u64, u64, u32, u32, u32, u32) {
     let dropped_frames = current_drops.saturating_sub(bringup_discard);
 
     let samples = stream_status.e2e_hist.total_count();
+    // Statistical minimums for tail percentiles: p99 needs at least 500 E2E
+    // samples, p999 at least 1000. Below the p999 minimum the field is reported
+    // as `insufficient_samples` instead of a number that looks authoritative.
+    const P99_MIN_SAMPLES: u64 = 500;
+    const P999_MIN_SAMPLES: u64 = 1000;
     let latency =
         nam_audio_pipe::standalone::rt_setup::telemetry::latency_summary(&stream_status.e2e_hist);
     let p50_ns = latency.p50_ns;
@@ -251,12 +256,28 @@ fn run_smoke_session(buffer_size: u32) -> (u64, u64, u64, u32, u32, u32, u32) {
     let quantum = last_n_samples;
     let quantum_ns = (quantum as u64) * 1_000_000_000 / (rate as u64);
 
+    let p999_field = if samples >= P999_MIN_SAMPLES {
+        p999_ns.to_string()
+    } else {
+        "insufficient_samples".to_owned()
+    };
+    let p999_exact_field = if samples >= P999_MIN_SAMPLES {
+        p999_exact_ns.to_string()
+    } else {
+        "insufficient_samples".to_owned()
+    };
+
     println!(
         "E2E_METRICS buffer_size={buffer_size} samples={samples} p50_ns={p50_ns} p99_ns={p99_ns} \
-         p999_ns={p999_ns} max_ns={max_ns} p50_exact_ns={p50_exact_ns} p99_exact_ns={p99_exact_ns} \
-         p999_exact_ns={p999_exact_ns} starvation={starvation} \
+         p999_ns={p999_field} max_ns={max_ns} p50_exact_ns={p50_exact_ns} p99_exact_ns={p99_exact_ns} \
+         p999_exact_ns={p999_exact_field} starvation={starvation} \
          bringup_discard={bringup_discard} steady_dropped={dropped_frames} quantum={quantum} rate={rate} \
          p99_source=histogram p99_exact_coverage={p99_exact_coverage}"
+    );
+
+    assert!(
+        samples >= P99_MIN_SAMPLES,
+        "p99 E2E is statistically invalid: {samples} sample(s) < {P99_MIN_SAMPLES} for buffer_size={buffer_size}"
     );
 
     // Steady-state contract: after warm-up the bridge must not starve nor

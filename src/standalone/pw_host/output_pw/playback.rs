@@ -7,6 +7,7 @@ use super::super::rt_callback::silence_available_datas;
 use super::delivery::deliver_playback_pair_fail_closed_with_limit;
 use super::silence::{
     SilenceReason, active_quantum_frames, classify_missing_bridge_block, deliver_silence_block,
+    deliver_silence_into,
 };
 use crate::standalone::pw_host::stream_status::StreamStatusFlags;
 use crate::standalone::rt_setup;
@@ -17,6 +18,12 @@ use pipewire as pw;
 use std::sync::atomic::Ordering;
 
 /// Playback DSP Pipeline (Bridge → Hardware).
+///
+/// The output buffer is dequeued **before** the bridge is read, so a missing
+/// buffer (`output_buffer_miss`) never consumes a bridge block: the block stays
+/// unacknowledged and is delivered by the next quantum instead of being lost.
+/// The bridge front-buffer is copied straight into the dequeued SPA buffer from
+/// inside the read closure; no bridge pointer ever round-trips through `usize`.
 #[inline(always)]
 pub fn playback_dsp_cycle(
     stream: &pw::stream::Stream,
@@ -27,7 +34,11 @@ pub fn playback_dsp_cycle(
     pb_callback_count: u32,
     output_limiter: &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter,
 ) {
-    let should_measure = (pb_callback_count & 0xF) == 0;
+    // Production samples one callback in 16 to bound TSC overhead. Testing and
+    // heap-audit builds measure every callback so the E2E histogram and the exact
+    // reservoir reach the statistical minimum for p99/p999 (see `pw_integration`).
+    let should_measure =
+        cfg!(any(feature = "testing", feature = "heap-audit")) || (pb_callback_count & 0xF) == 0;
     let t_pb_start = if should_measure {
         rt_setup::rdtsc_nanos()
     } else {
@@ -44,65 +55,6 @@ pub fn playback_dsp_cycle(
         return;
     }
 
-    // Reads the newest bridge block. The closure only captures raw source
-    // descriptors (base pointers + byte lengths) so the bridge front-buffer
-    // borrow ends before the dequeue below. Per the double-buffer + skip-on-
-    // overflow protocol (`consumed_gen`), the writer can publish at most one
-    // newer block before this callback consumes it, and that block lands in
-    // the complementary buffer — the captured source regions therefore stay
-    // stable for the whole cycle (see `DspBridgeReader::read_block`) provided
-    // playback `process()` is non-reentrant (single reader on `pw_data_loop`)
-    // and teardown stops streams/loops before `reset_to_silence`/`prime_silence`.
-    let prev_gen = *last_bridge_gen;
-    let Some((_generation, capture_tsc, (src_l, n_bytes, src_r, _))) =
-        bridge.read_block_stamped(last_bridge_gen, |buf_l, buf_r| {
-            (
-                buf_l.as_ptr() as usize,
-                std::mem::size_of_val(buf_l),
-                buf_r.as_ptr() as usize,
-                std::mem::size_of_val(buf_r),
-            )
-        })
-    else {
-        // Distinguish an acknowledged zero-frame silence generation
-        // (`DspBridgeWriter::write_silence()`, e.g. `--gate-mode silence` closed)
-        // from an absent generation: when `last_bridge_gen` advanced, capture
-        // already executed for this quantum and intentionally sent silence.
-        let reason = if *last_bridge_gen != prev_gen {
-            stream_status
-                .playback_last_capture_tsc
-                .store(0, Ordering::Relaxed);
-            SilenceReason::IntentionalSilence
-        } else {
-            // Bridge starvation or an early playback callback: the capture stream
-            // produced no new block for this quantum. The delivered generation's
-            // own capture timestamp (never the last global capture timestamp)
-            // classifies the miss: if the next capture quantum could not have
-            // started yet, the callback fired ahead of schedule (early); otherwise
-            // the gap is a real starvation (paused input, pending resampler
-            // rebuild, clock drift or capture quantum miss). Deterministic silence
-            // policy: still dequeue, validate fail-closed, fill 100% of the output
-            // extension with analytical silence and recycle the buffer — the
-            // hardware never repeats stale audio left in the previous buffer.
-            //
-            // `pb_callback_count` is the monotonic playback-callback counter, not
-            // a quantum length: classifying the miss from it would make the derived
-            // period grow without bound (FINDING-RES-01). The active stream quantum
-            // is resolved from the RT frame counters instead, exactly like the
-            // silence window below.
-            classify_missing_bridge_block(stream_status, active_quantum_frames(rt_status))
-        };
-        deliver_silence_block(stream, rt_status, stream_status, reason);
-        return;
-    };
-    // Remember the capture timestamp of the generation actually delivered so a
-    // later miss can be classified without the last global capture timestamp.
-    if capture_tsc != 0 {
-        stream_status
-            .playback_last_capture_tsc
-            .store(capture_tsc, Ordering::Relaxed);
-    }
-
     let Some(mut buf) = stream.dequeue_buffer() else {
         rt_status.output_buffer_miss.fetch_add(1, Ordering::Relaxed);
         return;
@@ -110,12 +62,16 @@ pub fn playback_dsp_cycle(
 
     let datas = buf.datas_mut();
     if datas.len() < 2 {
+        // Contract violation: the bridge block is still acknowledged (the
+        // writer's skip-on-overflow protocol requires it) but never delivered.
+        let _ = bridge.read_block_stamped(last_bridge_gen, |_, _| ());
         rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
         silence_available_datas(datas);
         return;
     }
 
     // Splits the Left and Right channels for final delivery.
+    let prev_gen = *last_bridge_gen;
     let (datas_left, datas_right) = datas.split_at_mut(1);
     let data_l = &mut datas_left[0];
     let data_r = &mut datas_right[0];
@@ -134,32 +90,77 @@ pub fn playback_dsp_cycle(
     );
     let (chunk_l, chunk_r) = (data_l.as_raw().chunk, data_r.as_raw().chunk);
 
-    // Playback always writes `n_bytes` at offset 0 into the chunk after the
-    // contract is proven. The consolidated fail-closed harness rejects any
-    // malformed descriptor (null data/chunk pointer, misaligned, OOB,
-    // asymmetric or overlapping) by raising `RT_STATUS_HOST_CONTRACT_VIOLATION`
-    // and silencing both channels, before the mutable `f32` output slices
-    // are formed.
-    // SAFETY: `ptr_l`/`ptr_r`/`max_l`/`max_r`/`chunk_l`/`chunk_r` are the SPA buffer
-    // descriptors of the current callback and `src_l`/`src_r` are the live bridge
-    // output blocks; the fail-closed harness validates the whole pair before any
-    // slice is formed, so the call is sound for valid descriptors and returns `None`
-    // (silencing) otherwise.
-    let Some(n_out) = (unsafe {
-        deliver_playback_pair_fail_closed_with_limit(
-            ptr_l,
-            max_l,
-            chunk_l,
-            ptr_r,
-            max_r,
-            chunk_r,
-            src_l as *const f32,
-            src_r as *const f32,
-            n_bytes,
-            rt_status,
-            output_limiter,
-        )
-    }) else {
+    // Reads the newest bridge block. The `src_l`/`src_r` slices are valid only inside
+    // the closure (`DspBridgeReader::read_block_stamped` contract) and the copy happens
+    // before it returns. Single-reader safety relies on playback `process()` being
+    // non-reentrant on `pw_data_loop`, and on teardown stopping the streams and loops
+    // before `reset_to_silence`/`prime_silence` touch the bridge.
+    let delivered = bridge.read_block_stamped(last_bridge_gen, |src_l, src_r| {
+        // SAFETY: `ptr_l`/`ptr_r`/`max_l`/`max_r`/`chunk_l`/`chunk_r` are the SPA
+        // buffer descriptors of the current callback (the dequeued buffer is
+        // alive and owned by this frame). `src_l`/`src_r` are the live bridge
+        // front-buffer slices of `n_samples` f32 each and are valid for the
+        // whole closure. The fail-closed harness validates the SPA pair before
+        // any output slice is formed and returns `None` (silencing) on malformed
+        // descriptors, so the call is sound in every case.
+        unsafe {
+            deliver_playback_pair_fail_closed_with_limit(
+                ptr_l,
+                max_l,
+                chunk_l,
+                ptr_r,
+                max_r,
+                chunk_r,
+                src_l.as_ptr(),
+                src_r.as_ptr(),
+                std::mem::size_of_val(src_l),
+                rt_status,
+                output_limiter,
+            )
+        }
+    });
+
+    let Some((_generation, capture_tsc, delivered)) = delivered else {
+        // Distinguish an acknowledged zero-frame silence generation
+        // (`DspBridgeWriter::write_silence()`, e.g. `--gate-mode silence` closed)
+        // from an absent generation: when `last_bridge_gen` advanced, capture
+        // already executed for this quantum and intentionally sent silence.
+        let reason = if *last_bridge_gen != prev_gen {
+            stream_status
+                .playback_last_capture_tsc
+                .store(0, Ordering::Relaxed);
+            SilenceReason::IntentionalSilence
+        } else {
+            // Bridge starvation or an early playback callback: the capture stream
+            // produced no new block for this quantum. The delivered generation's
+            // own capture timestamp (never the last global capture timestamp)
+            // classifies the miss: if the next capture quantum could not have
+            // started yet, the callback fired ahead of schedule (early); otherwise
+            // the gap is a real starvation (paused input, pending resampler
+            // rebuild, clock drift or capture quantum miss). Deterministic silence
+            // policy: fill 100% of the output extension with analytical silence in
+            // the buffer already dequeued above — the hardware never repeats stale
+            // audio left in the previous buffer.
+            //
+            // `pb_callback_count` is the monotonic playback-callback counter, not
+            // a quantum length: classifying the miss from it would make the derived
+            // period grow without bound (FINDING-RES-01). The active stream quantum
+            // is resolved from the RT frame counters instead, exactly like the
+            // silence window below.
+            classify_missing_bridge_block(stream_status, active_quantum_frames(rt_status))
+        };
+        deliver_silence_into(buf.datas_mut(), rt_status, stream_status, reason);
+        return;
+    };
+    // Remember the capture timestamp of the generation actually delivered so a
+    // later miss can be classified without the last global capture timestamp.
+    if capture_tsc != 0 {
+        stream_status
+            .playback_last_capture_tsc
+            .store(capture_tsc, Ordering::Relaxed);
+    }
+
+    let Some(n_out) = delivered else {
         return;
     };
 

@@ -233,7 +233,15 @@ run_phase() {
     fi
 }
 # ── Phase bodies (return 0 when the commands succeeded, 1 otherwise) ─────────
-body_catch_all() { run_cmd "$1" cargo test --locked --features testing --release --no-fail-fast; }
+body_catch_all() {
+    # The four non-ignored pw_integration tests run once in pw-resilience (below),
+    # not here, so they are not executed twice (~19 s saved).
+    run_cmd "$1" cargo test --locked --features testing --release --no-fail-fast -- \
+        --skip private_pw_starts_and_dies_cleanly \
+        --skip test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart \
+        --skip test_pipewire_reconnect_exhaustion_terminates_with_error \
+        --skip test_pipewire_fail_fast_stream_error_terminates_within_sla
+}
 body_soak() {
     local to="$1" rc=0
     if [ -f tests/soak_extended.rs ]; then
@@ -243,6 +251,8 @@ body_soak() {
     else
         pre_gap soak_extended_harness_missing
     fi
+    # `--ignored` also runs swap_soak_extended_concurrent_stress (10× soak), so it is
+    # covered here and intentionally not repeated in the heap-audit phase.
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
         --test swap_stress -- --ignored --nocapture --test-threads=1 || rc=1
     TGTS+=(tests/swap_stress.rs)
@@ -251,10 +261,10 @@ body_soak() {
 body_heap_audit() {
     local to="$1" rc=0 f name
     for f in tests/*.rs; do
-        grep -q 'feature = "heap-audit"' "$f" || continue
+        grep -qE '#!?\[cfg\((all\()?feature = "heap-audit"' "$f" || continue
         name=$(basename "$f" .rs)
         case "$name" in
-            swap_stress|oversampling_latency|oversampling_fallbacks|musical_gate_parity_test|cabinet_slot_and_bypass_test|pw_integration) ;;
+            swap_stress|oversampling_latency|oversampling_fallbacks|musical_gate_parity_test|cabinet_slot_and_bypass_test) ;;
             *) echo "ERROR: tests/$name.rs has feature = \"heap-audit\" but is not listed in body_heap_audit" >&2; return 1 ;;
         esac
     done
@@ -295,9 +305,11 @@ body_rt_jitter() {
 body_concurrency() {
     local to="$1"
     if [ ! -f tests/rt_metrics.rs ]; then NOT_RUN=1; pre_gap rt_metrics_harness_missing; return 0; fi
+    # `rt_cell_` is the RT coverage-cell family (ignored, long): without this
+    # filter `rt_cell_coupled_1x2_and_stereo_ir_finite` had no runner.
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
-        --test rt_metrics -- concurrent --ignored --nocapture --test-threads=1 || return 1
-    REQS+=("concurrency_stress|model_check|concurrent|spsc_throughput")
+        --test rt_metrics -- concurrent rt_cell_ --ignored --nocapture --test-threads=1 || return 1
+    REQS+=("concurrency_stress|model_check|concurrent|spsc_throughput|rt_cell_coupled_1x2_and_stereo_ir_finite")
 }
 body_endurance() {
     local to="$1"
@@ -308,8 +320,11 @@ body_endurance() {
 }
 body_pw_resilience() {
     local to="$1"
+    # Exactly the four non-ignored pw_integration tests (excluded from catch-all).
     run_cmd "$to" cargo test --locked --features testing --release --no-fail-fast \
-        --test pw_integration -- --nocapture --test-threads=1 || return 1
+        --test pw_integration -- --nocapture --test-threads=1 \
+        private_pw_starts_and_dies_cleanly test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart \
+        test_pipewire_reconnect_exhaustion_terminates_with_error test_pipewire_fail_fast_stream_error_terminates_within_sla || return 1
     REQS+=("daemon_bounce_reconnect|daemon_bounce_exhaustion|daemon_bounce_failfast|pw_private_daemon")
 }
 body_pw_live() {

@@ -448,9 +448,11 @@ else
     if [ ${#MODEL_FILES[@]} -eq 0 ]; then
         BOLT_CAUSE="no fixture model found"
     elif ! {
-        # 2 s of 48 kHz mono PCM16 silence: with --gate off the DSP still runs.
+        # 2 s of 48 kHz mono PCM16 1 kHz sine at -18 dBFS (peak 4096/32768, no
+        # clipping): an active signal exercises the DSP hot path, unlike silence
+        # that the gate and the silence fast paths would short-circuit.
         printf 'RIFF\x24\xee\x02\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\xbb\x00\x00\x00\x77\x01\x00\x02\x00\x10\x00data\x00\xee\x02\x00'
-        dd if=/dev/zero bs=192000 count=1 2>/dev/null
+        LC_ALL=C awk 'BEGIN { pi = 3.141592653589793; for (i = 0; i < 96000; i++) { v = int(4096 * sin(2 * pi * 1000 * i / 48000)); if (v < 0) v += 65536; printf "%c%c", v % 256, int(v / 256) } }'
     } > "$TEST_WAV" || [ "$(stat -c%s "$TEST_WAV")" -ne 192044 ]; then
         BOLT_CAUSE="cannot generate the profiling signal"
     fi

@@ -1992,7 +1992,10 @@ fn rt_cell_coupled_1x2_and_stereo_ir_finite() {
     let mut l_energy = 0.0_f64;
     let mut r_energy = 0.0_f64;
     let mut diff_energy = 0.0_f64;
-    for block in 0..8 {
+    // `cabsim_pair()` uses `PARTITION = 512` (`8 * BLOCK`), and `CabSimAdapter`
+    // primes its output queue with one partition of silence for constant latency.
+    // Run 16 blocks so the post-latency signal emerges cleanly.
+    for block in 0..16 {
         let mut in_l = [0.0_f32; BLOCK];
         let mut in_r = [0.0_f32; BLOCK];
         for i in 0..BLOCK {

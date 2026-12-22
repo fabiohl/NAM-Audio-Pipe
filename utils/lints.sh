@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # lints.sh — formatação, análise estática e conformidade textual. Classe A.
 # Uso: utils/lints.sh [-h|--help]
-# Orçamento: 135  # Margem segura para matriz de lints, políticas #[allow]/#[expect] e packaging
+# Orçamento: 150  # +15: fase cross_target_check (x86_64↔aarch64) e rt_alloc_scan; margem para matriz de lints, políticas #[allow]/#[expect] e packaging
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -30,6 +30,28 @@ phase_clippy() {
   cargo clippy --locked --all-targets --no-default-features -- -D warnings
 }
 run_step clippy phase_clippy
+
+# Cross-checks the target-specific cfg branches of the Linux pair (x86_64 reference,
+# aarch64 runner). pipewire-sys/libspa-sys bindgen needs the target's C sysroot
+# (`bits/wordsize.h` under the multiarch include dir): when it is absent the check is a
+# declared GAP, never a silent pass. PKG_CONFIG_ALLOW_CROSS lets pkg-config resolve host
+# metadata for the `--lib` check (no link step).
+PHASE_NAME=cross_target_check
+HOST_ARCH="$(rustc -vV | sed -n 's/^host: //p')"
+case "$HOST_ARCH" in
+  x86_64-unknown-linux-gnu) CROSS_ARCH=aarch64-unknown-linux-gnu; CROSS_MULTIARCH=aarch64-linux-gnu ;;
+  aarch64-unknown-linux-gnu) CROSS_ARCH=x86_64-unknown-linux-gnu; CROSS_MULTIARCH=x86_64-linux-gnu ;;
+  *) CROSS_ARCH=""; CROSS_MULTIARCH="" ;;
+esac
+if [ -z "$CROSS_ARCH" ]; then
+  gap "cross_target_check:unsupported-host-$HOST_ARCH"
+elif ! rustup target list --installed | grep -qx "$CROSS_ARCH"; then
+  gap "cross_target_check:target-$CROSS_ARCH-not-installed"
+elif [ ! -f "/usr/include/$CROSS_MULTIARCH/bits/wordsize.h" ]; then
+  gap "cross_target_check:sysroot-$CROSS_MULTIARCH-absent"
+else
+  run_step cross_target_check env PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --locked --lib --target "$CROSS_ARCH" -- -D warnings
+fi
 phase_doc() { RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features; }
 run_step doc phase_doc
 
@@ -98,6 +120,10 @@ phase_policies() {
   fi
 }
 run_step policies phase_policies
+
+# Static RT-path allocation scan (source level). The binary-level half is the
+# disassembly gate in build-release.sh (codegen-profile.json).
+run_step rt_alloc_scan utils/verify_no_rt_alloc.sh
 
 # Product metadata is validated by the official AppStream/desktop tools; the
 # crate/product tests additionally enforce well-formedness and version sync.

@@ -106,7 +106,13 @@ where
 
     match std::panic::catch_unwind(body) {
         Ok(()) => true,
-        Err(_) => {
+        Err(payload) => {
+            // Terminal panic: the payload is deliberately leaked instead of
+            // dropped. Dropping a `Box<dyn Any + Send>` calls `free()` from
+            // inside the SCHED_FIFO callback; one leaked payload per fatal
+            // panic (the latch checked on entry guarantees at most one) is the RT-safe
+            // trade-off and keeps `free@GLIBC`/`free@plt` out of the hot path.
+            core::mem::forget(payload);
             rt_status.set_flag(RT_STATUS_PANIC_CAPTURED);
             false
         }

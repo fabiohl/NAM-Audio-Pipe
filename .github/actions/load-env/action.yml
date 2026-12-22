@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
+
+name: Load environment variables
+description: Export variables.env into GITHUB_ENV and require the pinned engine commit.
+
+runs:
+  using: composite
+  steps:
+    - name: Load variables.env
+      shell: bash
+      run: |
+        set -euo pipefail
+        while IFS='=' read -r key val; do
+          [[ "$key" =~ ^[[:space:]]*# ]] && continue
+          [ -z "$key" ] && continue
+          val=$(echo "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')
+          echo "$key=$val" >> "$GITHUB_ENV"
+        done < variables.env
+        . ./variables.env
+        [ -n "${ENGINE_COMMIT:-}" ] || { echo "ERROR: ENGINE_COMMIT missing in variables.env" >&2; exit 1; }

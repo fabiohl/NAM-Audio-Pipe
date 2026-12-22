@@ -47,8 +47,9 @@ PHASE_NAME=preflight; CUR_LOG="$LOG_DIR/miri-audit-preflight.log"; phase preflig
 CARGO_BUILD_WARNINGS=allow cargo +nightly miri setup >"$CUR_LOG" 2>&1
 emit "PHASE: preflight PASS log=$CUR_LOG"
 
-# -Zmiri-disable-isolation: allow host clock / pseudo-sleeps.
-export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
+# -Zmiri-disable-isolation: allow host clock / pseudo-sleeps. -Zmiri-strict-provenance: every
+# dereferenced pointer must derive from its allocation (the RT callback round-trips are pointer-exact).
+export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation -Zmiri-strict-provenance}"
 
 PHASE_NAME=pool; CUR_LOG="$LOG_DIR/miri-audit-pool.log"; phase pool
 cargo +nightly miri test --lib recording::pool::pool_test 2>&1 | tee "$CUR_LOG"

@@ -255,6 +255,7 @@ pub(super) fn classify_missing_bridge_block_at(
     }
 }
 
+/// Dequeues the output buffer and delivers analytical silence into it.
 #[inline(always)]
 pub(super) fn deliver_silence_block(
     stream: &pw::stream::Stream,
@@ -270,7 +271,19 @@ pub(super) fn deliver_silence_block(
         }
     };
 
-    let datas = buf.datas_mut();
+    deliver_silence_into(buf.datas_mut(), rt_status, stream_status, reason);
+}
+
+/// Delivers analytical silence into an already-dequeued output buffer's SPA
+/// descriptors. Never dequeues: the caller owns the buffer and recycles it by
+/// dropping it.
+#[inline(always)]
+pub(super) fn deliver_silence_into(
+    datas: &mut [pw::spa::buffer::Data],
+    rt_status: &RtStatusFlags,
+    stream_status: &StreamStatusFlags,
+    reason: SilenceReason,
+) {
     if datas.len() < 2 {
         rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
         silence_available_datas(datas);

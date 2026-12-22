@@ -3,9 +3,9 @@
   "targets": [
     {
       "id": "capture_dsp_pipeline",
-      "pattern": "setup_capture_stream::\\{closure#2\\}::\\{closure#0\\}(>|\\.|.*call_once)?$|capture_dsp_pipeline_streaming|capture_dsp_pipeline$",
+      "pattern": "setup_capture_stream::\\{closure#2\\}::\\{closure#0\\}(>|\\.|.*call_once)?$|capture_dsp_pipeline_streaming|capture_dsp_pipeline$|process::process_dsp_buffer$",
       "required": true,
-      "expected_methods": ["closure#0", "call_once", "capture_dsp_pipeline"],
+      "expected_methods": ["closure#0", "call_once", "capture_dsp_pipeline", "process_dsp_buffer"],
       "gates": { "zmm": 0, "libm": 0, "alloc": 0, "spills_lt": 1950 }
     },
     {
@@ -13,20 +13,14 @@
       "pattern": "^(<)?nam_audio_pipe::standalone::pw_host::playback::setup_playback_stream::\\{closure#2\\}(>)?$|playback_dsp_cycle$",
       "required": true,
       "expected_methods": ["closure#2", "playback_dsp_cycle"],
-      "gates": { "zmm": 0, "libm": 0, "alloc": 0 },
-      "exceptions": {
-        "alloc": ["free@GLIBC", "free@plt"]
-      }
+      "gates": { "zmm": 0, "libm": 0, "alloc": 0 }
     },
     {
       "id": "process_dsp_buffer",
       "pattern": "^(<)?nam_audio_pipe::standalone::pw_host::capture::setup::stream::setup_capture_stream::\\{closure#2\\}(>)?$|process_dsp_buffer$",
       "required": true,
       "expected_methods": ["closure#2", "process_dsp_buffer"],
-      "gates": { "zmm": 0, "libm": 0, "alloc": 0 },
-      "exceptions": {
-        "alloc": ["free@GLIBC", "free@plt"]
-      }
+      "gates": { "zmm": 0, "libm": 0, "alloc": 0 }
     },
     {
       "id": "process_block_internal",

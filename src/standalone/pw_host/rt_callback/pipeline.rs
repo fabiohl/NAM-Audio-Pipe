@@ -9,7 +9,10 @@ use neural_amp_modeler_rs::common::spsc::{
 use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
 use neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker;
 use neural_amp_modeler_rs::dsp::gate::DynamicHysteresis;
-use neural_amp_modeler_rs::dsp::pipeline::{DspPipelineContext, StreamingDspBuffers};
+use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
+use neural_amp_modeler_rs::dsp::pipeline::{
+    DspBridgeWriter, DspPipelineContext, StreamingDspBuffers,
+};
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 use neural_amp_modeler_rs::dsp::smoother::ParamSmoother;
 
@@ -24,6 +27,53 @@ pub(crate) struct PipelineResult {
     /// tail to drain. The recording path turns this into a zero-frame marker so
     /// the capture duration stays continuous; transport loss never sets it.
     pub silence_frames: usize,
+}
+
+/// Applies the output and calibration gains (their per-sample product) to the
+/// post-cabinet block.
+///
+/// Settled smoothers take a block-constant fast path: the gain is the product of
+/// the two targets (bit-identical to the per-sample `tick()` product, which snaps
+/// to target once settled), skipped entirely at unity and multiplied directly
+/// otherwise. Only a ramping block walks the smoothers per sample. Mono output
+/// never touches the right channel.
+#[inline]
+fn apply_output_gain_smoothers(
+    out_l: &mut [f32],
+    out_r: &mut [f32],
+    n: usize,
+    out_mono: bool,
+    smoother_output_gain: &mut ParamSmoother,
+    smoother_cal_out: &mut ParamSmoother,
+) {
+    if smoother_output_gain.is_settled() && smoother_cal_out.is_settled() {
+        let gain = smoother_output_gain.target_value() * smoother_cal_out.target_value();
+        smoother_output_gain.snap_to_target();
+        smoother_cal_out.snap_to_target();
+        if gain != 1.0 {
+            for l in out_l[..n].iter_mut() {
+                *l *= gain;
+            }
+            if !out_mono {
+                for r in out_r[..n].iter_mut() {
+                    *r *= gain;
+                }
+            }
+        }
+        return;
+    }
+
+    if out_mono {
+        for l in out_l[..n].iter_mut() {
+            *l *= smoother_output_gain.tick() * smoother_cal_out.tick();
+        }
+    } else {
+        for (l, r) in out_l[..n].iter_mut().zip(out_r[..n].iter_mut()) {
+            let gain = smoother_output_gain.tick() * smoother_cal_out.tick();
+            *l *= gain;
+            *r *= gain;
+        }
+    }
 }
 
 /// Shared post-cabinet chain: DC blocker → per-sample output/calibration
@@ -61,11 +111,14 @@ fn apply_post_cabinet_stage(
         dc_blocker.process_stereo(&mut out_l[..n], &mut out_r[..n]);
     }
 
-    for (l, r) in out_l[..n].iter_mut().zip(out_r[..n].iter_mut()) {
-        let gain = smoother_output_gain.tick() * smoother_cal_out.tick();
-        *l *= gain;
-        *r *= gain;
-    }
+    apply_output_gain_smoothers(
+        out_l,
+        out_r,
+        n,
+        out_mono,
+        smoother_output_gain,
+        smoother_cal_out,
+    );
 
     // The per-frame smoothed gains above are the only gain applied here; the
     // output stage must not multiply by the target product a second time.
@@ -80,6 +133,157 @@ fn apply_post_cabinet_stage(
         adaptive,
         current_host_rate,
     );
+}
+
+/// EcoSilence closed-gate path of [`run_capture_dsp_pipeline`]: resets the
+/// streaming resampler, rings out any active cabinet tail (WAV IR or neural
+/// `.nam`/`.namb`) through the shared post-cabinet chain, or publishes silence
+/// while reporting the suppressed frame count for recording continuity.
+///
+/// Kept out of line so the open-path pipeline body stays compact in L1I and
+/// does not share register pressure with cabinet tail-drain state.
+#[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Out-of-line EcoSilence closed-gate handler mirrors the pipeline's pre-borrowed RT handles"
+)]
+fn run_closed_eco_gate(
+    n: usize,
+    drain_mono: bool,
+    tail_out_mono: bool,
+    cab_wav_ir_stereo: bool,
+    mut wav_pair: Option<&mut neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair>,
+    cab: &mut PipeCabRuntime<'_>,
+    ctx: &mut DspPipelineContext<'_>,
+    stream_resample: &mut StreamingResampleBuffer,
+    bufs: &mut StreamingDspBuffers<'_>,
+    current_host_rate: u32,
+    smoother_output_gain: &mut ParamSmoother,
+    smoother_cal_out: &mut ParamSmoother,
+    dc_blocker: &mut DcBlocker,
+    capture_tsc: u64,
+) -> PipelineResult {
+    use neural_amp_modeler_rs::dsp::pipeline::write_bridge_stamped;
+
+    stream_resample.reset();
+    bufs.os_in_l[..n].fill(0.0);
+    cab.dry_delay
+        .process_zeros(bufs.os_in_l, bufs.os_model_l, n, drain_mono);
+    // Ring out the active cabinet (WAV IR or neural .nam/.namb) while its tail
+    // budget remains; the two sources are mutually exclusive.
+    let tail_active = !cab.target_bypass && !cab.bypass_state.was_steady_bypassed();
+    let drained_wav = if tail_active
+        && let Some(ref mut pair) = wav_pair
+        && pair.remaining_tail_samples() > 0
+    {
+        bufs.resamp_out_l[..n].fill(0.0);
+        bufs.resamp_out_r[..n].fill(0.0);
+        pair.drain_tail_stereo(
+            &mut bufs.resamp_out_l[..n],
+            &mut bufs.resamp_out_r[..n],
+            Some(ctx.rt_status),
+        );
+        if drain_mono && !cab_wav_ir_stereo {
+            bufs.resamp_out_r[..n].copy_from_slice(&bufs.resamp_out_l[..n]);
+        }
+        true
+    } else {
+        false
+    };
+    let drained_nam = if !drained_wav
+        && tail_active
+        && let Some(nam) = cab.nam_slot.as_deref_mut()
+        && nam.remaining_tail_samples() > 0
+    {
+        let drained = nam.drain_tail(
+            bufs.resamp_out_l,
+            bufs.resamp_out_r,
+            n,
+            drain_mono,
+            bufs.os_model_l,
+            bufs.os_model_r,
+        );
+        drained > 0
+    } else {
+        false
+    };
+
+    if drained_wav || drained_nam {
+        if !*cab.tail_draining {
+            cab.tail_hysteresis.reset();
+            *cab.tail_draining = true;
+        }
+        // The drained tail is audio and must traverse the same
+        // post-cabinet chain as the open path: DC blocker, per-sample
+        // output/calibration smoothing, then the output stage. This
+        // keeps gain ramps and the DC free response continuous and
+        // avoids applying the target multiplier on top of the ramp.
+        apply_post_cabinet_stage(
+            bufs.resamp_out_l,
+            bufs.resamp_out_r,
+            n,
+            tail_out_mono,
+            dc_blocker,
+            smoother_output_gain,
+            smoother_cal_out,
+            cab.tail_hysteresis,
+            ctx.rt_status,
+            ctx.adaptive,
+            current_host_rate,
+        );
+        write_bridge_stamped(
+            bufs.resamp_out_l,
+            bufs.resamp_out_r,
+            n,
+            ctx.bridge_writer.as_ref(),
+            tail_out_mono,
+            capture_tsc,
+        );
+        return PipelineResult {
+            n_pw: n,
+            silence_frames: 0,
+        };
+    }
+    *cab.tail_draining = false;
+    if let Some(ref writer) = ctx.bridge_writer {
+        writer.write_silence();
+    }
+    // Intentional gate suppression: report the processed frame count so
+    // recording can preserve temporal continuity with zero frames.
+    PipelineResult {
+        n_pw: 0,
+        silence_frames: n,
+    }
+}
+
+/// Fault path of [`run_capture_dsp_pipeline`]: the sample count disagrees with the
+/// DSP scratch capacity. Raises the host-contract latch, neutralizes the output
+/// scratch per the gate mode and publishes silence. Kept out of line and cold so
+/// the steady-state pipeline body stays compact in the instruction cache.
+#[cold]
+#[inline(never)]
+fn capture_contract_violation(
+    rt_status: &RtStatusFlags,
+    bridge_writer: Option<&DspBridgeWriter>,
+    gate_mode: NoiseGateMode,
+    resamp_out_l: &mut [f32],
+    resamp_out_r: &mut [f32],
+    n: usize,
+    tail_draining: &mut bool,
+) {
+    rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
+    if gate_mode == NoiseGateMode::ModernMusical {
+        rt_status.clear_flag(RT_STATUS_IS_SILENT);
+    } else {
+        let safe_l = resamp_out_l.len().min(n);
+        resamp_out_l[..safe_l].fill(0.0);
+        let safe_r = resamp_out_r.len().min(n);
+        resamp_out_r[..safe_r].fill(0.0);
+    }
+    *tail_draining = false;
+    if let Some(writer) = bridge_writer {
+        writer.write_silence();
+    }
 }
 
 /// Executes the active capture DSP pipeline with the engine's unified noise gate
@@ -97,7 +301,7 @@ pub(crate) fn run_capture_dsp_pipeline(
     n_samples: usize,
     mut ctx: DspPipelineContext<'_>,
     stream_resample: &mut StreamingResampleBuffer,
-    bufs: StreamingDspBuffers<'_>,
+    mut bufs: StreamingDspBuffers<'_>,
     current_host_rate: u32,
     _user_input_gain_mult: f32,
     smoother_input_gain: &mut neural_amp_modeler_rs::dsp::smoother::ParamSmoother,
@@ -111,7 +315,6 @@ pub(crate) fn run_capture_dsp_pipeline(
 ) -> PipelineResult {
     use neural_amp_modeler_rs::dsp::gate::GateState;
     use neural_amp_modeler_rs::dsp::gate_flags::report_gate_flags;
-    use neural_amp_modeler_rs::dsp::noise_gate::NoiseGateMode;
     use neural_amp_modeler_rs::dsp::pipeline::{
         MAX_RESAMP_BUF, apply_input_stage, apply_input_stage_mono, run_inference_streaming,
         write_bridge_stamped,
@@ -122,19 +325,15 @@ pub(crate) fn run_capture_dsp_pipeline(
         .min(samples_r.len())
         .min(MAX_RESAMP_BUF);
     if n != n_samples || bufs.resamp_out_l.len() < n || bufs.resamp_out_r.len() < n {
-        ctx.rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
-        if gate.mode() == NoiseGateMode::ModernMusical {
-            ctx.rt_status.clear_flag(RT_STATUS_IS_SILENT);
-        } else {
-            let safe_l = bufs.resamp_out_l.len().min(n);
-            bufs.resamp_out_l[..safe_l].fill(0.0);
-            let safe_r = bufs.resamp_out_r.len().min(n);
-            bufs.resamp_out_r[..safe_r].fill(0.0);
-        }
-        *cab.tail_draining = false;
-        if let Some(ref writer) = ctx.bridge_writer {
-            writer.write_silence();
-        }
+        capture_contract_violation(
+            ctx.rt_status,
+            ctx.bridge_writer.as_ref(),
+            gate.mode(),
+            bufs.resamp_out_l,
+            bufs.resamp_out_r,
+            n,
+            cab.tail_draining,
+        );
         return PipelineResult::default();
     }
     if n == 0 {
@@ -150,24 +349,16 @@ pub(crate) fn run_capture_dsp_pipeline(
 
     // Smoothed input trim first, so the gate detector sees the exact
     // post-trim / pre-calibration signal (the threshold is defined there).
-    for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter_mut()) {
-        let gain = smoother_input_gain.tick();
-        *l *= gain;
-        *r *= gain;
-    }
+    smoother_input_gain.apply_block_stereo(&mut samples_l[..n], &mut samples_r[..n]);
     // Detector: post user input gain, pre model input calibration (`cal_in`).
     gate.process_trigger(samples_l, samples_r, n, false, 1.0);
     // Model input calibration is applied after detection, also per sample, so
     // model swaps never click and calibration cannot move the gate threshold.
-    for (l, r) in samples_l[..n].iter_mut().zip(samples_r[..n].iter_mut()) {
-        let gain = smoother_cal_in.tick();
-        *l *= gain;
-        *r *= gain;
-    }
+    smoother_cal_in.apply_block_stereo(&mut samples_l[..n], &mut samples_r[..n]);
     ctx.input_gain_mult = 1.0;
 
     // Take `conv_pair` upfront so `ctx` can be borrowed freely by Stages 1-2.
-    let mut wav_pair = ctx.conv_pair.take();
+    let wav_pair = ctx.conv_pair.take();
 
     // Determine amp model external topology upfront for standalone routing:
     // - 1 -> 1 preserves dual-mono L/R (or mono mirror when L == R / !dual-mono).
@@ -215,95 +406,22 @@ pub(crate) fn run_capture_dsp_pipeline(
             }
             let drain_mono = *ctx.process_mono && amp_out_ch <= 1;
             let tail_out_mono = drain_mono && !cab_output_is_stereo;
-            stream_resample.reset();
-            bufs.os_in_l[..n].fill(0.0);
-            cab.dry_delay
-                .process_zeros(bufs.os_in_l, bufs.os_model_l, n, drain_mono);
-            // Ring out the active cabinet (WAV IR or neural .nam/.namb) while its tail
-            // budget remains; the two sources are mutually exclusive.
-            let tail_active = !cab.target_bypass && !cab.bypass_state.was_steady_bypassed();
-            let drained_wav = if tail_active
-                && let Some(ref mut pair) = wav_pair
-                && pair.remaining_tail_samples() > 0
-            {
-                bufs.resamp_out_l[..n].fill(0.0);
-                bufs.resamp_out_r[..n].fill(0.0);
-                pair.drain_tail_stereo(
-                    &mut bufs.resamp_out_l[..n],
-                    &mut bufs.resamp_out_r[..n],
-                    Some(ctx.rt_status),
-                );
-                if drain_mono && !cab_wav_ir_stereo {
-                    bufs.resamp_out_r[..n].copy_from_slice(&bufs.resamp_out_l[..n]);
-                }
-                true
-            } else {
-                false
-            };
-            let drained_nam = if !drained_wav
-                && tail_active
-                && let Some(nam) = cab.nam_slot.as_deref_mut()
-                && nam.remaining_tail_samples() > 0
-            {
-                let drained = nam.drain_tail(
-                    bufs.resamp_out_l,
-                    bufs.resamp_out_r,
-                    n,
-                    drain_mono,
-                    bufs.os_model_l,
-                    bufs.os_model_r,
-                );
-                drained > 0
-            } else {
-                false
-            };
-
-            if drained_wav || drained_nam {
-                if !*cab.tail_draining {
-                    cab.tail_hysteresis.reset();
-                    *cab.tail_draining = true;
-                }
-                // The drained tail is audio and must traverse the same
-                // post-cabinet chain as the open path: DC blocker, per-sample
-                // output/calibration smoothing, then the output stage. This
-                // keeps gain ramps and the DC free response continuous and
-                // avoids applying the target multiplier on top of the ramp.
-                apply_post_cabinet_stage(
-                    bufs.resamp_out_l,
-                    bufs.resamp_out_r,
-                    n,
-                    tail_out_mono,
-                    dc_blocker,
-                    smoother_output_gain,
-                    smoother_cal_out,
-                    cab.tail_hysteresis,
-                    ctx.rt_status,
-                    ctx.adaptive,
-                    current_host_rate,
-                );
-                write_bridge_stamped(
-                    bufs.resamp_out_l,
-                    bufs.resamp_out_r,
-                    n,
-                    ctx.bridge_writer.as_ref(),
-                    tail_out_mono,
-                    capture_tsc,
-                );
-                return PipelineResult {
-                    n_pw: n,
-                    silence_frames: 0,
-                };
-            }
-            *cab.tail_draining = false;
-            if let Some(ref writer) = ctx.bridge_writer {
-                writer.write_silence();
-            }
-            // Intentional gate suppression: report the processed frame count so
-            // recording can preserve temporal continuity with zero frames.
-            return PipelineResult {
-                n_pw: 0,
-                silence_frames: n,
-            };
+            return run_closed_eco_gate(
+                n,
+                drain_mono,
+                tail_out_mono,
+                cab_wav_ir_stereo,
+                wav_pair,
+                &mut cab,
+                &mut ctx,
+                stream_resample,
+                &mut bufs,
+                current_host_rate,
+                smoother_output_gain,
+                smoother_cal_out,
+                dc_blocker,
+                capture_tsc,
+            );
         }
     }
     *cab.tail_draining = false;
