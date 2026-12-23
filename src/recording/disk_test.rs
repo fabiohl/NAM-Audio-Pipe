@@ -1300,7 +1300,7 @@ async fn recording_grace_window_keeps_slow_finalize_cooperative_and_wav_intact()
 }
 
 // ---------------------------------------------------------------------------
-// S6 — continuous capture (intentional silence) and disk resilience
+// Continuous capture (intentional silence) and disk resilience
 // ---------------------------------------------------------------------------
 
 /// Test sink that records when the periodic free-space probe runs relative to
@@ -1365,7 +1365,7 @@ impl WavSink for SpaceProbeSink {
     }
 }
 
-/// Acceptance (T6.2): the `Silence` gate suppression is recorded as exactly
+/// Acceptance: the `Silence` gate suppression is recorded as exactly
 /// the suppressed frame count of zeros, preserving the WAV duration without
 /// the RT thread ever copying zeros.
 #[tokio::test(flavor = "current_thread")]
@@ -1505,7 +1505,7 @@ async fn deferred_silence_rate_change_keeps_wav_durations_coherent() {
 }
 
 /// Test sink whose writers fail the first data write (after the header):
-/// drives the post-error `in_flight.release()` guarantee (T6.3).
+/// drives the post-error `in_flight.release()` guarantee.
 struct FailingWriteSink;
 
 impl WavSink for FailingWriteSink {
@@ -1521,7 +1521,7 @@ impl WavSink for FailingWriteSink {
     }
 }
 
-/// Acceptance (T6.3): a write error must not leak the in-flight pool slot —
+/// Acceptance: a write error must not leak the in-flight pool slot —
 /// the RAII lease releases it before the error propagates.
 #[tokio::test(flavor = "current_thread")]
 async fn write_error_releases_in_flight_pool_slot() {
@@ -1554,7 +1554,7 @@ async fn write_error_releases_in_flight_pool_slot() {
         .await;
 }
 
-/// Acceptance (T6.3): a filling disk is probed periodically even while the
+/// Acceptance: a filling disk is probed periodically even while the
 /// work ring stays continuously busy (the old code only checked on the idle
 /// path).
 #[tokio::test(flavor = "current_thread")]

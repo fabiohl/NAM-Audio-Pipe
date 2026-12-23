@@ -382,7 +382,7 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
         return;
     }
     // The effective factor is resolved *before* the half-band engines are
-    // built (Tarefa 6.1): a coupled topology (D1), a `Linear` model or an OOM
+    // built: a coupled topology (D1), a `Linear` model or an OOM
     // (D4) degrades the factor to `Off`, so the engines carry no rate-shift
     // and the declared oversampling latency is `0 spl`.
     let effective = resolve_effective_factor(requested, generation, model_data, has_model_r);

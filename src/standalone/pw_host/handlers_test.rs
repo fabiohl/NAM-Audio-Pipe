@@ -1616,7 +1616,7 @@ fn slimmable_slice_failure_does_not_retry_every_control_loop_tick() {
 }
 
 /// Loads the WaveNet fixture and returns the parsed root model data retained
-/// by the loader (the Tarefa 4.1 control-thread copy).
+/// by the loader (the control-thread copy).
 fn load_retained_model_data()
 -> std::sync::Arc<neural_amp_modeler_rs::loader::nam_json::NamModelData> {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

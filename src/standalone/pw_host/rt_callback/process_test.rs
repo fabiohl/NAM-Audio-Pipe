@@ -455,7 +455,7 @@ fn recording_audio_full_channel_counted_as_overrun() {
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 }
 
-/// Acceptance (T6.2): gate suppression is registered as intentional silence
+/// Acceptance: gate suppression is registered as intentional silence
 /// (a marker with the exact frame count) and never counted as overrun; a real
 /// pool overrun, conversely, is counted and never padded with silence.
 #[test]
@@ -601,7 +601,7 @@ fn recording_silence_during_unconfirmed_metadata_is_preserved_in_order() {
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 }
 
-/// Acceptance (T6.2): the silence-marker RT path performs zero heap
+/// Acceptance: the silence-marker RT path performs zero heap
 /// allocations — the pool descriptor is built on the stack and the frame count
 /// is accumulated in sender state (run under `--features "testing heap-audit"`).
 #[cfg(feature = "heap-audit")]

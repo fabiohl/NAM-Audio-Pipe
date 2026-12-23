@@ -27,8 +27,10 @@
 //!
 //! # RT Safety & Allocations
 //!
-//! Formatting uses POSIX `vsnprintf` into a fixed 1024-byte stack buffer, ensuring
-//! zero heap allocations during log formatting.
+//! Non-RT formatting uses POSIX `vsnprintf` into a fixed 1024-byte stack buffer,
+//! ensuring zero heap allocations during log formatting. On a marked RT thread the
+//! formatter is bypassed entirely: the raw format literal is queued to the off-RT
+//! ring (`rt_log_ring`) with variadic arguments intentionally dropped.
 
 mod install;
 mod render;

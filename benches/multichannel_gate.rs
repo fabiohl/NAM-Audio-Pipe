@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
-//! Criterion suite for the standalone multichannel paths introduced by `T4.2`.
+//! Criterion suite for the standalone multichannel paths.
 //!
 //! The canonical `rt_gate` contract certifies the `1→1` hot paths. This
 //! supplementary suite measures the new `1→2` amp policy (`L + R` input,

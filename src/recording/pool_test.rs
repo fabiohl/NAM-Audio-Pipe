@@ -519,7 +519,7 @@ fn pool_work_ring_with_barrier_backpressure() {
     assert_eq!(prod_max.leaked_slots(), 0);
 }
 
-/// S6 regression: silence markers may only consume the work-ring headroom
+/// Regression: silence markers may only consume the work-ring headroom
 /// reserved for them. Even with the full marker reserve, all barriers and every
 /// pool slot in flight, audio `publish` stays infallible and no slot leaks.
 #[test]

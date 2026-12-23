@@ -124,7 +124,7 @@ pub struct CliArgs {
     /// (defaults to [`GateConfig::default_on`] = open at `-70.0 dB`).
     pub gate: GateConfig,
     /// Noise gate topology from `--gate-mode <silence|musical|legacy>`
-    /// (defaults to [`GateMode::Silence`]).
+    /// (defaults to [`GateMode::Musical`]).
     pub gate_mode: GateMode,
     /// Terminal color policy from `--color` (defaults to [`ColorFlag::Auto`]).
     pub color: ColorFlag,

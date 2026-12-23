@@ -23,10 +23,10 @@ For the complete system topology and threading architecture, consult the main [N
 
 PipeWire multimedia graphs schedule nodes and compute latency compensation through the SPA POD interface (`SPA_PARAM_Latency` and `SPA_PARAM_ProcessLatency`).
 
-The calculation in PipeWire (`src/pipewire/stream.c`, function `pw_stream_get_time_n`) evaluates delay as follows:
+The calculation in upstream PipeWire (`src/pipewire/stream.c`, function `pw_stream_get_time_n`; upstream source is external to this repository and exact line numbers vary by release) evaluates delay as follows:
 
 ```c
-/* PipeWire upstream stream timing calculation */
+/* Upstream PipeWire src/pipewire/stream.c, pw_stream_get_time_n */
 time->delay += (latency.min_rate + latency.max_rate) / 2;
 time->delay += ((latency.min_ns + latency.max_ns) / 2) * (int64_t)time->rate.denom
              / ((int64_t)SPA_NSEC_PER_SEC * time->rate.num);

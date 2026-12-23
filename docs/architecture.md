@@ -147,7 +147,7 @@ The audio processing callback executes under strict real-time determinism:
 2. **Zero Mutex Locks**: Inter-thread coordination uses wait-free SPSC channels (`rtrb`) and atomic memory primitives.
 3. **Zero Blocking I/O**: Filesystem access, standard output printing, and direct logging macros (`log::*`) are prohibited in the audio callback. Intercepted PipeWire logs from the marked data thread are queued unformatted (raw format literal, variadic arguments dropped and flagged `[rt-unformatted]`) into a pre-allocated SPSC ring; the drainer thread formats and replays them off-RT.
 4. **Panic Containment**: Callback bodies are wrapped in `catch_unwind(AssertUnwindSafe)`. Unhandled panics latch the fatal atomic flag `RT_STATUS_PANIC_CAPTURED` (bit 31) and mute output, allowing the main control loop to initiate a graceful shutdown and flush pending WAV files instead of aborting the process. The panic hook is wrapped so that a panic on the marked RT thread only copies the payload into a pre-allocated slot; the diagnostic bundle and crash-file write run on the control thread after the latch is observed.
-5. **Playback Thread Observability**: The playback callback checks the RT thread-local mark every quantum and increments `playback_thread_divergence` when it runs elsewhere (multiple PipeWire data loops). The count is reported off-RT; the playback thread is deliberately not promoted, preserving the single-producer log-ring invariant.
+5. **Playback Thread Observability**: When the playback callback runs on a thread other than the capture RT thread, it claims the exclusive playback RT role (`rt_mark_playback_thread`; at most one live thread holds it) and receives its own log seat, ring and drainer. A thread refused the role stays unmarked and synchronous; divergence is reported off-RT through `playback_thread_divergence`.
 
 ---
 
@@ -206,9 +206,9 @@ Failures are categorized into distinct exit codes ([`src/standalone/exit.rs`](..
 |:---------:|:---------------- |:--------------------- |:-------------------------------------------------------------------------- |:--------------------------------------------------- |
 | **0**     | Clean Success    | —                     | Normal process termination via signal or `--help`/`--diagnose`.            | None (operation completed successfully).            |
 | **1**     | Generic / Forced | `EXIT_GENERIC`        | Uncategorized failure or hard signal escalation after timeout.             | Inspect application error logs.                     |
-| **2**     | Argument Error   | `ExitKind::Usage`     | Malformed CLI flags, invalid buffer size, or missing files.                | Run with `-h` or `--help` to review syntax.         |
-| **3**     | Model Load Error | `ExitKind::Model`     | Corrupt, missing, or unsupported `.nam`/`.namb` file format.               | Verify model file path and architecture support.    |
-| **4**     | Cabinet IR Error | `ExitKind::CabIr`     | Unreadable or malformed cabinet impulse response `.wav` file.              | Check IR file format or pass `--cab-optional`.      |
+| **2**     | Argument Error   | `ExitKind::Usage`     | Malformed CLI flags, invalid buffer size/partition, or missing/unreadable input paths. | Run with `-h` or `--help` to review syntax.         |
+| **3**     | Model Load Error | `ExitKind::Model`     | Load/validation failure for a readable `.nam`/`.namb` (corrupt, unsupported architecture, invalid topology) or strict calibration metadata failure. | Verify model file contents and architecture support. |
+| **4**     | Cabinet IR Error | `ExitKind::CabIr`     | Malformed/unsupported cabinet asset (`.wav` IR or `.nam`/`.namb` cab) or rejected geometry; missing/unreadable path is usage error 2 unless `--cab-optional`. | Check asset format/geometry or pass `--cab-optional`. |
 | **5**     | Backend Error    | `ExitKind::Backend`   | Unreachable PipeWire daemon or stream negotiation failure.                 | Verify PipeWire daemon status (`systemctl --user`). |
 | **6**     | Recording Error  | `ExitKind::Recording` | Unwritable directory, `io_uring` failure, or overruns (`SuccessWithLoss`). | Check disk permissions and space availability.      |
 
@@ -262,7 +262,7 @@ NAM-Audio-Pipe is engineered natively for the Linux multimedia ecosystem, with e
 #### Architectural Provisions for Linux on ARM
 
 1. **Target-Scoped Compiler Flags**: In [`.cargo/config.toml`](../.cargo/config.toml), architecture-specific flags (such as `-Ctarget-cpu=x86-64-v3`) are strictly gated under `[target.'cfg(target_arch = "x86_64")']`. Linker hardening flags (`-Wl,-z,now`, `-Wl,--gc-sections`, `-Wl,--as-needed`) apply uniformly to all Linux targets, preventing undefined CPU flags during ARM compilation.
-2. **C-ABI Variadic Log Interception (AAPCS64)**: PipeWire's SPA logging functions use C variadics. Under AAPCS64 (`aarch64`), `va_list` arguments are passed by value, whereas SysV (`x86_64`) passes them via register-save area pointers. Pure-Rust logging in [`src/standalone/pw_host/log_redirect.rs`](../src/standalone/pw_host/log_redirect.rs) conditionally binds `SpaVaList` to `pipewire::spa::sys::va_list` on `aarch64` and handles direct `vsnprintf` formatting without external C bridges. On the marked RT thread the formatter is bypassed entirely: the raw literal is copied with a bounded loop so no libc formatting/allocation runs on the audio thread.
+2. **C-ABI Variadic Log Interception (AAPCS64)**: PipeWire's SPA logging functions use C variadics. Under AAPCS64 (`aarch64`), `va_list` arguments are passed by value, whereas SysV (`x86_64`) passes them via register-save area pointers. Pure-Rust logging in [`src/standalone/pw_host/log_redirect/install.rs`](../src/standalone/pw_host/log_redirect/install.rs) conditionally binds `SpaVaList` to `pipewire::spa::sys::va_list` on `aarch64` and handles direct `vsnprintf` formatting without external C bridges. On the marked RT thread the formatter is bypassed entirely: the raw literal is copied with a bounded loop so no libc formatting/allocation runs on the audio thread.
 3. **Continuous Integration on Native ARM Runners**: GitHub Actions executes `linux-arm64-lints` on native `ubuntu-26.04-arm` runners as a blocking gate (validating `cargo check`, `cargo clippy`, and code formatting), alongside the blocking `linux-arm64-quick` quick test suite.
 4. **Formal Testing Scope**: While the codebase is architecturally sound, compiles cleanly, and is theoretically compatible on Linux ARM64 platforms, formal real-time hardware validation (such as `tests-long.sh` RT-jitter and deadline phases on bare-metal ARM audio interfaces) has not yet been formally conducted.
 
@@ -322,7 +322,7 @@ Audio Input (PipeWire Host Buffer)
        ▼
 [Stage 1: Input Stage & Cleanup]
   - Gain LUT scaling + Denormal FTZ/DAZ enforcement
-  - Noise Gate FSM (DynamicHysteresis)
+  - Noise Gate FSM (UnifiedNoiseGate: EcoSilence / ModernMusical / LegacyNamPlugin; legacy DynamicHysteresis zeroed)
   - Closed Gate Path: Causal Cabinet Tail Drain — `.wav` IR (`CabSimPair`) and
     neural `.nam`/`.namb` (`CabNamSlot::drain_tail` under `tail_budget`),
     rejoining the shared post-cabinet chain before delivery
@@ -343,7 +343,7 @@ Audio Input (PipeWire Host Buffer)
        ▼
 [Stage 4: Output Gain Stage & Envelope Protection]
   - Output Gain LUT scaling + Gate envelope smoothing
-  - Playback-only output limiter (`--output-limit`: `soft-clip` default, `true-peak` adding look-ahead latency to SPA PDC, `clamp`, or `off`; preserves `--record` float WAV)
+  - Playback-only output limiter (`--output-limit`: `soft-clip` default, `true-peak` with 4× look-ahead latency in the initial SPA snapshot, `clamp`, or `off`; preserves `--record` float WAV)
        │
        ▼
 [Stage 5: Final Delivery to DspBridge] ──► Audio Output (PipeWire Playback Stream)
@@ -367,7 +367,7 @@ playback delivery (separate thread)
 ```
 
 - **Recording invariance:** `--record` reads the float stream before the playback limiter, so peaks above 1.0 are preserved even when playback is limited.
-- **Latency:** only `--output-limit true-peak` contributes `OutputLimiter::latency_samples()` to the published SPA latency; all other policies are zero-latency.
+- **Latency:** only `--output-limit true-peak` has non-zero `OutputLimiter::latency_samples()`; it is included in the initial SPA snapshot, while the control loop currently publishes cab-sim + resampler + oversampling only (documented limiter gap in `docs/latency-spa-adr.md` §3). All other policies are zero-latency.
 - **IR policies:** `--ir-level-policy loudness-normalized` (default), `rms`, `peak-normalized`, `preserved`, `legacy-nam-plugin`; stereo WAV channels are calibrated independently.
 - **DC blocker:** `--dc-blocker on` (default) or `off`, 5 Hz.
 
@@ -401,7 +401,7 @@ To guarantee deterministic memory bounds, all components enforce strict maximum 
 | `MAX_BRIDGE_BUF`         | 8192 samples                       | `DspBridge` width; callbacks reject larger descriptors fail-closed.                                                                                                                                    |
 | `MAX_RESAMP_BUF`         | 8192 samples                       | Bounds maximum memory allocation for resamplers and oversampling engines.                                                                                                                              |
 | CabSim Partition Size    | Clamped to `[16, MAX_RESAMP_BUF]`  | CLI `--cabsim-partition` domain `{32, 64, 128, 256}` (default `128`), decoupled from host quantum.                                                                                                     |
-| Calibration Level Domain | `[-60.0, +60.0]` dBu (`f64::powf`) | `--calibrate-input`, `--input-calibration-level`, and `--output-mode` validated at startup in `setup::try_load_initial_model` against model metadata; CabSim IRs remain isolated from amp multipliers. |
+| Calibration Level Domain | `[-60.0, +60.0]` dBu (`f64::powf`) | `--calibrate-input`, `--input-calibration-level`, and `--output-mode` validated at startup in `setup/model.rs::try_load_initial_model` against model metadata; CabSim IRs remain isolated from amp multipliers. |
 | `--buffer-size` Domain   | `{0} ∪ {2^k \| 16 ≤ 2^k ≤ 8192}`   | Validated at CLI parsing; invalid values reject before PipeWire graph connection.                                                                                                                      |
 
 ### 6.2 Adaptive Compute & Slimmable Submodel Swaps
@@ -459,7 +459,7 @@ Latency compensation in the PipeWire graph requires accurate, lock-free publicat
    $$\text{os\_host} = \left\lceil \frac{\text{os\_native} \times \text{host\_rate}}{\text{model\_rate}} \right\rceil$$
 2. **Coherent Seqlock Snapshot**: Algorithmic latencies (CabSim partition, resampler group delay, oversampling filter latency) are updated atomically by the audio thread and synchronized via a wait-free sequence lock (`latency_sequence: AtomicU64` in `StreamStatusFlags`):
    - The audio writer increments `latency_sequence` with `Ordering::Release` before and after updating latency fields.
-   - Non-RT watchers in `run.rs` read the snapshot via `read_applied_latencies`, validating consistency before publishing updates to PipeWire via `pw_stream_set_parameter`.
+   - Non-RT watchers in `run_lifecycle/control.rs` read the snapshot via `read_applied_latencies`, validating consistency before publishing updates to PipeWire via `pw_stream_set_parameter`. The control-loop target currently omits `OutputLimiter::latency_samples()` (see `docs/latency-spa-adr.md` §3).
 
 ---
 
@@ -474,12 +474,12 @@ builder.add_property(SPA_LATENCY_min_ns, latency_ns);
 builder.add_property(SPA_LATENCY_max_ns, latency_ns);
 ```
 
-#### Additive Delay Proof (PipeWire 1.6.2 Engine)
+#### Additive Delay Proof (Upstream PipeWire `stream.c`)
 
-Inspection of installed system headers (`spa/param/latency.h`) and PipeWire source code (`src/pipewire/stream.c`, function `pw_stream_get_time_n`) demonstrates how PipeWire calculates total graph delay:
+Inspection of installed system headers (`spa/param/latency.h`; PipeWire 1.6.x in the reference environment) and the upstream PipeWire source (`src/pipewire/stream.c`, function `pw_stream_get_time_n`; upstream source is external to this repository and exact line numbers vary by release) demonstrates how PipeWire calculates total graph delay:
 
 ```c
-/* PipeWire src/pipewire/stream.c lines 980-990 */
+/* Upstream PipeWire src/pipewire/stream.c, pw_stream_get_time_n (line numbers vary by release) */
 time->delay += (latency.min_rate + latency.max_rate) / 2;
 time->delay += ((latency.min_ns + latency.max_ns) / 2) * (int64_t)time->rate.denom
              / ((int64_t)SPA_NSEC_PER_SEC * time->rate.num);
@@ -543,7 +543,7 @@ When launched with `--record`, NAM-Audio-Pipe captures 32-bit float stereo WAV f
 
 ### 7.1 Preallocated Slot Pool Transport
 
-Audio blocks travel through a preallocated memory pool ([`src/recording/pool.rs`](../src/recording/pool.rs), 256 slots × ~64 KiB ≈ 16.8 MiB) rather than moving data by value across SPSC rings:
+Audio blocks travel through a preallocated memory pool ([`src/recording/pool.rs`](../src/recording/pool.rs) with the producer/consumer faces in `pool/{producer,consumer}.rs`; 256 slots × ~64 KiB ≈ 16.8 MiB) rather than moving data by value across SPSC rings:
 
 - The RT thread acquires a slot index from a free-list ring, writes samples in place (`fill_planar`), and publishes a 4-byte descriptor.
 - The I/O worker writes the block directly from memory to disk using `io_uring` and releases the slot index back to the free list.
@@ -558,7 +558,7 @@ Audio blocks travel through a preallocated memory pool ([`src/recording/pool.rs`
 - **Periodic Header Checkpoints**: The disk worker rewrites the WAV header and invokes `fsync` every 3 seconds (`CHECKPOINT_INTERVAL_SECS`). An ungraceful system termination loses at most 3 seconds of audio rather than rendering the entire recording unreadable.
 - **Proactive Disk Monitoring**: Queries filesystem capacity via `statvfs` at the top of every drain-loop iteration (rate-limited by `SPACE_CHECK_INTERVAL`), independent of whether the rings are empty, logging remaining recording time and emitting alerts if free space falls below 1 GiB or 5 minutes of audio.
 
-### 7.3 Recording Contract (S6)
+### 7.3 Recording Contract
 
 This section is the authoritative contract for new captures; it supersedes the
 older "silence trimming" description.
@@ -613,22 +613,23 @@ PipeWire dispatches internal messages through its Simple Plugin API (SPA) loggin
                                        │ Direct C-ABI Dispatch
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│              Pure-Rust SPA Log Methods Table (log_redirect.rs)              │
+│              Pure-Rust SPA Log Methods Table (log_redirect/)                │
 │  - nam_pw_log / nam_pw_logt (Variadic '...' signatures)                     │
 │  - nam_pw_logv / nam_pw_logtv (Platform va_list signatures)                 │
 └──────────────────────────────────────┬──────────────────────────────────────┘
                                        │
-                                       ▼ (Fixed 1024-byte Stack Buffer vsnprintf)
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                      RT-Safe In-Place Formatting Path                       │
-│  - Zero heap allocations, zero locks, zero memory allocations               │
-└──────────────────────────────────────┬──────────────────────────────────────┘
-                                       │
-                                       ▼
+                       ┌───────────────┴────────────────┐
+                       ▼ (marked RT thread)             ▼ (non-RT thread)
+┌────────────────────────────────────────┐ ┌─────────────────────────────────┐
+│ Bypass vsnprintf: enqueue raw literal  │ │ 1024-byte stack buffer vsnprintf│
+│ (no libc formatting on the audio path) │ │ then Rust log::* facade         │
+└──────────────────┬─────────────────────┘ └─────────────────────────────────┘
+                   ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │                     Routing Gate & Off-RT Queue                             │
-│  - Data Thread (rt_log_mark TLS): Enqueues to ~344 KiB SPSC log ring        │
-│  - Non-RT Threads: Dispatches directly to Rust log::* facade                │
+│  - Capture/playback roles (rt_log_mark TLS): own ~344 KiB SPSC log ring     │
+│    each; unformatted record with variadic arguments dropped and flagged     │
+│  - Missing seat for a marked role: event discarded and counted              │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -638,10 +639,10 @@ If PipeWire internals emit logs from the real-time audio thread, synchronous dis
 
 To prevent this:
 
-- The audio data thread is identified via a thread-local marker (`rt_log_mark`).
-- Log events on the marked thread are written to a preallocated SPSC ring queue (~344 KiB).
-- An off-RT drainer thread consumes the queue and replays records through standard logger channels.
-- If the ring queue overflows, dropped messages are recorded in `pw_log_dropped` without blocking the audio thread.
+- The RT callback threads are identified via a thread-local marker (`rt_log_mark`): the capture role and an exclusive playback role; each role has its own preallocated SPSC ring queue (~344 KiB per seat) and drainer.
+- Log events on a marked thread bypass libc `vsnprintf` and enqueue the raw format literal with an `rt_unformatted` flag (variadic arguments intentionally dropped, rendered with the `[rt-unformatted]` marker off-RT).
+- An off-RT drainer thread consumes the queue and replays records through standard logger channels; non-RT threads format synchronously into the 1024-byte stack buffer.
+- If the ring queue overflows, or a marked role has no installed seat, the event is discarded and counted in `pw_log_dropped` without blocking the audio thread.
 
 #### Platform ABI Variadics (`x86_64` vs `aarch64`)
 
@@ -684,6 +685,7 @@ NAM-Audio-Pipe is distributed as a standalone desktop Flatpak application target
 - **`--device=all`**: Grants access to `/dev/snd/*` devices and `/dev/cpu_dma_latency` for real-time PM QoS configuration.
 - **`--filesystem=home:ro`**: Allows loading neural models (`.nam`/`.namb`) and cabinet IRs (`.wav`) from the user's home directory with read-only protection.
 - **`--filesystem=xdg-music`**: Allows writing audio captures to `$XDG_MUSIC_DIR/NAM-Audio-Pipe` without filesystem permission errors.
+- **`--socket=wayland` & `--socket=fallback-x11`**: Allows the desktop launcher/display sockets used by the Flatpak application entry point.
 
 ### 9.2 Developer Inspection & Build Commands
 
@@ -723,7 +725,7 @@ The comparison targets NeuralAmpModelerPlugin `v0.8.2` (commit `698c4e2f8ebb20da
 | Amp `2→1`, `2→2`, `>=2`-in, `>2`-out, inconsistent `Container` | Fail-closed off-RT `InvalidModelTopology` (`E1305`), prior state preserved | `src/standalone/setup_test.rs` containment, state/swap tests | Arbitrary MIMO is not a host contract. |
 | Cabinet WAV IR / neural `1→1` / `1→2` | UPOLS IR, or neural cabinet at unity gain (including well-formed WaveNet post-stack `head`; unbuildable head weights fail closed); `1→2` fed by stereo averages `0.5*(L+R)`; tail drain + bypass crossfade | `tests/cabinet_slot_and_bypass_test.rs` (`t08_2` head accept/reject, `t08_4`, `standalone_1to2...`), `tail_continuity_test.rs` (f64 post-cabinet recurrence through the drained tail), selected `f64`/C++ Core comparisons, `heap-audit` | With mono amp output and a stereo WAV IR (distinct L/R taps, detected off-RT at load time and stored as `ir_is_mono` on `CabSimPair`), the right channel convolves the right IR (two convolutions instead of one) across the main path, the gate-closed tail drain and the recording feed; IRs with bit-identical channels keep the legacy single-convolution mirror path. `1→2` performance certification remains a GAP; the post-marker state freeze (and its measured reopen residual) is an explicit policy, and temporal certification remains an operator gate. |
 | `Sequential 1→2→1` interior | Accepted as external `1→1`; broken links/containers fail closed | `tests/cabinet_slot_and_bypass_test.rs::t08_4_sequential_multichannel_interior_cabinet_contract` | Multichannel LSTM has a separate engine f64 oracle; that does not by itself establish integrated plugin-level parity. |
-| PipeWire latency / SPA | Algorithmic latency published through `SPA_PARAM_Latency`; constant under cabinet bypass | `docs/latency-spa-adr.md`, `tests/rt_metrics.rs` (operator) | Long/strict certification not executed by AI. |
+| PipeWire latency / SPA | Algorithmic latency published through `SPA_PARAM_Latency`; constant under cabinet bypass | `docs/latency-spa-adr.md`, `tests/rt_metrics.rs` (operator) | Long/strict certification is operator-only. |
 | RT safety | Zero allocation/deallocation/locks in callback | `heap-audit` features, static RT lints, `tests-long.sh` phases (operator) | Planar `1→2` deadline/jitter under contention remains a GAP. |
 | Engine provenance | `variables.env` declares the intended `ENGINE_COMMIT`; `[patch.crates-io]` selects the local sibling tree | Compare `variables.env`, the sibling checkout and the build receipt for each run | A matching checkout alone does not bind the engine source to the resulting binary; previously recorded receipts may be stale. Independent clone requires a published compatible engine or an approved alternative. |
 | Platform | Ubuntu Linux x86-64-v3 reference | Linux x86-64 and ARM64 CI; local gates | CI success is not isolated-host RT certification. Other platforms require evidence for each claimed configuration. |

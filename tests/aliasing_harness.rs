@@ -14,7 +14,7 @@
 //! teardown. These tests are positive proofs of that pattern so Miri can audit
 //! the pointer lifecycle in seconds without PipeWire.
 //!
-//! Historical note: the pre-T9.1 code derived the pointers once, before the
+//! Historical note: the earlier code derived the pointers once, before the
 //! `'host` loop, and reused them after `reset_bridge_and_drain_gc(...,
 //! &mut rt_parking_lot, ...)`. A reduced reproduction of that sequence is
 //! rejected by Miri under Stacked Borrows (the `&mut` retag invalidates the

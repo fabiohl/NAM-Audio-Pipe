@@ -58,6 +58,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+mod record;
+
+pub(crate) use record::RtLogRecord;
+#[cfg(test)]
+use record::{FILE_CAP, MSG_CAP, TOPIC_CAP};
+
 /// Rollback switch consulted by `install()` at (re)initialization: when set to
 /// `"1"` or `"true"`, the synchronous path is kept (no ring, no drainer).
 /// Switching a running ring off at runtime is `restore`, not this variable.
@@ -66,156 +72,9 @@ pub const SYNC_ROLLBACK_ENV: &str = "NAM_PW_LOG_SYNC";
 /// Ring capacity in records (~352 B each → ~344 KiB pre-allocated at install).
 const RT_RING_CAPACITY: usize = 1024;
 
-/// Upper bound of the `file` field; longer paths truncate.
-const FILE_CAP: usize = 48;
-
-/// Upper bound of the `topic` field; longer names truncate.
-const TOPIC_CAP: usize = 32;
-
-/// Upper bound of the message body (msg ≤ 256).
-const MSG_CAP: usize = 256;
-
 /// Marker prefixed by the drainer to a record queued unformatted from the RT
 /// thread (variadic arguments were intentionally not expanded).
 pub(crate) const RT_UNFORMATTED_MARKER: &str = "[rt-unformatted]";
-
-/// Compact captured log event transiting the SPSC ring.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RtLogRecord {
-    /// Raw `spa_log_level` value as received (dispatch semantics preserved).
-    level: u32,
-    /// Source line as received.
-    line: i32,
-    /// Bytes of the decoded `file` field (valid UTF-8).
-    file_len: u16,
-    /// Bytes of the decoded topic text (valid UTF-8).
-    topic_len: u16,
-    /// Bytes of the message body (valid UTF-8).
-    msg_len: u16,
-    /// Copy of the file field (≤ [`FILE_CAP`], zero-padded tail).
-    file: [u8; FILE_CAP],
-    /// Copy of the topic text (≤ [`TOPIC_CAP`], zero-padded tail).
-    topic: [u8; TOPIC_CAP],
-    /// Copy of the message body (≤ [`MSG_CAP`], zero-padded tail). For an
-    /// `rt_unformatted` record this is the raw format literal, not expanded.
-    msg: [u8; MSG_CAP],
-    /// `true` when the message came from the marked RT thread and must not be
-    /// run through libc formatting; the drainer renders the marker.
-    rt_unformatted: bool,
-}
-
-impl RtLogRecord {
-    /// Copies the already-decoded strings into fixed fields — zero
-    /// allocation. Sources come from the handler's `str` decoders, so the
-    /// drain side only re-validates defensively.
-    fn capture(
-        level: spa_log_level,
-        line: i32,
-        file_str: &str,
-        topic_str: &str,
-        msg: &str,
-    ) -> Self {
-        let mut record = Self {
-            level,
-            line,
-            file_len: 0,
-            topic_len: 0,
-            msg_len: 0,
-            file: [0; FILE_CAP],
-            topic: [0; TOPIC_CAP],
-            msg: [0; MSG_CAP],
-            rt_unformatted: false,
-        };
-        record.file_len = copy_bounded(&mut record.file, file_str);
-        record.topic_len = copy_bounded(&mut record.topic, topic_str);
-        record.msg_len = copy_bounded(&mut record.msg, msg);
-        record
-    }
-
-    /// Captures a record whose message is the raw format literal from a marked
-    /// RT thread. No libc formatter and no `strlen` are involved: the literal
-    /// is copied with a bounded byte loop until the NUL terminator or the
-    /// field capacity.
-    ///
-    /// # Safety
-    ///
-    /// `fmt`, when non-null, must point at a valid NUL-terminated C string for
-    /// the duration of the call (PipeWire's SPA log contract).
-    unsafe fn capture_unformatted(
-        level: spa_log_level,
-        line: i32,
-        file_str: &str,
-        topic_str: &str,
-        fmt: *const c_char,
-    ) -> Option<Self> {
-        if fmt.is_null() {
-            return None;
-        }
-        let mut record = Self {
-            level,
-            line,
-            file_len: 0,
-            topic_len: 0,
-            msg_len: 0,
-            file: [0; FILE_CAP],
-            topic: [0; TOPIC_CAP],
-            msg: [0; MSG_CAP],
-            rt_unformatted: true,
-        };
-        record.file_len = copy_bounded(&mut record.file, file_str);
-        record.topic_len = copy_bounded(&mut record.topic, topic_str);
-        // SAFETY: documented precondition (valid NUL-terminated string).
-        record.msg_len = unsafe { copy_cstr_bounded(fmt, &mut record.msg) };
-        Some(record)
-    }
-
-    fn file_str(&self) -> &str {
-        let end = self.file_len.min(FILE_CAP as u16) as usize;
-        std::str::from_utf8(&self.file[..end]).unwrap_or("<invalid>")
-    }
-
-    fn topic_str(&self) -> &str {
-        let end = self.topic_len.min(TOPIC_CAP as u16) as usize;
-        std::str::from_utf8(&self.topic[..end]).unwrap_or("")
-    }
-
-    fn msg_str(&self) -> &str {
-        let end = self.msg_len.min(MSG_CAP as u16) as usize;
-        std::str::from_utf8(&self.msg[..end]).unwrap_or("<non-utf8>")
-    }
-}
-
-/// Copies a NUL-terminated C string into a fixed field without `strlen` or any
-/// libc call, truncating at the capacity. Returns the stored length.
-///
-/// # Safety
-///
-/// `src` must be non-null and point at a valid NUL-terminated byte string.
-#[inline]
-unsafe fn copy_cstr_bounded(src: *const c_char, dst: &mut [u8]) -> u16 {
-    let mut n = 0usize;
-    while n < dst.len() {
-        // SAFETY: the caller guarantees a valid NUL-terminated string; the
-        // loop stops at the terminator before reading past it.
-        let byte = unsafe { *src.cast::<u8>().add(n) };
-        if byte == 0 {
-            break;
-        }
-        dst[n] = byte;
-        n += 1;
-    }
-    n as u16
-}
-
-/// Copies `src` bytes into a fixed field, truncating; returns the stored
-/// length. Zero allocation, no locks.
-#[inline]
-fn copy_bounded(dst: &mut [u8], src: &str) -> u16 {
-    let src_bytes = src.as_bytes();
-    let n = src_bytes.len().min(dst.len());
-    dst[..n].copy_from_slice(&src_bytes[..n]);
-    n as u16
-}
 
 /// Producer seat. rtrb 0.4 requires `&mut self` for `push`, so interior
 /// mutability carries the single-writer contract instead of moving the

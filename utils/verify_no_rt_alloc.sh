@@ -27,9 +27,10 @@ for f in "${RT_FILES[@]}"; do
 done
 
 # Test-only and testing-feature harness sources are excluded: `rt_callback/harness.rs`
-# is compiled only under `feature = "testing"` and never linked into the product.
+# (and its `harness/` submodules) is compiled only under `feature = "testing"` and
+# never linked into the product.
 SCAN_FILES=$(find "${RT_DIRS[@]}" -type f -name '*.rs' \
-    | grep -vE '(^|/)[A-Za-z0-9_]*_test\.rs$|/harness\.rs$' | sort)
+    | grep -vE '(^|/)[A-Za-z0-9_]*_test\.rs$|/harness(/|\.rs$)' | sort)
 for f in "${RT_FILES[@]}"; do SCAN_FILES+=$'\n'"$f"; done
 [ -n "$SCAN_FILES" ] || { echo "ERROR: scan scope is empty after exclusions (fail-closed)" >&2; exit 1; }
 

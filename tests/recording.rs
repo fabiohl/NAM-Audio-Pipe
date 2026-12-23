@@ -588,7 +588,7 @@ fn disk_writer_loop_fails_fast_on_file_as_output_dir() {
     std::fs::remove_file(&file_dir).unwrap();
 }
 
-/// Acceptance (T6.2, real io_uring writer): a gate-closed burst registered as
+/// Acceptance (real io_uring writer): a gate-closed burst registered as
 /// intentional silence extends the finalized WAV by exactly those frames, with
 /// zero samples in the tail.
 #[test]

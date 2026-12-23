@@ -13,9 +13,8 @@ authors = ["Fábio Henrique de Lima Silva <fhl.bsb@gmail.com>"]
 keywords = ["audio", "dsp", "nam", "neural-amp-modeler", "guitar", "pipewire"]
 categories = ["multimedia::audio", "multimedia"]
 # All binary targets are declared explicitly via [[bin]] below. autobins = false
-# prevents Cargo from auto-discovering every src/bin/*.rs as a crate target,
-# which would otherwise compile pgo_workload_test.rs (a #[cfg(test)] module
-# included by pgo_workload.rs) as a standalone binary.
+# prevents Cargo from auto-discovering top-level src/bin/*.rs files as crate
+# targets, keeping the explicit target list below authoritative.
 autobins = false
 
 [[bin]]
@@ -82,7 +81,7 @@ path = "benches/multichannel_gate.rs"
 harness = false
 required-features = ["testing"]
 
-# Supplementary S3 evidence: mono-amp cabinet cost with mono vs distinct stereo
+# Supplementary evidence: mono-amp cabinet cost with mono vs distinct stereo
 # WAV IR. Not part of the certified rt_gate contract; run with its own
 # CRITERION_HOME so the contract's Criterion results stay uncontaminated.
 [[bench]]
