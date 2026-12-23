@@ -9,7 +9,7 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
 
 **NAM-Audio-Pipe** is an ultra-low latency, real-time standalone PipeWire host application for [Neural Amp Modeler (NAM)](https://www.neuralampmodeler.com/) simulation on Linux.
 
-Turn your Linux machine into a world-class, instantaneous guitar amplifier or studio rig. Powered directly by the cutting-edge [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) engine (v4.1.0), NAM-Audio-Pipe connects directly to your native PipeWire audio graph without requiring heavyweight digital audio workstations (DAWs), complex JACK bridging, or Wine emulation layers.
+Turn your Linux machine into a world-class, instantaneous guitar amplifier or studio rig. Powered directly by the cutting-edge [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) engine (v5.0.0, pinned to `ENGINE_COMMIT` in `variables.env` / resolved in `Cargo.lock`), NAM-Audio-Pipe connects directly to your native PipeWire audio graph without requiring heavyweight digital audio workstations (DAWs), complex JACK bridging, or Wine emulation layers.
 
 Whether practicing at home, tracking live in the studio, or performing on stage, NAM-Audio-Pipe delivers studio-grade tone with **analog-like responsiveness**, **sub-millisecond buffer sizes**, **zero dropouts**, and **one-touch lock-free WAV recording**.
 
@@ -313,7 +313,7 @@ nam-audio-pipe --gate off
 
 | Architecture                 | Platform Tier           | Continuous Integration                                                                 | Real-Time Hardware Certification           | Notes                                                                                                                                                             |
 |:---------------------------- |:----------------------- |:-------------------------------------------------------------------------------------- |:------------------------------------------ |:----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux `x86_64`**           | **Tier 1 (Reference)**  | Blocking (`lints`, `quick`, `msrv`, `long`)                                            | Fully verified & certified                 | Requires `x86-64-v3` baseline (AVX2, FMA, BMI2). Supports full PGO + LLVM BOLT optimization pipeline.                                                             |
+| **Linux `x86_64`**           | **Tier 1 (Reference)**  | Blocking (`lints`, `quick`, `msrv`, `long`)                                            | Operator gate: bare-metal RT deadline/jitter and certification receipts bound to the artifact SHA (`docs/testing.md` §4–§5); CI success does not replace them | Requires `x86-64-v3` baseline (AVX2, FMA, BMI2). Supports full PGO + LLVM BOLT optimization pipeline.                                                             |
 | **Linux on ARM (`aarch64`)** | **Tier 2 (Compatible)** | Blocking compile/lint (`linux-arm64-lints`) and quick test suite (`linux-arm64-quick`) | Not formally tested on bare-metal hardware | Compiles cleanly on native ARM64 runners (`ubuntu-26.04-arm`). Architecture flags are scoped in `.cargo/config.toml`, and pure-Rust SPA logging supports AAPCS64. |
 
 > [!NOTE]

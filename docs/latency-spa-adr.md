@@ -45,9 +45,21 @@ time->delay += ((latency.min_ns + latency.max_ns) / 2) * (int64_t)time->rate.den
 
 ## 3. Algorithmic Delay Synthesis & Unit Conversion
 
-Total algorithmic latency published to PipeWire is the arithmetic sum of active DSP stages:
+Algorithmic latency enters PipeWire through two publication paths.
 
-$$\text{total\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample}}$$
+**Initial stream snapshot** (`snapshot_and_publish_initial_latencies`, `src/standalone/pw_host/run_lifecycle/status.rs`) is computed before the streams start with a fixed `48 000` Hz host-rate basis for oversampling conversion and limiter sizing and the current model rate:
+
+$$\text{initial\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample\_host}} + \text{latency}_{\text{limiter}}$$
+
+- `latency_resampler` is the streaming model-rate→host-rate resampler latency (`0` when model and host rates match).
+- `latency_oversample_host` is `latency_oversample_native` converted to host samples as in §3.1.
+- `latency_limiter` is `OutputLimiter::with_policy(48_000, output_limit).latency_samples()`: `0` for `Off`, `Clamp` and `SoftClip`; for `TruePeak`, the rounded `1.5 ms` look-ahead at the snapshot's `48 kHz` sample-rate basis (`72` samples).
+
+**Control-loop updates** (`src/standalone/pw_host/run_lifecycle/control.rs`) recompute the active stages at the negotiated host rate and currently publish only:
+
+$$\text{control\_loop\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample\_host}}$$
+
+They do not include `latency_limiter`: for `TruePeak`, the first control-loop sync replaces the initial snapshot with a target `72` samples shorter (at the `48 kHz` snapshot basis). This is a documented gap; until the control loop includes the limiter, the published PDC matches the full limiter-inclusive total only before that sync and for `Off`/`Clamp`/`SoftClip` policies, where limiter latency is zero.
 
 ### 3.1 Oversampling Rate Conversion
 

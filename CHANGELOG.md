@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added [Unreleased]
 
+- **Production-default chain oracle:** `tests/pipe_chain_absolute_latency.rs` adds a 48 kHz native zero-shift case with `GateConfig::default_on` + Musical gate (open window), 5 Hz DC blocker, 20 Hz input/output gain-smoothing ramp, mono WAV cabinet IR latency (128 samples), and distinct DualMono L/R channels against the f64 oracle (measured ESR `3.343e-12` L / `1.070e-10` R, gate `1e-6`). `RtSwapHarness::new_production_defaults` keeps the production stages opt-in for tests while legacy harness constructors stay unchanged.
+- **Concurrent-instance isolation acceptance:** `test_two_concurrent_instances_isolated_teardown` now snapshots input/playback identity, owner PID, volume and mute before/during/after; covers a failing third instance and a frozen (`SIGSTOP`) target window; and `test_pw_owned_node_rejects_ambiguous_and_missing_identity` proves ambiguous node identity is rejected.
 - **Long QA on Linux aarch64:** `long.yml` runs the hosted long suite on `ubuntu-26.04-arm` in parallel with x86-64-v3, using the identical phase list and an independent PipeWire graph per leg.
 - **Per-sample gain smoothing:** `ParamSmoother` ramps for input trim, output trim and model input/output calibration, removing clicks on runtime changes and model swaps.
 - **Engine signal conditioning integrated in the RT path:** 5 Hz post-IR `DcBlocker`, stereo-aware `IrLevelPolicy` (new `loudness-normalized` default and `rms`), and playback-only `OutputLimiter` (`soft-clip` default, `true-peak`, `clamp`, `off`). The recording tap remains upstream of the limiter, so `--record` stays raw float.

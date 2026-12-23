@@ -256,7 +256,7 @@ NAM-Audio-Pipe is engineered natively for the Linux multimedia ecosystem, with e
 
 | Platform / Architecture      | Status                            | Continuous Integration Gate                                                  | Real-Time & Hardware Certification                                                                                                                              |
 |:---------------------------- |:--------------------------------- |:---------------------------------------------------------------------------- |:--------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Linux `x86_64`**           | Reference Platform (Tier 1)       | Blocking (`x86_64-linux-lints`, `x86_64-linux-quick`, `msrv`)                | Full hardware certification, soak tests, RT deadline/jitter auditing, and PGO + LLVM BOLT optimization.                                                         |
+| **Linux `x86_64`**           | Reference Platform (Tier 1)       | Blocking (`x86_64-linux-lints`, `x86_64-linux-quick`, `msrv`)                | Operator-gated: artifact-SHA-bound RT deadline/jitter runs, soak tests, hardware certification receipts, and PGO + LLVM BOLT optimization; CI success alone is not hardware certification. |
 | **Linux on ARM (`aarch64`)** | Theoretically Compatible (Tier 2) | Blocking (`linux-arm64-lints` and `linux-arm64-quick` on `ubuntu-26.04-arm`) | Compiles cleanly and is architecturally compatible. Formal bare-metal RT deadline/jitter certification and audio interface testing have not yet been performed. |
 
 #### Architectural Provisions for Linux on ARM

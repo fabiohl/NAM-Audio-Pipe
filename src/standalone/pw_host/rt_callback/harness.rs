@@ -313,6 +313,29 @@ impl Drop for SwapRtSide {
 }
 
 impl SwapRtSide {
+    fn configure_production_stages(&mut self, host_rate: u32) {
+        self.state.dc_blocker.set_params_off_rt(
+            f64::from(host_rate),
+            neural_amp_modeler_rs::dsp::dc_blocker::DC_BLOCKER_DEFAULT_CUTOFF_HZ,
+        );
+        self.state.dc_blocker.set_enabled(true);
+        self.state.dc_blocker.reset();
+        self.state.smoother_input_gain = neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(
+            self.state.user_input_gain_mult,
+            host_rate as f32,
+            20.0,
+        );
+        self.state.smoother_output_gain = neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(
+            self.state.user_output_gain_mult,
+            host_rate as f32,
+            20.0,
+        );
+        self.state.smoother_cal_in =
+            neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 20.0);
+        self.state.smoother_cal_out =
+            neural_amp_modeler_rs::dsp::smoother::ParamSmoother::new(1.0, host_rate as f32, 20.0);
+    }
+
     /// Executes the canonical real-time prologue directly, returning the outcome.
     #[inline(always)]
     pub fn run_prologue(&mut self) -> PrologueOutcome {
@@ -838,6 +861,22 @@ impl RtSwapHarness {
         Ok(harness)
     }
 
+    /// Builds a harness with production DSP defaults while keeping explicit
+    /// gate configuration: the 5 Hz DC blocker is enabled and input, output,
+    /// calibration, and output-calibration smoothers use the production 20 Hz
+    /// ramp. Resampler rates are already consistent for `host_rate`/`nam_rate`.
+    pub fn new_production_defaults(
+        host_rate: u32,
+        nam_rate: u32,
+        gate_config: GateConfig,
+        gate_mode: crate::standalone::cli::GateMode,
+    ) -> anyhow::Result<Self> {
+        let mut harness =
+            Self::new_with_gate_config_and_mode(host_rate, nam_rate, gate_config, gate_mode)?;
+        harness.rt.configure_production_stages(host_rate);
+        Ok(harness)
+    }
+
     /// Builds a harness pre-configured for `host_rate` ↔ `nam_rate` (both
     /// rates already consistent, so the first `run_callback` processes
     /// immediately without a resampler renegotiation) with an explicit
@@ -1206,5 +1245,10 @@ impl RtSwapHarness {
     /// Returns `true` when the musical gate is actively attenuating audio (`> 0.5 dB` GR).
     pub fn musical_gate_attenuating(&self) -> bool {
         self.rt.musical_gate_attenuating()
+    }
+
+    /// Whether the production DC blocker is enabled on the RT face.
+    pub fn dc_blocker_enabled(&self) -> bool {
+        self.rt.state.dc_blocker.is_enabled()
     }
 }
