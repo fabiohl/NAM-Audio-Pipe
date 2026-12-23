@@ -25,7 +25,7 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
       <li>Exclusive cabinet slot supporting partitioned UPOLS convolution for .wav IRs (32–256 sample partitions) or unity-gain .nam/.namb neural cabinets, with constant-latency --cab-bypass and configurable --ir-level-policy.</li>
       <li>PipeWire SPA latency reporting with live graph feedback and exact sample delay compensation.</li>
       <li>Concurrent asynchronous 32-bit float stereo WAV recording powered by Linux io_uring with pre-allocated slot pools, 4 GiB auto-split, and selectable noise gate modes (silence, musical, or legacy).</li>
-      <li>Half-band polyphase anti-aliasing oversampling (2× and 4×), adaptive compute auto-slimming under CPU pressure, dBu input/output calibration, and optional playback-only output clamping.</li>
+      <li>Half-band polyphase anti-aliasing oversampling (2× and 4×), adaptive compute auto-slimming under CPU pressure, dBu input/output calibration, and playback-only output limiting (soft-clip default, true-peak, clamp, or off).</li>
       <li>Hardware-accelerated SIMD AVX2/FMA baseline vectorization (x86-64-v3) with Profile-Guided Optimization (PGO) and LLVM BOLT code reordering.</li>
     </ul>
   </description>

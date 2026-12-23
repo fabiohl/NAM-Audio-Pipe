@@ -52,7 +52,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **IR policy parity with the engine:** standalone and plugin now share the same continuous loudness/RMS/peak/preserved/legacy implementations.
 - **Missing calibration metadata no longer terminates startup** in the default configuration.
 
-
 ## [1.2.0] - 2026-11-24
 
 Version 1.2.0 integrates the `NeuralAmpModeler-rs` v4.0.0 core DSP engine, expands cabinet and gate capabilities (`.nam`/`.namb` cabinet slots, WaveNet head support, musical noise gate, input calibration, `--ir-level-policy`, and playback-only `--output-limit`), upgrades the Flatpak runtime to Freedesktop SDK 26.08, modularizes telemetry and host internals, and hardens the release certification and real-time QA pipeline.
