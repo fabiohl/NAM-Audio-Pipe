@@ -78,7 +78,7 @@ fn shutdown_during_second_connect_backoff_keeps_the_connect_failure() {
             );
             assert!(reason.contains("interrupted"), "{reason}");
         }
-        Ok(RetryDecision::Retry) => panic!("a shutdown during backoff must not retry"),
+        Ok(RetryDecision::Retry(_)) => panic!("a shutdown during backoff must not retry"),
         Err(error) => panic!("reconnect failures must not fail fast: {error}"),
     }
 }
@@ -106,7 +106,7 @@ fn shutdown_during_second_stream_setup_backoff_keeps_the_setup_failure() {
                 "{reason}"
             );
         }
-        Ok(RetryDecision::Retry) => panic!("a shutdown during backoff must not retry"),
+        Ok(RetryDecision::Retry(_)) => panic!("a shutdown during backoff must not retry"),
         Err(error) => panic!("reconnect failures must not fail fast: {error}"),
     }
 }
@@ -126,8 +126,34 @@ fn completed_backoff_requests_another_attempt() {
         None,
         |_| false,
     );
-    assert!(matches!(decision, Ok(RetryDecision::Retry)));
+    assert!(matches!(decision, Ok(RetryDecision::Retry(_))));
     assert_eq!(reconnect.attempts_made(), 2);
+}
+
+#[test]
+fn completed_backoff_chains_the_intermediate_failure_into_the_retry_cause() {
+    let sys = neural_amp_modeler_rs::common::diagnostics::SystemSnapshot::capture();
+    let backend = crate::standalone::pw_host::SharedBackendStatus::new();
+    let mut reconnect = reconnect_after_first_failure(6);
+    let pending = ("capture", "core lost during reconnect".to_owned());
+    let decision = super::retry::handle_attempt_error_with(
+        "connection refused",
+        "connect",
+        "core",
+        &sys,
+        &mut reconnect,
+        &backend,
+        Some(&pending),
+        |_| false,
+    );
+    match decision {
+        Ok(RetryDecision::Retry((stream, cause))) => {
+            assert_eq!(stream, "core");
+            assert!(cause.starts_with("connect failed: connection refused"));
+            assert!(cause.contains("previous failure (capture): core lost during reconnect"));
+        }
+        _ => panic!("a completed backoff must retry carrying the intermediate cause"),
+    }
 }
 
 #[test]

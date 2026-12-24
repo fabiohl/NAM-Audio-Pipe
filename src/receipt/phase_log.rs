@@ -10,6 +10,7 @@
 //! and the engine's canonical gap markers. Free text is only quoted as a
 //! diagnostic fail reason, never as a decision input.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -40,8 +41,13 @@ pub struct PhaseVerdict {
     pub gaps: Vec<String>,
     /// Concise failure summary when `verdict == Verdict::Failed`.
     pub fail_reason: Option<String>,
-    /// Total executed tests parsed from Cargo summaries.
+    /// Total executed tests: legacy maximum of well-formed marker lines and
+    /// Cargo test results (kept for schema compatibility).
     pub tests_executed: u64,
+    /// Cargo test results parsed from `test result:` lines (separate unit).
+    pub cargo_tests: u64,
+    /// Distinct PASS matrix cells (`TEST_RESULT[...]=PASS` names, repeats not counted).
+    pub matrix_cells: u64,
     /// SHA-256 digest of the reference C++ oracle binary, if logged.
     pub oracle_sha256: Option<String>,
     /// SHA-256 digest of verified test fixtures, if logged.
@@ -142,13 +148,22 @@ pub fn derive(
         }
     }
     // Matrix tests may execute several subcases inside a single Cargo
-    // invocation. They emit one `TEST_RESULT[...]` line per subcase, whereas
-    // multi-target phases (e.g. `recording` + `recording_fault_injection`) may
-    // run additional Cargo tests without `TEST_RESULT[...]`. Never undercount
-    // Cargo's executed test tally.
-    let subcases = lines.iter().filter(|l| l.contains("TEST_RESULT[")).count() as u64;
+    // invocation. They emit one well-formed `TEST_RESULT[...]=<state>` line per
+    // subcase; malformed marker lines are not evidence and are not counted.
+    // Multi-target phases (e.g. `recording` + `recording_fault_injection`) may
+    // run additional Cargo tests without `TEST_RESULT[...]`. The legacy field
+    // keeps the maximum of both units and never undercounts Cargo's tally;
+    // `cargo_tests` and `matrix_cells` expose the units separately (additive
+    // receipt fields) so consumers never sum distinct units as test counts.
+    let subcases = markers.len() as u64;
     let cargo_tests = count_tests_executed_from_log(log);
     let tests_executed = subcases.max(cargo_tests);
+    let matrix_cells = markers
+        .iter()
+        .filter(|m| matches!(m.state, MarkerState::Pass))
+        .map(|m| m.name.as_str())
+        .collect::<BTreeSet<_>>()
+        .len() as u64;
     if tests_executed == 0 {
         failures.push("zero_tests_executed".to_string());
     }
@@ -157,12 +172,17 @@ pub fn derive(
             failures.push(format!("target_not_executed:{target}"));
         }
     }
+    let mut unmet_requirement = false;
     for requirement in requirements {
-        let typed_non_fail = markers
+        // Only distinct PASS cells satisfy the minimum: GAP, SKIP and repeated
+        // markers of the same cell never count toward it.
+        let passed_cells: BTreeSet<&str> = markers
             .iter()
-            .filter(|m| !matches!(m.state, MarkerState::Fail) && requirement.matches(&m.name))
-            .count();
-        if typed_non_fail < requirement.min {
+            .filter(|m| matches!(m.state, MarkerState::Pass) && requirement.matches(&m.name))
+            .map(|m| m.name.as_str())
+            .collect();
+        if passed_cells.len() < requirement.min {
+            unmet_requirement = true;
             push_unique(
                 &mut gaps,
                 format!("no_typed_{}_result", requirement.label()),
@@ -179,12 +199,17 @@ pub fn derive(
             gaps,
             fail_reason: Some(failure_reason(&lines, &markers, &failures)),
             tests_executed,
+            cargo_tests,
+            matrix_cells,
             oracle_sha256,
             fixture_sha256,
         });
     }
     Ok(PhaseVerdict {
-        verdict: if gaps.is_empty() || tests_executed > 0 {
+        // A non-empty gap set is never `Passed`: it stays `Skipped` (GAP) even
+        // when other tests ran, preserving fail-closed phase semantics for
+        // direct API consumers as well as the receipt/script boundary.
+        verdict: if !unmet_requirement && gaps.is_empty() {
             Verdict::Passed
         } else {
             Verdict::Skipped
@@ -192,6 +217,8 @@ pub fn derive(
         gaps,
         fail_reason: None,
         tests_executed,
+        cargo_tests,
+        matrix_cells,
         oracle_sha256,
         fixture_sha256,
     })
@@ -234,6 +261,9 @@ fn parse_marker(line: &str) -> Option<Marker> {
     let start = line.find(MARKER_KEY)? + MARKER_KEY.len();
     let close = start + line[start..].find(']')?;
     let name = &line[start..close];
+    if name.trim().is_empty() {
+        return None;
+    }
     let rest = line[close + 1..].strip_prefix('=')?;
     let token: String = rest
         .chars()
@@ -247,8 +277,8 @@ fn parse_marker(line: &str) -> Option<Marker> {
             "SKIP" => MarkerState::Skip("unspecified".to_string()),
             _ => return None,
         },
-        Some(("GAP", why)) => MarkerState::Gap(why.to_string()),
-        Some(("SKIP", why)) => MarkerState::Skip(why.to_string()),
+        Some(("GAP", why)) if !why.is_empty() => MarkerState::Gap(why.to_string()),
+        Some(("SKIP", why)) if !why.is_empty() => MarkerState::Skip(why.to_string()),
         Some(_) => return None,
     };
     Some(Marker {
@@ -266,10 +296,18 @@ fn target_executed(lines: &[&str], target: &str) -> bool {
     }) else {
         return false;
     };
-    lines[at + 1..]
-        .iter()
-        .find(|l| l.trim_start().starts_with("test result:"))
-        .is_some_and(|l| count_before(l, " passed") + count_before(l, " measured") >= 1)
+    // The summary must belong to this target's block: stop at the next target
+    // header so another target's `test result:` is never attributed to it.
+    for line in &lines[at + 1..] {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Running ") || trimmed.starts_with("Doc-tests ") {
+            return false;
+        }
+        if trimmed.starts_with("test result:") {
+            return count_before(line, " passed") + count_before(line, " measured") >= 1;
+        }
+    }
+    false
 }
 
 fn strip_ansi(text: &str) -> String {

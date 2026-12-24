@@ -165,10 +165,17 @@ pub fn setup_capture_stream<'c>(
                         &rt_status_for_process,
                     );
                     let rt_callback::PrologueOutcome::Proceed {
-                        current_host_rate, ..
+                        current_host_rate,
+                        structural_applied,
+                        ..
                     } = outcome
                     else {
                         let _ = stream.dequeue_buffer();
+                        // A rate rebuild is pending: blocks already queued for the
+                        // bridge belong to the previous rate and must not reach the
+                        // hardware once the mute window ends. Invalidating the epoch
+                        // makes them stale at playback without touching any latch.
+                        stream_status_for_process.invalidate_bridge_epoch();
                         // Trigger playback even on prologue skip so it emits
                         // deterministic silence and recycles its SPA buffer.
                         trigger_playback_after_capture(
@@ -188,13 +195,14 @@ pub fn setup_capture_stream<'c>(
                         ),
                     );
                     let rt_view = state.split_rt();
-                    let plan = rt_callback::assemble_rt_dsp(
+                    let mut plan = rt_callback::assemble_rt_dsp(
                         rt_view,
                         &rt_status_for_process,
                         // SAFETY: the PipeWire capture callback is the sole SPSC producer on `bridge_ptr`.
                         unsafe { DspBridgeWriter::from_ref(bridge_ptr) },
                         current_host_rate,
                     );
+                    plan.structural_applied = structural_applied;
                     rt_callback::process_dsp_buffer(
                         stream,
                         plan,

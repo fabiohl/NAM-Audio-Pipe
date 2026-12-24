@@ -94,6 +94,7 @@ pub(crate) fn run_control_housekeeping(
             display_name,
             sys,
             nam_prod,
+            rebuild_failures,
         );
     } else {
         let _ = handlers::handle_cabsim_rebuild(
@@ -104,6 +105,7 @@ pub(crate) fn run_control_housekeeping(
             ir_level_policy,
             sys,
             cabsim_producer,
+            rebuild_failures,
         );
     }
 
@@ -131,9 +133,19 @@ pub(crate) fn run_control_housekeeping(
             host_rate
         }
     };
-    let limiter_latency_native = limiter_control.sync_for_rate(playback_rate);
-    let limiter_latency =
-        latency::convert_os_latency_to_host(limiter_latency_native, host_rate, playback_rate);
+    limiter_control.sync_for_rate(playback_rate);
+    let (applied_limiter_rate, limiter_latency_native) =
+        backend_status.stream_status().read_applied_limiter();
+    let applied_limiter_rate = if applied_limiter_rate == 0 {
+        playback_rate
+    } else {
+        applied_limiter_rate
+    };
+    let limiter_latency = latency::convert_os_latency_to_host(
+        limiter_latency_native,
+        host_rate,
+        applied_limiter_rate,
+    );
 
     let current_dsp_latency =
         active_cabsim_latency + active_resampler_latency + active_os_latency + limiter_latency;

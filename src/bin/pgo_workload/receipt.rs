@@ -74,7 +74,15 @@ impl CellRecord {
         obj.insert("inference_frames", JsonValue::Int(p.frames));
         obj.insert("oversample_frames", JsonValue::Int(p.oversample_frames));
         obj.insert("cabsim_frames", JsonValue::Int(p.cabsim_frames));
-        obj.insert("bridge_frames", JsonValue::Int(p.frames));
+        obj.insert("bridge_frames", JsonValue::Int(p.bridge_frames));
+        obj.insert(
+            "bridge_undelivered_blocks",
+            JsonValue::Int(p.bridge_undelivered),
+        );
+        obj.insert(
+            "bridge_frame_mismatch_blocks",
+            JsonValue::Int(p.bridge_mismatch),
+        );
         obj.insert("recording_frames", JsonValue::Int(p.recording_frames));
         obj.insert("recording_accepted", JsonValue::Int(p.recording_accepted));
         obj.insert("recording_overruns", JsonValue::Int(p.recording_overruns));

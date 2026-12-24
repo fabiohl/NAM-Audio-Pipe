@@ -9,7 +9,11 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 . utils/_lib.sh
 
-case "${1:-}" in "") ;; -h|--help) help_exit "Uso: utils/tests-quick.sh" ;; *) usage_fail "tests-quick.sh aceita apenas -h/--help" ;; esac
+case "$#:${1:-}" in
+  0:) ;;
+  1:-h|1:--help) help_exit "Uso: utils/tests-quick.sh" ;;
+  *) usage_fail "tests-quick.sh aceita apenas -h/--help" ;;
+esac
 lib_init
 SCOPE=full
 PHASE_NAME=init; CUR_LOG="$LOG_DIR/quick-init.log"
@@ -29,6 +33,8 @@ cargo test --locked --features testing --no-fail-fast > "$CUR_LOG" 2>&1 || rc_te
 summary=$(awk '/test result: / { p+=$4; f+=$6; i+=$8 } END { printf "passed=%d failed=%d ignored=%d", p, f, i }' "$CUR_LOG"); echo "Tests summary: $summary"; emit "PHASE: tests-summary $summary"
 [ "$rc_tests" -eq 0 ] && ran_tests "$CUR_LOG" || { FAILS+=(tests); emit "PHASE: tests FAIL rc=$rc_tests log=$CUR_LOG"; finish || exit 1; exit 1; }
 emit "PHASE: tests PASS log=$CUR_LOG"
+
+if ! pipewire --version >/dev/null 2>&1; then gap pw-integration pipewire_binary_missing; fi
 
 phase heap-audit "$LOG_DIR/quick-heap-audit.log"
 rc_heap=0

@@ -232,7 +232,7 @@ Integration tests validate full-system behavior against real external interfaces
 | [`tests/aliasing_harness.rs`](../tests/aliasing_harness.rs)                               | Reduced per-instance raw-pointer lifecycle audit for the host instance state (re-derivation per `'host` iteration, teardown `&mut` then fresh derivation; 4/4 under Miri, Stacked and Tree Borrows).                                                                                                                                                                                                        | `utils/miri-audit.sh`                                                       |
 | [`tests/distribution_qa.rs`](../tests/distribution_qa.rs)                                 | Strict AppStream XML validation (`io.github.fabiohl.NAMAudioPipe.metainfo.xml`) and binary smoke checks.                                                                                                                                                                                                                                                                                                    | Fast Dev / `phase0`                                                         |
 
-The offline parity harness disables the gate, DC blocker and gain smoothing, and its metric searches for a best alignment over a steady-state window. It does not certify production defaults, startup, published latency, playback, or the complete C++ plugin. The production-default case in `pipe_chain_absolute_latency` covers the default Musical gate (open-window integration), 5 Hz DC blocker, 20 Hz gain ramp, mono cabinet IR latency, and distinct stereo channels at native 48 kHz without resampler dependence; it does not attempt full dynamic gate-oracle parity (covered by `musical_gate_parity_test`). Cross-rate comparisons share the Rust resampler and are not an independent resampler-quality oracle.
+The offline parity harness disables the gate, DC blocker and gain smoothing, and its metric searches for a best alignment over a steady-state window. It does not certify production defaults, startup, published latency, playback, or the complete C++ plugin. The production-default case in `pipe_chain_absolute_latency` covers the default Musical gate (open-window integration), 5 Hz DC blocker, 20 Hz gain ramp, mono cabinet IR latency, and distinct stereo channels at native 48 kHz without resampler dependence; it does not attempt full dynamic gate-oracle parity (covered by `musical_gate_parity_test`). The cross-rate offline parity harness and the CLAP multi-rate parity harness use the independent `f64` linear-phase polyphase sinc oracle (`neural_amp_modeler_rs::testing::f64_resampler`); the impulse absolute-latency harness intentionally keeps the production resampler to align group delay and validate latency accounting, so it is not an independent resampler-quality oracle.
 
 ---
 
@@ -257,7 +257,7 @@ Class A script. Budget: 150 lines. It runs the following steps in order and abor
 
 ### 3.2 Quick Discipline ([`utils/tests-quick.sh`](../utils/tests-quick.sh))
 
-Class A script running in the development profile: `cargo test --locked --features testing --no-fail-fast` on the default build (Cargo `default = []`; `dual-mono` is a runtime `ChannelMode` default, not a Cargo feature or profile), followed by the quick `heap-audit` smoke on `oversampling_fallbacks`. `#[ignore]` tests are skipped by construction. Emits `scope=full`, never builds release, never emits receipts, and must complete within 5 minutes with a warm cache.
+Class A script running in the development profile: `cargo test --locked --features testing --no-fail-fast` on the default build (Cargo `default = []`; `dual-mono` is a runtime `ChannelMode` default, not a Cargo feature or profile), followed by the quick `heap-audit` smoke on `oversampling_fallbacks`. `#[ignore]` tests are skipped by construction. When the `pipewire` binary is absent, the quick suite records the typed `GAP pipewire_binary_missing` (`RESULT: PASS_WITH_GAPS`) even though the non-ignored `private_pw_starts_and_dies_cleanly` returns normally, so that libtest pass is never reported as private-daemon coverage. Emits `scope=full`, never builds release, never emits receipts, and must complete within 5 minutes with a warm cache.
 
 ### 3.3 Long Audit Suite ([`utils/tests-long.sh`](../utils/tests-long.sh))
 
@@ -285,6 +285,8 @@ Class B script, operator-only. It records every phase result instead of aborting
 Every phase writes `target/logs/long-<name>.log`. Each run appends its structured phases to the run-scoped staging receipt `target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl` (with the run-scoped `long-receipt.<NAM_RUN_ID>.partial.txt` text view). The canonical `target/logs/long-receipt.txt` and `target/logs/long-audit-receipt.jsonl` are replaced atomically only after `summary` and `validate` succeed on a complete run; a start, error, interruption or partial run never deletes or overwrites the previous canonical receipts.
 
 `--only <name>[,<name>]` (or `--only=<name>[,<name>]`) accepts only canonical non-empty phase names (missing, empty, or blank-component arguments fail before `lib_init` with exit code `2`). Any `kernel.perf_event_paranoid` adjustment via `sudo -n sysctl` occurs only after phase validation (so `--help` and invalid usage never alter the host), and every normal or post-init precondition exit restores it before `finish` so failure to restore `kernel.perf_event_paranoid` is recorded as `PHASE: paranoid-restore FAIL` and causes `RESULT: FAIL` with non-zero exit. It sets `SCOPE=partial` and emits `MODE: partial`, preserving `target/long` and keeping the run-scoped staging files (`target/logs/long-audit-receipt.<NAM_RUN_ID>.partial.jsonl` and the `long-receipt.<NAM_RUN_ID>.partial.txt` text view) without promoting them. Non-selected phases are recorded as `SKIPPED`. A partial receipt is audited cleanly but strictly rejected by `pipe_long_receipt certify`. Without `--only`, the receipt can be validated via `pipe_long_receipt validate [--strict]` and, only after success, certified for release.
+
+Receipt phase lines carry additive `cargo_tests` (Cargo test results) and `matrix_cells` (distinct PASS cells) fields when derivable. `append --from-log` populates both from the phase log; `--status` mode may pass them with `--cargo-tests`/`--matrix-cells` or derive `cargo_tests` from `--log`. The legacy `tests_executed` field remains the per-phase maximum for schema compatibility, but `summary` sums a single unit when every phase declares the same additive unit (`cargo_tests` preferred, else `matrix_cells`), falling back to the legacy sum only for old/mixed receipts; gaps stay in the separate `gaps` list and are never counted as tests. A phase with any declared gap is emitted as `SKIPPED` (exit `10` from `append`) and `tests-long.sh` records its `PHASE: ... GAP`, never as a phase PASS.
 
 #### 3.3.0 PipeWire Contract Validator (`pw-live`)
 
@@ -359,6 +361,17 @@ Rules for the Pipe cells:
 - Capture→playback latency is per delivered generation; no global capture
   timestamp scalar is stored on the RT path.
 
+#### 3.4.1 Manual Criteria for Identity, Cabinet, Loopback and TruePeak Checks
+
+Each procedure records the cell fields listed above, its window and its result (`PASS`, `FAIL` or `GAP`). A missing field or an unrecorded limit is `GAP`, never `PASS`.
+
+- **D8 model and target identity after reconnect.** Record the model SHA-256, the IR SHA-256 (when a cabinet is used) and the playback node id before the reconnect and after the stream resumes. `PASS` when all three match their pre-reconnect values and `playback_trigger_errors == 0` in the window. Counters alone do not prove identity.
+- **D8 persistent trigger errors.** `playback_trigger_errors` is latched by telemetry as one warning per episode and is cleared on a clean poll. No error code is assigned. The teardown summary prints `trigger_err` only when that warning was emitted. A nonzero counter is `FAIL` for the cell; record the warning text and its timestamp.
+- **D10 / D13 cabinet scenario.** Record the cabinet type (WAV or NAM), host rate, quantum, event timestamps, and the `installed` and `retired` counts. `PASS` when the counts satisfy the Gate column of the cell.
+- **D12 physical loopback.** Record the interface model, the graph (node list), host rate, quantum, impulse position in samples, measured capture→playback offset in samples, and the reported latency in samples. `PASS` when the measured offset equals the reported latency within a tolerance recorded by the operator before the run. Without a hardware trace or a recorded tolerance the cell is `GAP`.
+- **D13 counters.** Record the per-class deadline violations (delivered-generation protocol, sampled 1/16) and the starvation count for the whole window. The cell passes when the run meets the D4 deadline gate and starvation is zero; any other count is `GAP` until the operator records a limit.
+- **TruePeak reported latency.** Record the published latency before and after the first control-loop sync. Both values must equal the limiter-inclusive formulas in the latency ADR (`initial_latency` at the negotiated initial rate and `control_loop_latency` with `latency_limiter_applied`, the rate/look-ahead actually installed by playback RT). `FAIL` if either value differs from its formula; `GAP` if the sync event is not recorded.
+
 ---
 
 ## 4. Build & Release Chain ([`utils/build-release.sh`](../utils/build-release.sh))
@@ -388,7 +401,7 @@ The operator (or external release automation) runs exactly three sequential comm
 
 ### 4.2 A/B Optimization Ceremony & Promotion Policy
 
-The A/B optimization ceremony (`utils/ab-opt-ceremony.sh` and `pipe_ab_opt compare`) evaluates DSP cycles across all canonical topologies (`wavenet_a1`, `wavenet_a2`, `lstm`) over at least 3 measured runs. `ab_opt_bench` drives the complete production cycle — SPA capture validation, `RtSwapHarness` DSP (`run_capture_dsp_pipeline` with smoothers/gate/CabSim/oversampling), recording pool enqueue and `DspBridge` playback delivery — while recycling recording slots outside the timed window, so PGO/BOLT profiles cover the Pipe-owned glue code rather than only the bare engine loop. The promotion rule operates on median `p99` cycles per topology with an explicit 1.0% margin (`PROMOTION_MARGIN_PCT = 1.0%`):
+The A/B optimization ceremony (`utils/ab-opt-ceremony.sh` and `pipe_ab_opt compare`) evaluates DSP cycles across all canonical topologies (`wavenet_a1`, `wavenet_a2`, `lstm`) over at least 3 measured runs. `ab_opt_bench` drives the complete production cycle — SPA capture validation, `RtSwapHarness` DSP (`run_capture_dsp_pipeline` with smoothers/gate/CabSim/oversampling), recording pool enqueue and `DspBridge` playback delivery — while recycling recording slots outside the timed window, so PGO/BOLT profiles cover the Pipe-owned glue code rather than only the bare engine loop. Measured blocks are counted as delivered only when the bridge returns a fresh generation whose frame count equals the DSP output; a capture failure, an undelivered block or a frame-count mismatch aborts the run (`frames_processed` is the sum of delivered frames). The promotion rule operates on median `p99` cycles per topology with an explicit 1.0% margin (`PROMOTION_MARGIN_PCT = 1.0%`):
 
 - **`PGO-ONLY`**: Satisfied when, for **all** topologies $t$:
   $$\text{median}(p99_{\text{pgo}}[t]) \le \text{median}(p99_{\text{plain}}[t]) \times (1 - 0.010)$$
@@ -510,6 +523,8 @@ During Phase 2, `src/bin/pgo_workload.rs` (with `pgo_workload/{cli,models,receip
 | **Model Topologies** | WaveNet A1, WaveNet A2, LSTM       | Equal (33.3% each)                   |
 | **Oversampling**     | Off, 2×, 4×                        | 60% / 20% / 20%                      |
 | **Cabinet IR**       | Enabled (Convolution), Bypass      | 70% / 30%                            |
+
+Each cell reads the `DspBridge` after every block through a fresh-generation reader. The receipt reports `bridge_frames` (frames published and consumed), `bridge_undelivered_blocks` and `bridge_frame_mismatch_blocks`; any undelivered block or count mismatch aborts the run. The bridge group is therefore judged on delivered frames, not on frames produced by the DSP.
 | **Noise Gate**       | Enabled, Disabled                  | 50% / 50%                            |
 | **Recording Pool**   | Enabled, Disabled                  | 50% / 50%                            |
 
@@ -613,6 +628,90 @@ The following contractual rules are enforced across test suites and CI checks:
 | **Release Provenance**       | `target/dist/build-receipt.json` records artifact SHA-256, git provenance, locked engine provenance, and PGO/BOLT optimization evidence; reconciled fail-closed via `pipe_long_receipt build-status`.                                                                                                                                                                                                                                                | `src/receipt/build.rs`, `utils/build-release.sh`                  |
 | **Strict Release Preflight** | `--strict` fails in `env_verify` when the A/B ceremony receipt is absent/invalid (before PGO/BOLT); BOLT live profiling requires the launch PID's capture node `node.id` (resolved through its PipeWire clients) and plays the signal to that exact node.                                                                                                                                                                                            | `utils/build-release.sh`                                          |
 | **Metrology Tail Precision** | E2E latency gate enforces conservative histogram bounds (`p99_source=histogram`) with monotonic percentiles (`p50 <= p99 <= p999 <= max`, clamped to the exact maximum at the consumer); exact reservoir samples are labeled for coverage (`p99_exact_coverage=full\|partial`). Testing and heap-audit builds measure every playback callback; the gate requires at least 500 samples for p99 and reports `p999_ns=insufficient_samples` below 1000. | `tests/pw_integration.rs`, `src/standalone/rt_setup/telemetry.rs` |
+
+### 6.1 End-to-End Cycle Timing Protocol
+
+**Cycle definition.** A measured end-to-end cycle is one *delivered* bridge
+generation: the interval from the capture callback start timestamp stamped in
+that generation (`capture_tsc`, monotonic TSC nanoseconds) to the playback end
+timestamp captured when the same generation is copied to the SPA output buffer
+and the playback callback completes. The sampled DSP core time (`2. DSP Core`)
+is a separate histogram; end-to-end timing never substitutes the sampled DSP
+stage for the full callback path. Generations rejected as stale-epoch, muted,
+missing/starvation or intentional-silence blocks are not delivered Fresh cycles
+and are excluded from this metric.
+
+**Deadline.** The deadline is the stream's own nominal quantum period, computed
+from the geometry published by the capture callback per processed generation
+(`StreamStatusFlags::publish_capture_cycle`, keyed by the capture start
+timestamp):
+
+`deadline_ns = floor(n_samples * 1_000_000_000 / rate)`
+
+where `n_samples` and `rate` are copied into the same capture-cycle stamp as the
+class, and no global fallback geometry is borrowed for a delivered cycle. A
+sample is a deadline violation if and only if `e2e_nanos > deadline_ns`;
+`e2e_nanos == deadline_ns` is not a violation. While geometry is missing or the
+stamp was overwritten (lookup miss), the cycle is recorded in the dedicated
+`unattributed` class with rate/quantum `0`, no violation, and the reported
+deadline remains `0`.
+
+**Classes and precedence.** Each delivered cycle with a valid stamp is assigned
+to exactly one class using the fixed precedence
+`renegotiation > swap > recording > normal`:
+
+- `normal`: steady-state quantum with no transition signal.
+- `swap`: `structural_applied > 0` in the capture prologue (resampler, cab-sim,
+  neural cabinet, model/slimmable or oversampling swap) or a bridge epoch
+  change relative to the previous processed capture cycle.
+- `recording`: the recording transport has a producer and the recording
+  failure flag is clear for the quantum.
+- `renegotiation`: the active host rate changed relative to the previous
+  processed capture cycle.
+- `unattributed`: **GAP**. A delivered cycle whose capture-cycle stamp is
+  missing or overwritten (table wrap) is counted here, never as `normal`, and
+  has no deadline.
+- `queue_full`: **GAP**. When the bridge writer skips a publication because the
+  previous generation is still unconsumed, it increments the bridge drop
+  counter but the skipped generation is never delivered to playback and no
+  public per-delivered-cycle queue-full signal exists; the class slot is
+  reserved and stays empty in production.
+
+The capture callback publishes the class and geometry in a fixed 16-slot
+lock-free atomic table keyed by the generation's capture timestamp; no
+allocation, lock or channel is added to either RT path. A slot overwritten after
+16 newer cycles misses the lookup and playback records the cycle as
+`unattributed` (with zero geometry). Collection uses `Acquire` on the packed
+stamp/class validation and saturating counters.
+
+**Sampling.** Production measures one playback callback in 16 (`(count & 0xF) == 0`);
+testing and heap-audit builds measure every callback. `N` is therefore the
+number of *sampled cycles* in the telemetry window, not the total number of
+callback invocations. The global `e2e_hist`, the optional exact reservoir, and
+the per-class `e2e_class_metrics` buckets all receive the same sampled cycles.
+
+**Reported fields.** Each class publishes a log-linear `LatencyHistogram` whose
+sampled count `N`, exact maximum, p99 and p999 are reported off-RT in the
+latency breakdown (percentiles clamped monotonically to the exact maximum), plus
+a per-class `violations` count and the shared stream-derived `deadline_ns`.
+Load context stays separate: the DSP core histogram and the 85 %-of-period
+overload counter, adaptive-compute state, xruns/buffer misses and playback
+scheduling/thread-divergence fields are reported alongside the timing window.
+Platform provenance (architecture, OS, kernel, CPU features, host library
+version, RT policy/affinity and huge-page state) comes from the diagnostic
+system snapshot and RT telemetry; no wall-clock load average is synthesized.
+
+**Error / GAP policy.** Missing rate or quantum geometry, an unmatched or
+overwritten capture-class stamp and queue-full cycles are never assigned an
+invented deadline or class: missing stamps are recorded in the `unattributed`
+GAP bucket with no deadline, non-delivered silence/stale/muted generations are
+excluded, and only delivered Fresh cycles with geometry enter the per-class
+deadline-violation counters.
+
+**Measurement scope.** Hosted CI runs are smoke checks only: they validate the
+protocol and functional accounting on shared runners, which cannot certify
+timing. Any deadline or tail-latency claim requires isolated-host measurement
+by the operator with the target hardware, real-time scheduling and audio graph.
 
 ---
 

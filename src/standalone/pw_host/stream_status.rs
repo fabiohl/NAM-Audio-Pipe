@@ -11,7 +11,168 @@
 #[cfg(any(feature = "testing", feature = "heap-audit"))]
 use neural_amp_modeler_rs::dsp::telemetry::ExactLatencyReservoir;
 use neural_amp_modeler_rs::dsp::telemetry::LatencyHistogram;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
+use std::sync::{Mutex, PoisonError};
+
+/// Number of lock-free capture-cycle classification slots kept between the
+/// capture and playback RT callbacks.
+const CAPTURE_CYCLE_STAMP_SLOTS: usize = 16;
+/// Low 60 bits of a capture timestamp held in a packed cycle stamp.
+const CAPTURE_CYCLE_STAMP_MASK: u64 = (1u64 << 60) - 1;
+
+/// Per-cycle end-to-end timing classes.
+///
+/// A delivered cycle is assigned to exactly one class using the fixed
+/// precedence `Renegotiation > Swap > Recording > Normal`. A delivered cycle
+/// whose capture-cycle stamp is missing or was overwritten is assigned to the
+/// explicit `Unattributed` class with no deadline (a GAP, never `Normal`).
+/// `QueueFull` is reserved for a cycle whose bridge publication was skipped
+/// because the previous generation was still unconsumed; the public bridge API
+/// exposes no per-delivered-cycle queue-full signal, so that class is
+/// documented as a GAP and stays empty in production.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum E2eCycleClass {
+    /// Steady-state quantum with no transition, swap or recording enqueue.
+    Normal = 0,
+    /// Structural swap applied in the capture prologue or bridge epoch change.
+    Swap = 1,
+    /// Bridge write skipped on queue full (GAP: not observable on delivered cycles).
+    QueueFull = 2,
+    /// Recording transport was active for the quantum.
+    Recording = 3,
+    /// Host sample rate changed relative to the previous processed capture cycle.
+    Renegotiation = 4,
+    /// Missing or overwritten capture-cycle geometry (GAP, no deadline).
+    Unattributed = 5,
+}
+
+impl E2eCycleClass {
+    /// Number of classes (array length of [`StreamStatusFlags::e2e_class_metrics`]).
+    pub const COUNT: usize = 6;
+
+    /// All classes in declaration order.
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Normal,
+        Self::Swap,
+        Self::QueueFull,
+        Self::Recording,
+        Self::Renegotiation,
+        Self::Unattributed,
+    ];
+
+    /// Stable array index for this class.
+    #[must_use]
+    #[inline(always)]
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Resolves a stable array index back to a class.
+    #[must_use]
+    #[inline(always)]
+    pub const fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::Normal),
+            1 => Some(Self::Swap),
+            2 => Some(Self::QueueFull),
+            3 => Some(Self::Recording),
+            4 => Some(Self::Renegotiation),
+            5 => Some(Self::Unattributed),
+            _ => None,
+        }
+    }
+
+    /// Human-readable class label used in off-RT telemetry.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Swap => "swap",
+            Self::QueueFull => "queue_full",
+            Self::Recording => "recording",
+            Self::Renegotiation => "renegotiation",
+            Self::Unattributed => "unattributed",
+        }
+    }
+}
+
+/// Per-class end-to-end cycle timing histogram and deadline violations.
+///
+/// `hist` provides the sampled cycle count (N), exact maximum, p99 and p999;
+/// `violations` counts sampled cycles whose end-to-end time exceeded the
+/// stream's own quantum period (`n_samples / host_rate`). Both are updated
+/// with `Relaxed` atomics and no allocation from the playback RT callback.
+#[repr(align(128))]
+pub struct E2eCycleMetrics {
+    /// End-to-end latency histogram for this cycle class.
+    pub hist: LatencyHistogram,
+    /// Sampled cycles whose end-to-end time was strictly greater than the deadline.
+    pub violations: AtomicU64,
+}
+
+impl Default for E2eCycleMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl E2eCycleMetrics {
+    /// Creates a zeroed per-class metric.
+    #[cold]
+    pub fn new() -> Self {
+        Self {
+            hist: LatencyHistogram::new(),
+            violations: AtomicU64::new(0),
+        }
+    }
+
+    /// Sampled cycle count in the current window.
+    #[must_use]
+    #[inline(always)]
+    pub fn count(&self) -> u64 {
+        self.hist.total_count()
+    }
+
+    /// Exact maximum end-to-end time in nanoseconds (0 when empty).
+    #[must_use]
+    #[inline(always)]
+    pub fn max_ns(&self) -> u64 {
+        self.hist.get_exact_max()
+    }
+
+    /// Deadline violation count in the current window.
+    #[must_use]
+    #[inline(always)]
+    pub fn violations(&self) -> u64 {
+        self.violations.load(Ordering::Relaxed)
+    }
+
+    /// Clears the histogram and the violation counter (off-RT telemetry reset).
+    pub fn reset(&self) {
+        self.hist.reset();
+        self.violations.store(0, Ordering::Relaxed);
+    }
+
+    #[inline(always)]
+    fn note_violation(&self) {
+        let _ = self
+            .violations
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                Some(v.saturating_add(1))
+            });
+    }
+}
+
+/// Class and capture geometry of one processed capture cycle, as published
+/// for its generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CaptureCycleStamp {
+    pub(crate) class: E2eCycleClass,
+    pub(crate) rate: u32,
+    pub(crate) n_samples: u32,
+}
 
 /// Host audio streaming telemetry, format latches, and clock synchronization.
 ///
@@ -38,6 +199,18 @@ pub struct StreamStatusFlags {
     /// Uses the log-linear [`LatencyHistogram`] (≤ 12.5 % error) so the E2E gate
     /// can be relative to the host quantum instead of snapping to a power of two.
     pub e2e_hist: LatencyHistogram,
+
+    /// Per-class end-to-end timing breakdown indexed by [`E2eCycleClass::index`].
+    ///
+    /// Additive to [`Self::e2e_hist`]: every sampled delivered cycle is recorded
+    /// in the global histogram and in exactly one class bucket. Precedence when
+    /// several class signals coincide is `Renegotiation > Swap > Recording > Normal`.
+    pub e2e_class_metrics: [E2eCycleMetrics; E2eCycleClass::COUNT],
+
+    /// Deadline in nanoseconds derived from the stream's own nominal quantum
+    /// period (`n_samples / host_rate`, floored to nanoseconds) for the last
+    /// sampled end-to-end cycle. `0` until a valid rate and quantum are published.
+    pub e2e_deadline_ns: AtomicU64,
 
     /// Exact-sample companion to [`Self::e2e_hist`], holding the most recent E2E
     /// samples so the harness can report true percentiles. The log-linear
@@ -158,6 +331,10 @@ pub struct StreamStatusFlags {
     /// and playback accepts only blocks matching the current epoch.
     pub bridge_epoch: AtomicU64,
 
+    /// Serializes off-RT epoch transitions so the odd/even seqlock window has a
+    /// single writer. The RT paths never take this lock.
+    transition_writer: Mutex<()>,
+
     /// Count of stale-epoch bridge blocks rejected and acknowledged at playback.
     pub playback_stale_epoch_blocks: AtomicU32,
 
@@ -172,6 +349,12 @@ pub struct StreamStatusFlags {
     /// Algorithmic latency in native model samples of the oversampling stage currently applied on the RT audio thread
     /// (`0` when bypassed / Off, `12` for X2, `18` for X4). Updated with `Ordering::Release` in `install_os_pair`.
     pub applied_oversample_latency: AtomicU32,
+
+    /// Sample rate and latency of the playback output limiter installed on the
+    /// RT thread, packed as `(rate << 32) | latency` (`0` = none published).
+    /// Written with `Ordering::Release` only after the swap; never a prepared
+    /// limiter still waiting in the install ring.
+    pub applied_limiter: AtomicU64,
 
     /// Sample rate of the model actually installed behind the applied resampler
     /// (`0` = not published yet). Updated off-/RT with `Ordering::Release` when
@@ -204,6 +387,20 @@ pub struct StreamStatusFlags {
     pub playback_host_ticks: AtomicU64,
     /// Host clock `time.delay` from the last playback stream time() call (ticks).
     pub playback_host_delay: AtomicI64,
+
+    /// Lock-free capture-cycle class stamps, packed as
+    /// `(class_index << 60) | (capture_tsc & CAPTURE_CYCLE_STAMP_MASK)`.
+    /// Single writer: capture RT callback; single reader: playback RT callback.
+    capture_cycle_stamps: [AtomicU64; CAPTURE_CYCLE_STAMP_SLOTS],
+    /// Capture geometry of each stamp slot, packed as `(rate << 32) | n_samples`.
+    /// Written before its stamp and validated against it on lookup.
+    capture_cycle_geometry: [AtomicU64; CAPTURE_CYCLE_STAMP_SLOTS],
+    /// Monotonic capture-cycle sequence selecting the next stamp slot.
+    capture_cycle_seq: AtomicU32,
+    /// Bridge epoch observed on the previous processed capture cycle.
+    capture_last_epoch: AtomicU64,
+    /// Host sample rate observed on the previous processed capture cycle.
+    capture_last_rate: AtomicU32,
 }
 
 impl Default for StreamStatusFlags {
@@ -222,6 +419,8 @@ impl StreamStatusFlags {
             playback_hist: LatencyHistogram::new(),
             dsp_hist: LatencyHistogram::new(),
             e2e_hist: LatencyHistogram::new(),
+            e2e_class_metrics: core::array::from_fn(|_| E2eCycleMetrics::new()),
+            e2e_deadline_ns: AtomicU64::new(0),
             #[cfg(any(feature = "testing", feature = "heap-audit"))]
             e2e_exact: ExactLatencyReservoir::new(),
             playback_bridge_starvation: AtomicU32::new(0),
@@ -242,10 +441,12 @@ impl StreamStatusFlags {
             playback_active: AtomicU32::new(1),
             format_contract_ok: AtomicU32::new(1),
             bridge_epoch: AtomicU64::new(0),
+            transition_writer: Mutex::new(()),
             playback_stale_epoch_blocks: AtomicU32::new(0),
             applied_resampler_latency: AtomicU32::new(0),
             applied_cabsim_latency: AtomicU32::new(0),
             applied_oversample_latency: AtomicU32::new(0),
+            applied_limiter: AtomicU64::new(0),
             applied_nam_rate: AtomicU32::new(0),
             latency_sequence: AtomicU64::new(0),
             #[cfg(any(feature = "testing", feature = "heap-audit"))]
@@ -257,6 +458,158 @@ impl StreamStatusFlags {
             playback_host_now: AtomicI64::new(0),
             playback_host_ticks: AtomicU64::new(0),
             playback_host_delay: AtomicI64::new(0),
+            capture_cycle_stamps: [const { AtomicU64::new(0) }; CAPTURE_CYCLE_STAMP_SLOTS],
+            capture_cycle_geometry: [const { AtomicU64::new(0) }; CAPTURE_CYCLE_STAMP_SLOTS],
+            capture_cycle_seq: AtomicU32::new(0),
+            capture_last_epoch: AtomicU64::new(0),
+            capture_last_rate: AtomicU32::new(0),
+        }
+    }
+
+    /// Derives the end-to-end deadline in nanoseconds from the stream's own
+    /// nominal quantum period: `floor(n_samples * 1_000_000_000 / rate)`.
+    ///
+    /// Returns `None` while either geometry value is still unpublished (`0`),
+    /// so no constant threshold is ever substituted for missing stream state.
+    #[must_use]
+    #[inline]
+    pub fn e2e_deadline_nanos(rate: u32, n_samples: u32) -> Option<u64> {
+        if rate == 0 || n_samples == 0 {
+            return None;
+        }
+        Some((n_samples as u64).saturating_mul(1_000_000_000) / rate as u64)
+    }
+
+    /// Applies the fixed class precedence for a captured cycle.
+    ///
+    /// `Renegotiation > Swap > Recording > Normal`; `QueueFull` is not emitted
+    /// here because queue-full drops are not delivered cycles (documented GAP).
+    #[must_use]
+    #[inline]
+    pub(crate) const fn classify_capture_cycle(
+        renegotiation: bool,
+        swap: bool,
+        recording: bool,
+    ) -> E2eCycleClass {
+        if renegotiation {
+            E2eCycleClass::Renegotiation
+        } else if swap {
+            E2eCycleClass::Swap
+        } else if recording {
+            E2eCycleClass::Recording
+        } else {
+            E2eCycleClass::Normal
+        }
+    }
+
+    /// Publishes the classification metadata of one processed capture cycle so
+    /// the playback callback can attribute the delivered generation by its
+    /// capture timestamp.
+    ///
+    /// Called once per processed capture quantum. Lock-free and allocation-free:
+    /// one packed atomic store into a 16-slot ring plus three `Relaxed` scalar
+    /// updates. A slot overwritten after 16 newer cycles simply misses the
+    /// lookup, which falls back to [`E2eCycleClass::Normal`] on playback.
+    #[inline]
+    pub(crate) fn publish_capture_cycle(
+        &self,
+        capture_tsc: u64,
+        current_host_rate: u32,
+        n_samples: u32,
+        bridge_epoch: u64,
+        structural_applied: usize,
+        recording_active: bool,
+    ) {
+        if capture_tsc == 0 {
+            return;
+        }
+        let previous_epoch = self.capture_last_epoch.load(Ordering::Relaxed);
+        let previous_rate = self.capture_last_rate.load(Ordering::Relaxed);
+        self.capture_last_epoch
+            .store(bridge_epoch, Ordering::Relaxed);
+        self.capture_last_rate
+            .store(current_host_rate, Ordering::Relaxed);
+
+        let renegotiation = previous_rate != 0 && previous_rate != current_host_rate;
+        let swap = structural_applied > 0 || previous_epoch != bridge_epoch;
+        let class = Self::classify_capture_cycle(renegotiation, swap, recording_active);
+
+        let seq = self
+            .capture_cycle_seq
+            .load(Ordering::Relaxed)
+            .wrapping_add(1);
+        self.capture_cycle_seq.store(seq, Ordering::Relaxed);
+        let slot = (seq as usize) & (CAPTURE_CYCLE_STAMP_SLOTS - 1);
+        let packed = ((class.index() as u64) << 60) | (capture_tsc & CAPTURE_CYCLE_STAMP_MASK);
+        let geometry = (u64::from(current_host_rate) << 32) | u64::from(n_samples);
+        if let (Some(stamp), Some(geo)) = (
+            self.capture_cycle_stamps.get(slot),
+            self.capture_cycle_geometry.get(slot),
+        ) {
+            // Invalidate the slot first, so a reader that overlaps this write
+            // can never pair the old stamp with the new geometry.
+            stamp.store(0, Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Release);
+            geo.store(geometry, Ordering::Relaxed);
+            stamp.store(packed, Ordering::Release);
+        }
+    }
+
+    /// Looks up the class and capture geometry published for the generation whose
+    /// capture timestamp is `capture_tsc`. Returns `None` when the stamp was not
+    /// published, was overwritten, or was overwritten while being read; the caller
+    /// then treats the cycle as unattributed (no deadline is borrowed from another).
+    #[must_use]
+    #[inline]
+    pub(crate) fn lookup_capture_cycle(&self, capture_tsc: u64) -> Option<CaptureCycleStamp> {
+        let key = capture_tsc & CAPTURE_CYCLE_STAMP_MASK;
+        for (stamp, geo) in self
+            .capture_cycle_stamps
+            .iter()
+            .zip(self.capture_cycle_geometry.iter())
+        {
+            let packed = stamp.load(Ordering::Acquire);
+            if packed == 0 || (packed & CAPTURE_CYCLE_STAMP_MASK) != key {
+                continue;
+            }
+            let geometry = geo.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if stamp.load(Ordering::Relaxed) != packed {
+                return None;
+            }
+            return Some(CaptureCycleStamp {
+                class: E2eCycleClass::from_index((packed >> 60) as usize)?,
+                rate: (geometry >> 32) as u32,
+                n_samples: geometry as u32,
+            });
+        }
+        None
+    }
+
+    /// Records one sampled end-to-end cycle in the global histogram and in the
+    /// selected class bucket, counting a deadline violation when
+    /// `e2e_nanos > deadline` (equality is not a violation).
+    ///
+    /// The deadline is derived from `rate` and `n_samples`; when either is
+    /// unknown the sample is still recorded but no violation is counted.
+    #[inline]
+    pub fn record_e2e_cycle(
+        &self,
+        class: E2eCycleClass,
+        e2e_nanos: u64,
+        rate: u32,
+        n_samples: u32,
+    ) {
+        self.e2e_hist.record(e2e_nanos);
+        let deadline = Self::e2e_deadline_nanos(rate, n_samples);
+        self.e2e_deadline_ns
+            .store(deadline.unwrap_or(0), Ordering::Relaxed);
+        let Some(metrics) = self.e2e_class_metrics.get(class.index()) else {
+            return;
+        };
+        metrics.hist.record(e2e_nanos);
+        if deadline.is_some_and(|deadline| e2e_nanos > deadline) {
+            metrics.note_violation();
         }
     }
 
@@ -301,6 +654,22 @@ impl StreamStatusFlags {
                 return (res, cab, os);
             }
         }
+    }
+
+    /// Publishes the limiter actually installed on the playback RT thread.
+    #[inline(always)]
+    pub fn publish_applied_limiter(&self, rate: u32, latency: u32) {
+        self.applied_limiter.store(
+            (u64::from(rate) << 32) | u64::from(latency),
+            Ordering::Release,
+        );
+    }
+
+    /// Returns `(sample_rate, latency_samples)` of the applied playback limiter.
+    #[inline]
+    pub fn read_applied_limiter(&self) -> (u32, u32) {
+        let packed = self.applied_limiter.load(Ordering::Acquire);
+        ((packed >> 32) as u32, packed as u32)
     }
 
     /// Atomically updates resampler latency and the coherent latency snapshots.
@@ -416,11 +785,35 @@ impl StreamStatusFlags {
         self.playback_trigger_errors.store(0, Ordering::Relaxed);
     }
 
-    /// Increments the observable stream epoch after a mute/unmute or active
-    /// state transition. Off-RT only (format/state listeners).
-    #[inline]
-    pub(crate) fn advance_bridge_epoch(&self) {
+    /// Applies one latch transition as a seqlock write section of the bridge epoch.
+    ///
+    /// Off-RT only; writers are serialized by `transition_writer`. The epoch is
+    /// odd while `apply` runs, and playback accepts nothing read in that window.
+    /// When `apply` reports a change the epoch ends at the next even value (net
+    /// +2), making every block captured before the transition stale. When nothing
+    /// changed, the epoch returns to its previous value so repeated identical
+    /// events never discard audio.
+    pub(crate) fn publish_transition(&self, apply: impl FnOnce(&Self) -> bool) -> bool {
+        let _writer = self
+            .transition_writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         self.bridge_epoch.fetch_add(1, Ordering::AcqRel);
+        let changed = apply(self);
+        if changed {
+            self.bridge_epoch.fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.bridge_epoch.fetch_sub(1, Ordering::AcqRel);
+        }
+        changed
+    }
+
+    /// Makes every block captured before this call stale without touching any
+    /// latch. RT-safe: a single atomic add that preserves the parity of an
+    /// in-flight transition.
+    #[inline(always)]
+    pub fn invalidate_bridge_epoch(&self) {
+        self.bridge_epoch.fetch_add(2, Ordering::AcqRel);
     }
 
     /// Current stream epoch read by the capture producer at callback start and
@@ -439,12 +832,30 @@ impl StreamStatusFlags {
     /// when (and if) they negotiate a format.
     #[inline]
     pub fn reset_format_contract(&self) {
-        let capture_previous = self.capture_format_ok.swap(1, Ordering::AcqRel);
-        let playback_previous = self.playback_format_ok.swap(1, Ordering::AcqRel);
-        let aggregate_previous = self.format_contract_ok.swap(1, Ordering::AcqRel);
-        if capture_previous != 1 || playback_previous != 1 || aggregate_previous != 1 {
-            self.advance_bridge_epoch();
+        self.publish_transition(|status| {
+            let capture_previous = status.capture_format_ok.swap(1, Ordering::AcqRel);
+            let playback_previous = status.playback_format_ok.swap(1, Ordering::AcqRel);
+            let aggregate_previous = status.format_contract_ok.swap(1, Ordering::AcqRel);
+            capture_previous != 1 || playback_previous != 1 || aggregate_previous != 1
+        });
+    }
+
+    /// Returns the bridge epoch when audio is unmuted and no transition overlaps
+    /// the read; `None` otherwise.
+    ///
+    /// Seqlock reader: the epoch must be even before and after the latch loads,
+    /// so playback accepts blocks stamped with the returned value only while that
+    /// epoch's latch state is final.
+    #[inline(always)]
+    pub fn stable_unmuted_epoch(&self) -> Option<u64> {
+        let before = self.bridge_epoch.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
         }
+        let unmuted = self.is_audio_unmuted();
+        fence(Ordering::Acquire);
+        let after = self.bridge_epoch.load(Ordering::Relaxed);
+        (unmuted && before == after).then_some(before)
     }
 
     /// Whether audio is unmuted across both streams (capture and playback format contracts
@@ -458,6 +869,6 @@ impl StreamStatusFlags {
     }
 }
 
-#[cfg(all(test, any(feature = "testing", feature = "heap-audit")))]
+#[cfg(test)]
 #[path = "stream_status_test.rs"]
 mod tests;

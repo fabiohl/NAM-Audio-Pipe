@@ -31,7 +31,7 @@ pub(super) use slimmable_os::{handle_oversample_rebuild, handle_slimmable_rebuil
 /// build failure for generation N suppresses further attempts until a newer
 /// request (higher generation) arrives, capping the retry storm at one
 /// allocation + one `log::error!` per generation.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(super) struct RebuildFailureTracker {
     /// Last oversample build generation that failed (`0` = none).
     pub(super) os_failed_generation: u64,
@@ -45,6 +45,35 @@ pub(super) struct RebuildFailureTracker {
     pub(super) slimmable_full_retry_generation: u64,
     /// Delivery attempts already spent for `slimmable_full_retry_generation`.
     pub(super) slimmable_full_retry_attempts: u32,
+    /// Cabinet payload built for the current request and still waiting for channel space.
+    pub(super) cabsim_retained: Option<RetainedCab>,
+}
+
+/// A cabinet payload already built for one request generation.
+///
+/// When the RT channel is full the payload is kept here and re-offered on the
+/// next control tick, so the same request is never rebuilt. Retention is bounded
+/// to one payload; a payload whose generation has been superseded is dropped.
+pub(super) enum RetainedCab {
+    /// Cab-sim IR pair (or bypass) with the latency reported on delivery.
+    Ir {
+        latency: u32,
+        payload: Box<neural_amp_modeler_rs::common::spsc::CabSimSwapPayload>,
+    },
+    /// Neural cabinet slot (or failure notice) with the latency reported on delivery.
+    Nam {
+        latency: u32,
+        payload: crate::standalone::cabinet::PipeCabNamPayload,
+    },
+}
+
+impl RetainedCab {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Ir { payload, .. } => payload.generation,
+            Self::Nam { payload, .. } => payload.generation,
+        }
+    }
 }
 
 #[cfg(test)]

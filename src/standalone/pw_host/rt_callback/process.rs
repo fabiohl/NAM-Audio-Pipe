@@ -53,6 +53,8 @@ pub(crate) struct RtDspParts<'a> {
     pub rt_status: &'a RtStatusFlags,
     pub recording_meta_sent: &'a mut bool,
     pub recording_meta_rate: &'a mut u32,
+    /// Structural swaps applied by the capture prologue for this quantum.
+    pub structural_applied: usize,
 }
 
 pub(crate) fn assemble_rt_dsp<'a>(
@@ -172,6 +174,7 @@ pub(crate) fn assemble_rt_dsp<'a>(
         rt_status,
         recording_meta_sent,
         recording_meta_rate,
+        structural_applied: 0,
     }
 }
 
@@ -203,6 +206,7 @@ pub fn process_dsp_buffer(
         rt_status: rt_status_for_process,
         recording_meta_sent,
         recording_meta_rate,
+        structural_applied,
     } = rt;
 
     let mut _buf = match stream.dequeue_buffer() {
@@ -312,6 +316,16 @@ pub fn process_dsp_buffer(
             recording_meta_sent,
             recording_meta_rate,
             recording_failed,
+        );
+        let recording_active = recording_sender.has_producer()
+            && !recording_failed.is_some_and(|failed| failed.load(Ordering::Acquire));
+        stream_status.publish_capture_cycle(
+            t_cap_start,
+            current_host_rate,
+            n_samples as u32,
+            bridge_epoch,
+            structural_applied,
+            recording_active,
         );
 
         let should_measure = (*frame_count & 0xF) == 0;

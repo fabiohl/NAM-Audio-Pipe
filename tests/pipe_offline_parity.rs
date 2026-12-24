@@ -13,8 +13,12 @@
 //!
 //! Coverage: WaveNet A1, SlimmableContainer A2 and LSTM at 48 kHz (native,
 //! resampler bypass) with a contract-level hard gate, plus resampled-path
-//! gates at 44.1 kHz and 96 kHz (see [`RATES`] for why resampled rates cannot
-//! carry a sample-accurate oracle gate).
+//! gates at 44.1 kHz and 96 kHz (see [`RATES`]). Cross-rate reference
+//! conversion uses the independent `f64` linear-phase polyphase sinc oracle
+//! (`neural_amp_modeler_rs::testing::f64_resampler`), never the production
+//! resampler. Resampled-rate gates and historical measurements below remain
+//! unchanged for traceability; re-qualification with the independent oracle is
+//! an operator Q1 measurement (`GAP` until executed).
 //!
 //! ## Host-qualified native gate
 //!
@@ -58,6 +62,7 @@ use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::loader::nam_json::{NamModelData, parse_nam_json};
 use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
+use neural_amp_modeler_rs::testing::f64_resampler::F64PolyphaseResampler;
 use neural_amp_modeler_rs::testing::perceptual::{compute_esr, compute_snr_db};
 use neural_amp_modeler_rs::testing::reference_oracle::{PrecisionConfig, oracle_forward};
 
@@ -75,10 +80,37 @@ const WARMUP_48K: usize = 24_000;
 /// Compared tail length (host-rate samples) — long enough to be representative,
 /// short enough to stay past any cold-start history mismatch.
 const MEASURE: usize = 4_096;
+/// Extra model-rate samples appended after the measured tail so that the
+/// trailing comparison window is fully post-warmup at every host rate (the
+/// host-rate window is `MEASURE` samples regardless of the rate).
+const STIM_TAIL_48K: usize = 2_048;
 /// Extra host-rate samples trimmed from the tail after latency alignment.
 const EDGE_GUARD: usize = 32;
-/// Sweep amplitude — matches the engine's calibrated oracle-test stimulus.
-const SWEEP_AMPLITUDE: f64 = 0.3;
+/// Diagnostic-only fixed shift (host samples) reported next to the best alignment.
+const DIAG_SHIFT: isize = 34;
+
+/// Log-free sine sweep `f0 → f1` with a given amplitude.
+#[derive(Debug, Clone, Copy)]
+struct Sweep {
+    f0: f64,
+    f1: f64,
+    amplitude: f64,
+}
+
+/// Left stimulus: 220→880 Hz, amplitude 0.3 (engine oracle-test stimulus).
+const SWEEP_L: Sweep = Sweep {
+    f0: 220.0,
+    f1: 880.0,
+    amplitude: 0.3,
+};
+
+/// Right stimulus: distinct band and amplitude, so a swapped, truncated or
+/// duplicated channel cannot satisfy both gates.
+const SWEEP_R: Sweep = Sweep {
+    f0: 330.0,
+    f1: 1320.0,
+    amplitude: 0.2,
+};
 
 /// `(label, fixture, hard ESR gate at native 48 kHz on x86_64)`.
 ///
@@ -168,36 +200,48 @@ fn sha256_file(path: &Path) -> String {
         .collect()
 }
 
-/// Log-free sine sweep (220→880 Hz) matching the engine oracle-test stimulus.
-fn gen_sweep(n: usize, sample_rate: f64) -> Vec<f32> {
+/// Digest registered for `models/<fixture>` in `tests/fixtures/.manifest.sha256`.
+fn manifested_sha256(fixture: &str) -> String {
+    let manifest = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/.manifest.sha256"),
+    )
+    .expect("read fixture manifest");
+    let wanted = format!("models/{fixture}");
+    manifest
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .find_map(|l| {
+            let (sha, path) = l.split_once("  ")?;
+            (path == wanted).then(|| sha.to_string())
+        })
+        .unwrap_or_else(|| panic!("{fixture} is not registered in the fixtures manifest"))
+}
+
+/// Log-free sine sweep matching the engine oracle-test stimulus family.
+fn gen_sweep(n: usize, sample_rate: f64, sweep: Sweep) -> Vec<f32> {
     let duration = n as f64 / sample_rate;
     (0..n)
         .map(|i| {
             let t = i as f64 / sample_rate;
-            let phase =
-                2.0 * std::f64::consts::PI * (220.0 * t + 0.5 * (880.0 - 220.0) * t * t / duration);
-            (phase.sin() * SWEEP_AMPLITUDE) as f32
+            let phase = 2.0
+                * std::f64::consts::PI
+                * (sweep.f0 * t + 0.5 * (sweep.f1 - sweep.f0) * t * t / duration);
+            (phase.sin() * sweep.amplitude) as f32
         })
         .collect()
 }
 
-/// Converts a mono signal `from_sr → to_sr` in one shot with a fresh, zero-state
-/// resampler (identical to the adapter state at activation). Equal rates map to
-/// the engine bypass (plain copy, no added latency).
+/// Converts a mono signal `from_sr → to_sr` with the independent `f64`
+/// linear-phase polyphase oracle (center-aligned, zero group delay). Equal
+/// rates map to a plain copy. The streaming production resampler is kept only
+/// for `resampler_latency_samples`, never used as the oracle.
 fn reference_resample(signal: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
     if from_sr == to_sr {
         return signal.to_vec();
     }
-    let mut rs = NamResampler::new(to_sr, from_sr)
-        .unwrap_or_else(|e| panic!("reference_resample {from_sr} → {to_sr} failed: {e}"));
-    let est = (signal.len() as f64 * to_sr as f64 / from_sr as f64).ceil() as usize + 512;
-    let mut out_l = vec![0.0f32; est];
-    let mut out_r = vec![0.0f32; est];
-    let n = rs
-        .process_output_mono(signal, &mut out_l, &mut out_r)
-        .samples_written;
-    out_l.truncate(n);
-    out_l
+    F64PolyphaseResampler::new(from_sr, to_sr)
+        .unwrap_or_else(|e| panic!("independent f64 oracle {from_sr} → {to_sr} failed: {e}"))
+        .resample_f32(signal)
 }
 
 fn resampler_latency_samples(host_sr: u32, nam_sr: u32) -> usize {
@@ -344,45 +388,72 @@ fn cpp_expected(
     reference_resample(&calibrated, MODEL_RATE, host_rate)
 }
 
-/// Aligns `produced` against `expected`, measures the steady-state tail, prints
-/// the `// Measured:` evidence and enforces the contract gates.
-fn compare_curves(
-    label: &str,
+/// ESR/SNR of one candidate integer shift over the trailing `MEASURE` window.
+/// Returns `None` when the window would not be fully post-warmup in produced
+/// coordinates (a window that starts inside the transient is not evidence).
+fn window_metrics(
+    produced: &[f32],
+    expected: &[f32],
+    shift: isize,
+    warm: usize,
+) -> Option<(f64, f64)> {
+    let overlap_end = produced.len().min(expected.len());
+    let (a, b) = shift_pair(&produced[..overlap_end], &expected[..overlap_end], shift);
+    let end = a.len().checked_sub(EDGE_GUARD)?;
+    let start = end.checked_sub(MEASURE)?;
+    let produced_start = start + shift.min(0).unsigned_abs();
+    if produced_start < warm {
+        return None;
+    }
+    Some((
+        compute_esr(&b[start..end], &a[start..end]),
+        compute_snr_db(&b[start..end], &a[start..end]),
+    ))
+}
+
+/// Best integer alignment within `latency ± 16`, minimising ESR over the
+/// post-warmup window. Returns `(shift, esr, snr_db)`.
+fn align_tail(
+    produced: &[f32],
+    expected: &[f32],
+    latency: usize,
+    warm: usize,
+) -> Option<(isize, f64, f64)> {
+    let mut best: Option<(isize, f64, f64)> = None;
+    for sh in -(latency as isize) - 16..=(latency as isize) + 16 {
+        let Some((esr, snr)) = window_metrics(produced, expected, sh, warm) else {
+            continue;
+        };
+        if best.is_none_or(|(_, best_esr, _)| esr < best_esr) {
+            best = Some((sh, esr, snr));
+        }
+    }
+    best
+}
+
+/// Aligns one channel of `produced` against `expected`, prints the
+/// `// Measured:` evidence and enforces the contract gates. Returns `(esr, snr_db)`.
+fn compare_channel(
+    tag: &str,
     host_rate: u32,
     produced: &[f32],
     expected: &[f32],
     latency: usize,
     gates: (f64, f64),
-    oracle: &str,
-) {
-    let (esr_gate, snr_gate) = gates;
-    let overlap_end = produced.len().min(expected.len());
-    let mut best = (0isize, f64::INFINITY, f64::NEG_INFINITY, 0usize);
-    for sh in -(latency as isize) - 16..=(latency as isize) + 16 {
-        let (a, b) = shift_pair(&produced[..overlap_end], &expected[..overlap_end], sh);
-        let end = a.len().saturating_sub(EDGE_GUARD);
-        let start = end.saturating_sub(MEASURE);
-        if end <= start + 1024 {
-            continue;
-        }
-        let e = compute_esr(&b[start..end], &a[start..end]);
-        if e < best.1 {
-            best = (
-                sh,
-                e,
-                compute_snr_db(&b[start..end], &a[start..end]),
-                end - start,
-            );
-        }
-    }
-    let (align, esr, snr_db, win_len) = best;
+) -> (f64, f64) {
     assert!(
-        win_len > 1024,
-        "{label}@{host_rate}[{oracle}]: insufficient overlap (produced={}, expected={})",
-        produced.len(),
-        expected.len()
+        produced.iter().chain(expected).all(|s| s.is_finite()),
+        "{tag}: non-finite sample in compared signal"
     );
-
+    let warm = warmup_host_samples(host_rate);
+    let (align, esr, snr_db) = align_tail(produced, expected, latency, warm).unwrap_or_else(|| {
+        panic!(
+            "{tag}: no fully post-warmup window of {MEASURE} samples (produced={}, expected={})",
+            produced.len(),
+            expected.len()
+        )
+    });
+    let (esr_gate, snr_gate) = gates;
     let effective_snr = if snr_gate > 0.0 {
         snr_gate
     } else {
@@ -390,29 +461,118 @@ fn compare_curves(
     };
 
     println!(
-        "// Measured: {label}@{host_rate}Hz [{oracle}]  ESR={esr:.3e} (gate {:.2e})  SNR={snr_db:.2} dB (gate {effective_snr:.1} dB)  align={align:+}  lat={latency}  n={win_len}",
+        "// Measured: {tag}  ESR={esr:.3e} (gate {:.2e})  SNR={snr_db:.2} dB (gate {effective_snr:.1} dB)  align={align:+}  lat={latency}  n={MEASURE}",
         if esr_gate > 0.0 { esr_gate } else { f64::NAN },
     );
 
     if esr_gate > 0.0 {
         assert!(
             esr < esr_gate,
-            "{label}@{host_rate}[{oracle}]: ESR {esr:.3e} exceeds gate {esr_gate:.2e}"
+            "{tag}: ESR {esr:.3e} exceeds gate {esr_gate:.2e}"
         );
     }
     if snr_gate > 0.0 {
         assert!(
             snr_db > effective_snr,
-            "{label}@{host_rate}[{oracle}]: SNR {snr_db:.2} dB below gate {effective_snr:.1} dB"
+            "{tag}: SNR {snr_db:.2} dB below gate {effective_snr:.1} dB"
         );
     }
+    (esr, snr_db)
+}
 
+/// Emits one matrix cell per `(fixture, host_rate, oracle)`. The cell passes only
+/// when every channel passed; it reports the worst ESR and the lowest SNR.
+fn report_cell(label: &str, host_rate: u32, oracle: &str, channels: &[(f64, f64)]) {
+    let esr = channels
+        .iter()
+        .map(|c| c.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let snr_db = channels.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
     println!(
         "TEST_RESULT[offline_parity_{label}_{host_rate}_{oracle}]=PASS esr={esr:.3e} snr_db={snr_db:.2}"
     );
 }
 
-/// Runs one `(fixture, host_rate)` fidelity comparison.
+/// Host-rate index of the end of the warmup at the model rate.
+fn warmup_host_samples(host_rate: u32) -> usize {
+    (WARMUP_48K as u64 * host_rate as u64 / MODEL_RATE as u64) as usize
+}
+
+/// Model-rate stimulus length: warmup + measured tail + post-window tail.
+const STIM_LEN_48K: usize = WARMUP_48K + MEASURE + STIM_TAIL_48K;
+
+/// Feeds both channels through the production harness one quantum at a time and
+/// returns the host-rate `[left, right]` output and input. Every callback must
+/// deliver exactly the frames it was given (no dropped or short quanta).
+fn drive_harness(
+    label: &str,
+    harness: &mut RtSwapHarness,
+    host_rate: u32,
+) -> ([Vec<f32>; 2], [Vec<f32>; 2]) {
+    let host_in = [
+        reference_resample(
+            &gen_sweep(STIM_LEN_48K, MODEL_RATE as f64, SWEEP_L),
+            MODEL_RATE,
+            host_rate,
+        ),
+        reference_resample(
+            &gen_sweep(STIM_LEN_48K, MODEL_RATE as f64, SWEEP_R),
+            MODEL_RATE,
+            host_rate,
+        ),
+    ];
+    let total = host_in[0].len();
+    assert_eq!(
+        host_in[1].len(),
+        total,
+        "{label}: channel stimuli differ in length"
+    );
+    let mut produced: [Vec<f32>; 2] = [Vec::with_capacity(total), Vec::with_capacity(total)];
+    let mut offset = 0usize;
+    while offset < total {
+        let n = BLOCK.min(total - offset);
+        let mut in_l = host_in[0][offset..offset + n].to_vec();
+        let mut in_r = host_in[1][offset..offset + n].to_vec();
+        let n_pw = harness.run_callback(&mut in_l, &mut in_r, n);
+        assert_eq!(
+            n_pw, n,
+            "{label}@{host_rate}: callback at frame {offset} delivered {n_pw}/{n} frames"
+        );
+        produced[0].extend_from_slice(&harness.out_l()[..n]);
+        produced[1].extend_from_slice(&harness.out_r()[..n]);
+        offset += n;
+    }
+    assert_eq!(produced[0].len(), total, "{label}: left output total");
+    assert_eq!(produced[1].len(), total, "{label}: right output total");
+    (produced, host_in)
+}
+
+/// Renders the f64 oracle for one channel and returns the host-rate expected
+/// curve plus the model-rate oracle input (needed by the C++ render).
+fn f64_expected(
+    oracle_data: &NamModelData,
+    host_input: &[f32],
+    host_rate: u32,
+    input_mult_adj: f32,
+    output_mult_adj: f32,
+) -> (Vec<f32>, Vec<f32>) {
+    let oracle_input = reference_resample(host_input, host_rate, MODEL_RATE);
+    let oracle_in_f64: Vec<f64> = oracle_input
+        .iter()
+        .map(|&s| (s as f64) * (input_mult_adj as f64))
+        .collect();
+    let oracle_out = oracle_forward(oracle_data, &oracle_in_f64, &PrecisionConfig::default());
+    let oracle_scaled: Vec<f32> = oracle_out
+        .iter()
+        .map(|&s| (s * output_mult_adj as f64) as f32)
+        .collect();
+    (
+        reference_resample(&oracle_scaled, MODEL_RATE, host_rate),
+        oracle_input,
+    )
+}
+
+/// Runs one `(fixture, host_rate)` fidelity comparison on both channels.
 fn run_case(
     label: &str,
     fixture: &str,
@@ -423,6 +583,11 @@ fn run_case(
 ) {
     let model_path = fixture_model(fixture);
     assert!(model_path.exists(), "missing fixture {model_path:?}");
+    assert_eq!(
+        sha256_file(&model_path),
+        manifested_sha256(fixture),
+        "{label}: fixture digest differs from tests/fixtures/.manifest.sha256"
+    );
 
     // 1. Production load path (same loader the standalone uses), then harness.
     let pair = ModelLoader::from_path(&model_path)
@@ -440,45 +605,11 @@ fn run_case(
         pair.sample_rate,
     );
 
-    // 2. Stimulus: 48 kHz model-rate sweep, presented at the host rate exactly
-    //    the way the production input stage receives it.
-    let sweep = gen_sweep(WARMUP_48K + MEASURE, MODEL_RATE as f64);
-    let host_input = reference_resample(&sweep, MODEL_RATE, host_rate);
+    // 2. Stimulus through the full production chain; per-callback cardinality.
+    let (produced, host_in) = drive_harness(label, &mut harness, host_rate);
 
-    // 3. Drive the full production chain, collecting host-rate output.
-    let mut produced: Vec<f32> = Vec::with_capacity(host_input.len() + (BLOCK * 4));
-    let mut offset = 0usize;
-    while offset < host_input.len() {
-        let n = BLOCK.min(host_input.len() - offset);
-        let mut in_l = host_input[offset..offset + n].to_vec();
-        let mut in_r = host_input[offset..offset + n].to_vec();
-        let n_pw = harness.run_callback(&mut in_l, &mut in_r, n);
-        if n_pw > 0 {
-            produced.extend_from_slice(&harness.out_l()[..n_pw]);
-        }
-        offset += n;
-    }
-
-    // 4. Independent f64 reference over the same model-rate input. The oracle
-    //    input round-trips host → model rate so the input-stage group delay is
-    //    represented exactly; the oracle output is resampled back to the host.
-    let oracle_input = reference_resample(&host_input, host_rate, MODEL_RATE);
-    let oracle_in_f64: Vec<f64> = oracle_input
-        .iter()
-        .map(|&s| (s as f64) * (pair.input_mult_adj as f64))
-        .collect();
+    // 3. Independent f64 reference per channel over the same model-rate input.
     let oracle_data = oracle_model_data(&model_path);
-    let oracle_out = oracle_forward(&oracle_data, &oracle_in_f64, &PrecisionConfig::default());
-    let oracle_scaled: Vec<f32> = oracle_out
-        .iter()
-        .map(|&s| (s * pair.output_mult_adj as f64) as f32)
-        .collect();
-    let expected = reference_resample(&oracle_scaled, MODEL_RATE, host_rate);
-
-    // 5. Compare against both oracles: the in-process f64 reference (mandatory)
-    //    and, when provisioned, the C++ NAMCore render binary. The hosted
-    //    workflow exports NAM_CORE_RENDER_BIN; `NAM_REQUIRE_CPP_ORACLE=1`
-    //    (strict mode) makes an absent oracle a hard failure.
     let latency = resampler_latency_samples(host_rate, nam_rate);
     let cpp_bin = match cpp_oracle_bin() {
         Some(resolved) => Some(resolved),
@@ -494,38 +625,55 @@ fn run_case(
         }
     };
     println!("FIXTURE_SHA256[{label}]={}", sha256_file(&model_path));
-    compare_curves(
-        label,
-        host_rate,
-        &produced,
-        &expected,
-        latency,
-        (esr_gate, snr_gate),
-        "f64",
-    );
+
+    let gates = (esr_gate, snr_gate);
+    let mut f64_cells = Vec::with_capacity(2);
+    let mut cpp_cells = Vec::with_capacity(2);
+    let tmp_dir = std::env::temp_dir().join("nam_pipe_offline_parity");
+    if cpp_bin.is_some() {
+        std::fs::create_dir_all(&tmp_dir).ok();
+    }
+    for (idx, channel) in ["L", "R"].into_iter().enumerate() {
+        let (expected, oracle_input) = f64_expected(
+            &oracle_data,
+            &host_in[idx],
+            host_rate,
+            pair.input_mult_adj,
+            pair.output_mult_adj,
+        );
+        f64_cells.push(compare_channel(
+            &format!("{label}@{host_rate}[f64/{channel}]"),
+            host_rate,
+            &produced[idx],
+            &expected,
+            latency,
+            gates,
+        ));
+        if let Some((bin, _)) = &cpp_bin {
+            let cpp = cpp_expected(
+                bin,
+                &model_path,
+                &oracle_input,
+                pair.input_mult_adj,
+                pair.output_mult_adj,
+                host_rate,
+                &tmp_dir,
+            );
+            cpp_cells.push(compare_channel(
+                &format!("{label}@{host_rate}[cpp/{channel}]"),
+                host_rate,
+                &produced[idx],
+                &cpp,
+                latency,
+                gates,
+            ));
+        }
+    }
+    report_cell(label, host_rate, "f64", &f64_cells);
     if let Some((bin, source)) = cpp_bin {
         println!("ORACLE_SOURCE[cpp]={} path={}", source.tag(), bin.display());
         println!("ORACLE_SHA256[cpp]={}", sha256_file(&bin));
-        let tmp_dir = std::env::temp_dir().join("nam_pipe_offline_parity");
-        std::fs::create_dir_all(&tmp_dir).ok();
-        let cpp = cpp_expected(
-            &bin,
-            &model_path,
-            &oracle_input,
-            pair.input_mult_adj,
-            pair.output_mult_adj,
-            host_rate,
-            &tmp_dir,
-        );
-        compare_curves(
-            label,
-            host_rate,
-            &produced,
-            &cpp,
-            latency,
-            (esr_gate, snr_gate),
-            "cpp",
-        );
+        report_cell(label, host_rate, "cpp", &cpp_cells);
     }
 }
 
@@ -572,42 +720,28 @@ fn pipe_offline_lstm_stage_diagnostics() {
             pair.sample_rate,
         );
 
-        let sweep = gen_sweep(WARMUP_48K + MEASURE, MODEL_RATE as f64);
-        let host_input = reference_resample(&sweep, MODEL_RATE, host_rate);
-        let mut produced = Vec::with_capacity(host_input.len() + BLOCK * 4);
-        let mut offset = 0usize;
-        while offset < host_input.len() {
-            let n = BLOCK.min(host_input.len() - offset);
-            let mut in_l = host_input[offset..offset + n].to_vec();
-            let mut in_r = host_input[offset..offset + n].to_vec();
-            let n_pw = harness.run_callback(&mut in_l, &mut in_r, n);
-            if n_pw > 0 {
-                produced.extend_from_slice(&harness.out_l()[..n_pw]);
-            }
-            offset += n;
-        }
-
-        let oracle_input = reference_resample(&host_input, host_rate, MODEL_RATE);
-        let oracle_in_f64: Vec<f64> = oracle_input
-            .iter()
-            .map(|&s| (s as f64) * (pair.input_mult_adj as f64))
-            .collect();
-        let oracle_out = oracle_forward(&oracle_data, &oracle_in_f64, &PrecisionConfig::default());
-        let oracle_scaled: Vec<f32> = oracle_out
-            .iter()
-            .map(|&s| (s * pair.output_mult_adj as f64) as f32)
-            .collect();
-        let expected = reference_resample(&oracle_scaled, MODEL_RATE, host_rate);
+        let (produced, host_in) = drive_harness(label, &mut harness, host_rate);
+        let (expected, _) = f64_expected(
+            &oracle_data,
+            &host_in[0],
+            host_rate,
+            pair.input_mult_adj,
+            pair.output_mult_adj,
+        );
         let latency = resampler_latency_samples(host_rate, MODEL_RATE);
-        let start = (WARMUP_48K as f64 * host_rate as f64 / MODEL_RATE as f64) as usize;
-        let max_len = produced.len().min(expected.len().saturating_sub(latency));
-        assert!(max_len > start + EDGE_GUARD, "{label}: insufficient tail");
-        let p_slice = &produced[start..max_len - EDGE_GUARD];
-        let e_slice = &expected[start + latency..max_len + latency - EDGE_GUARD];
-        let esr = compute_esr(p_slice, e_slice);
-        let snr = compute_snr_db(p_slice, e_slice);
+        let warm = warmup_host_samples(host_rate);
+        for sh in [0, DIAG_SHIFT, -DIAG_SHIFT] {
+            match window_metrics(&produced[0], &expected, sh, warm) {
+                Some((esr, snr)) => {
+                    println!("STAGE_DIAG[{label}] shift={sh:+} esr={esr:.3e} snr_db={snr:.2}")
+                }
+                None => println!("STAGE_DIAG[{label}] shift={sh:+} window=not_post_warmup"),
+            }
+        }
+        let (best_sh, esr, snr) = align_tail(&produced[0], &expected, latency, warm)
+            .unwrap_or_else(|| panic!("{label}: no fully post-warmup window"));
         println!(
-            "STAGE_DIAG[{label}] arch={} latency={latency} esr={esr:.3e} snr_db={snr:.2}",
+            "STAGE_DIAG[{label}] arch={} latency={latency} best_shift={best_sh:+} esr={esr:.3e} snr_db={snr:.2}",
             std::env::consts::ARCH
         );
         assert!(

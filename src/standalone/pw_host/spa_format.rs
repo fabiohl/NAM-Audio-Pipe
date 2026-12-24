@@ -237,17 +237,17 @@ pub fn reject_negotiated_format_violation(
     violation: ContractViolation,
 ) {
     rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
-    let per_stream_changed = if stream_name == "capture" {
-        stream_status.capture_format_ok.swap(0, Ordering::AcqRel) != 0
-    } else if stream_name == "playback" {
-        stream_status.playback_format_ok.swap(0, Ordering::AcqRel) != 0
-    } else {
-        false
-    };
-    let aggregate_changed = stream_status.format_contract_ok.swap(0, Ordering::AcqRel) != 0;
-    if per_stream_changed || aggregate_changed {
-        stream_status.advance_bridge_epoch();
-    }
+    stream_status.publish_transition(|status| {
+        let per_stream_changed = if stream_name == "capture" {
+            status.capture_format_ok.swap(0, Ordering::AcqRel) != 0
+        } else if stream_name == "playback" {
+            status.playback_format_ok.swap(0, Ordering::AcqRel) != 0
+        } else {
+            false
+        };
+        let aggregate_changed = status.format_contract_ok.swap(0, Ordering::AcqRel) != 0;
+        per_stream_changed || aggregate_changed
+    });
     log::error!(
         "Audio host renegotiated an incompatible SPA format on the {stream_name} stream — \
          strict contract violated. [E2304 | SPA_FORMAT_CONTRACT_VIOLATION] stream={stream_name} violation={violation}"
@@ -273,23 +273,23 @@ pub fn reject_negotiated_format_violation(
 /// negotiation path.
 #[inline]
 pub fn mark_format_contract_ok(stream_status: &StreamStatusFlags, stream_name: &str) {
-    let per_stream_changed = if stream_name == "capture" {
-        stream_status.capture_format_ok.swap(1, Ordering::AcqRel) != 1
-    } else if stream_name == "playback" {
-        stream_status.playback_format_ok.swap(1, Ordering::AcqRel) != 1
-    } else {
-        false
-    };
-    let cap = stream_status.capture_format_ok.load(Ordering::Acquire);
-    let pb = stream_status.playback_format_ok.load(Ordering::Acquire);
-    let next_aggregate = if cap != 0 && pb != 0 { 1u32 } else { 0u32 };
-    let aggregate_changed = stream_status
-        .format_contract_ok
-        .swap(next_aggregate, Ordering::AcqRel)
-        != next_aggregate;
-    if per_stream_changed || aggregate_changed {
-        stream_status.advance_bridge_epoch();
-    }
+    stream_status.publish_transition(|status| {
+        let per_stream_changed = if stream_name == "capture" {
+            status.capture_format_ok.swap(1, Ordering::AcqRel) != 1
+        } else if stream_name == "playback" {
+            status.playback_format_ok.swap(1, Ordering::AcqRel) != 1
+        } else {
+            false
+        };
+        let cap = status.capture_format_ok.load(Ordering::Acquire);
+        let pb = status.playback_format_ok.load(Ordering::Acquire);
+        let next_aggregate = if cap != 0 && pb != 0 { 1u32 } else { 0u32 };
+        let aggregate_changed = status
+            .format_contract_ok
+            .swap(next_aggregate, Ordering::AcqRel)
+            != next_aggregate;
+        per_stream_changed || aggregate_changed
+    });
 }
 
 /// Updates the stream active latch on `StreamStatusFlags`.
@@ -300,16 +300,16 @@ pub fn mark_format_contract_ok(stream_status: &StreamStatusFlags, stream_name: &
 #[inline]
 pub fn mark_stream_active(stream_status: &StreamStatusFlags, stream_name: &str, active: bool) {
     let val = if active { 1 } else { 0 };
-    let previous = if stream_name == "capture" {
-        stream_status.capture_active.swap(val, Ordering::AcqRel)
-    } else if stream_name == "playback" {
-        stream_status.playback_active.swap(val, Ordering::AcqRel)
-    } else {
-        val
-    };
-    if previous != val {
-        stream_status.advance_bridge_epoch();
-    }
+    stream_status.publish_transition(|status| {
+        let previous = if stream_name == "capture" {
+            status.capture_active.swap(val, Ordering::AcqRel)
+        } else if stream_name == "playback" {
+            status.playback_active.swap(val, Ordering::AcqRel)
+        } else {
+            val
+        };
+        previous != val
+    });
 }
 
 /// Returns `Some((capture, playback))` when both streams have negotiated a

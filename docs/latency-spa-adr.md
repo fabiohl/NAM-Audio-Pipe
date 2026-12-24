@@ -47,19 +47,20 @@ time->delay += ((latency.min_ns + latency.max_ns) / 2) * (int64_t)time->rate.den
 
 Algorithmic latency enters PipeWire through two publication paths.
 
-**Initial stream snapshot** (`snapshot_and_publish_initial_latencies`, `src/standalone/pw_host/run_lifecycle/status.rs`) is computed before the streams start with a fixed `48 000` Hz host-rate basis for oversampling conversion and limiter sizing and the current model rate:
+**Initial stream snapshot** (`snapshot_and_publish_initial_latencies`, `src/standalone/pw_host/run_lifecycle/status.rs`) is computed before the streams start using the negotiated playback rate (`resolve_playback_sample_rate`, falling back to `48 000` Hz only when the rate is still unknown) and the current model rate:
 
 $$\text{initial\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample\_host}} + \text{latency}_{\text{limiter}}$$
 
 - `latency_resampler` is the streaming model-rate→host-rate resampler latency (`0` when model and host rates match).
 - `latency_oversample_host` is `latency_oversample_native` converted to host samples as in §3.1.
-- `latency_limiter` is `OutputLimiter::with_policy(48_000, output_limit).latency_samples()`: `0` for `Off`, `Clamp` and `SoftClip`; for `TruePeak`, the rounded `1.5 ms` look-ahead at the snapshot's `48 kHz` sample-rate basis (`72` samples).
+- `latency_limiter` is `OutputLimiter::with_policy(initial_host_rate, output_limit).latency_samples()`: `0` for `Off`, `Clamp` and `SoftClip`; for `TruePeak`, the rounded `1.5 ms` look-ahead at the initial host rate.
 
-**Control-loop updates** (`src/standalone/pw_host/run_lifecycle/control.rs`) recompute the active stages at the negotiated host rate and currently publish only:
+**Control-loop updates** (`src/standalone/pw_host/run_lifecycle/control.rs`) recompute the active stages at the negotiated host rate and include the limiter actually applied by the playback RT swap. The initial limiter is published at setup (`publish_applied_limiter`), and each RT swap publishes the newly installed limiter's rate and native look-ahead; the control loop evaluates:
 
-$$\text{control\_loop\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample\_host}}$$
+$$\text{control\_loop\_latency} = \text{latency}_{\text{cabsim}} + \text{latency}_{\text{resampler}} + \text{latency}_{\text{oversample\_host}} + \text{latency}_{\text{limiter\_applied}}$$
 
-They do not include `latency_limiter`: for `TruePeak`, the first control-loop sync replaces the initial snapshot with a target `72` samples shorter (at the `48 kHz` snapshot basis). This is a documented gap; until the control loop includes the limiter, the published PDC matches the full limiter-inclusive total only before that sync and for `Off`/`Clamp`/`SoftClip` policies, where limiter latency is zero.
+- `latency_limiter_applied` is `convert_os_latency_to_host(limiter_latency_native, host_rate, applied_limiter_rate)` using the rate of the limiter that the RT callback actually installed (not a prepared future rate). It is `0` before any limiter is applied for `Off`/`Clamp`/`SoftClip`.
+- The control loop therefore matches the full limiter-inclusive total after each sync, including `TruePeak`, at the rates the playback path has actually applied. Real-host verification of this equality remains an operator Q1 measurement (`GAP` until executed).
 
 ### 3.1 Oversampling Rate Conversion
 

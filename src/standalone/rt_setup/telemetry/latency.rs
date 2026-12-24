@@ -7,6 +7,7 @@ use super::latency_summary;
 use super::state::PollState;
 use crate::standalone::colors::Colorize;
 use crate::standalone::pw_host::StreamStatusFlags;
+use crate::standalone::pw_host::stream_status::E2eCycleClass;
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
 use std::sync::atomic::Ordering;
 
@@ -84,6 +85,44 @@ pub(super) fn emit_throttled_latency_and_timing(
     );
 
     if let Some(ss) = stream_status {
+        let any_class_sample = ss
+            .e2e_class_metrics
+            .iter()
+            .any(|metrics| metrics.count() > 0 || metrics.violations() > 0);
+        if any_class_sample {
+            let deadline_ns = ss.e2e_deadline_ns.load(Ordering::Relaxed);
+            log::info!(
+                "{} E2E cycle timing [deadline={} ns]:",
+                "📊".bright_blue(),
+                deadline_ns
+            );
+            for class in E2eCycleClass::ALL {
+                let Some(metrics) = ss.e2e_class_metrics.get(class.index()) else {
+                    continue;
+                };
+                if class == E2eCycleClass::QueueFull {
+                    log::info!(
+                        " ├─ {}: GAP (queue-full drops are not delivered cycles)",
+                        class.label()
+                    );
+                    continue;
+                }
+                let summary = latency_summary(&metrics.hist);
+                log::info!(
+                    " ├─ {}: N={} max={}µs p99={}µs p999={}µs violations={}",
+                    class.label(),
+                    metrics.count(),
+                    summary.max_ns / 1000,
+                    summary.p99_ns / 1000,
+                    summary.p999_ns / 1000,
+                    metrics.violations()
+                );
+            }
+        }
+        for metrics in &ss.e2e_class_metrics {
+            metrics.reset();
+        }
+        ss.e2e_deadline_ns.store(0, Ordering::Relaxed);
         ss.capture_hist.reset();
         ss.dsp_hist.reset();
         ss.record_hist.reset();

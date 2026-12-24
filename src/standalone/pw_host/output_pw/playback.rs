@@ -9,7 +9,7 @@ use super::silence::{
     SilenceReason, active_quantum_frames, classify_missing_bridge_block, deliver_silence_block,
     deliver_silence_into,
 };
-use crate::standalone::pw_host::stream_status::StreamStatusFlags;
+use crate::standalone::pw_host::stream_status::{E2eCycleClass, StreamStatusFlags};
 use crate::standalone::rt_setup;
 use neural_amp_modeler_rs::common::spsc::RT_STATUS_HOST_CONTRACT_VIOLATION;
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
@@ -50,15 +50,16 @@ pub fn playback_dsp_cycle(
     // no processed audio may reach the hardware. Deterministic silence is
     // delivered instead, reusing the starvation silence policy — the DAC never
     // repeats stale audio and never plays garbled wrong-format data.
-    if !stream_status.is_audio_unmuted() {
+    // The epoch is read through a seqlock: it is `None` while a mute/unmute or
+    // active transition is in progress, so no block can be accepted across it.
+    let Some(required_epoch) = stream_status.stable_unmuted_epoch() else {
         deliver_silence_block(stream, rt_status, stream_status, SilenceReason::Muted);
         return;
-    }
+    };
 
     // Every block is stamped with the stream epoch observed when capture began.
-    // Only the current epoch is eligible; any pre-transition block is
+    // Only the stable current epoch is eligible; any pre-transition block is
     // acknowledged (so the writer can publish again) and replaced by silence.
-    let required_epoch = stream_status.bridge_epoch();
 
     let Some(mut buf) = stream.dequeue_buffer() else {
         rt_status.output_buffer_miss.fetch_add(1, Ordering::Relaxed);
@@ -217,7 +218,13 @@ pub fn playback_dsp_cycle(
         let cap_start = capture_tsc;
         if cap_start > 0 && t_pb_end > cap_start {
             let e2e_nanos = t_pb_end.saturating_sub(cap_start);
-            stream_status.e2e_hist.record(e2e_nanos);
+            // Class and geometry belong to this generation only. A missing or
+            // overwritten stamp is explicitly Unattributed with no deadline
+            // (GAP bucket) instead of borrowing another cycle's geometry.
+            let stamp = stream_status.lookup_capture_cycle(cap_start);
+            let class = stamp.map_or(E2eCycleClass::Unattributed, |s| s.class);
+            let (rate, n_samples) = stamp.map_or((0, 0), |s| (s.rate, s.n_samples));
+            stream_status.record_e2e_cycle(class, e2e_nanos, rate, n_samples);
             // Mirror the sample into the exact reservoir so the test harness can
             // report true percentiles. Testing/heap-audit only; absent from the
             // default/release build.

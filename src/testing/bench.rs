@@ -5,7 +5,18 @@
 //! shared by A/B benchmark binaries.
 
 use crate::standalone::rt_setup::{PinThreadError, pin_current_thread};
+use neural_amp_modeler_rs::models::StaticModel;
 use std::time::{Duration, Instant};
+
+/// Effective native sample rate of a built model, matching the Core loader:
+/// a Sequential chain without its own rate reports its resolved child rate
+/// (or the 48 kHz engine default), not only the root JSON `sample_rate` field.
+pub fn effective_model_sample_rate(model: &StaticModel, root_declared: Option<f32>) -> u32 {
+    match model {
+        StaticModel::Sequential(chain) => chain.expected_sample_rate() as u32,
+        _ => root_declared.unwrap_or(48_000.0) as u32,
+    }
+}
 
 /// Summary distribution (exact min/max, mean, nearest-rank percentiles) of
 /// per-operation cycle or nanosecond samples.

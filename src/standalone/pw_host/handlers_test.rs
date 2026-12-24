@@ -437,6 +437,7 @@ fn cabsim_push_full_keeps_needs_for_retry() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
 
     assert!(
@@ -453,10 +454,200 @@ fn cabsim_push_full_keeps_needs_for_retry() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
 
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
     assert!(cons.pop().is_ok());
+}
+
+#[test]
+fn cabsim_full_channel_retains_built_payload_without_rebuild() {
+    let flags = RtStatusFlags::new();
+    request_cabsim_rebuild(&flags, 64, 48000);
+    let sys = SystemSnapshot::capture();
+    let ir = [1.0f32, 0.0, 0.0, 0.0];
+    let mut failures = RebuildFailureTracker::default();
+
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<CabSimSwapPayload>>::new(1);
+    prod.push(Box::new(CabSimSwapPayload::new(0, None)))
+        .unwrap();
+
+    handle_cabsim_rebuild(
+        &flags,
+        Some(&ir),
+        None,
+        48000,
+        Default::default(),
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    let retained_ptr = match &failures.cabsim_retained {
+        Some(RetainedCab::Ir { payload, .. }) => &raw const **payload,
+        _ => panic!("a full channel must retain the built payload"),
+    };
+    assert!(flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+
+    handle_cabsim_rebuild(
+        &flags,
+        Some(&ir),
+        None,
+        48000,
+        Default::default(),
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    match &failures.cabsim_retained {
+        Some(RetainedCab::Ir { payload, .. }) => {
+            assert!(
+                std::ptr::eq(&**payload, retained_ptr),
+                "the retained payload must be re-offered, not rebuilt"
+            );
+        }
+        _ => panic!("payload must stay retained while the channel is full"),
+    }
+    assert!(flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+
+    let _ = cons.pop().unwrap();
+    handle_cabsim_rebuild(
+        &flags,
+        Some(&ir),
+        None,
+        48000,
+        Default::default(),
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+    assert!(failures.cabsim_retained.is_none());
+    let delivered = cons.pop().expect("retained payload must be delivered");
+    assert!(
+        std::ptr::eq(&*delivered, retained_ptr),
+        "delivery must hand over the originally built payload"
+    );
+}
+
+#[test]
+fn cabsim_retained_payload_is_discarded_when_request_is_superseded() {
+    let flags = RtStatusFlags::new();
+    request_cabsim_rebuild(&flags, 64, 48000);
+    let sys = SystemSnapshot::capture();
+    let ir: Vec<f32> = (0..256).map(|i| (-i as f32 / 64.0).exp()).collect();
+    let mut failures = RebuildFailureTracker::default();
+
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<CabSimSwapPayload>>::new(1);
+    prod.push(Box::new(CabSimSwapPayload::new(0, None)))
+        .unwrap();
+    handle_cabsim_rebuild(
+        &flags,
+        Some(&ir),
+        None,
+        48000,
+        Default::default(),
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(failures.cabsim_retained.is_some());
+    let stale_ptr = match &failures.cabsim_retained {
+        Some(RetainedCab::Ir { payload, .. }) => &raw const **payload,
+        _ => panic!("a full channel must retain the built payload"),
+    };
+
+    request_cabsim_rebuild(&flags, 64, 44100);
+    let _ = cons.pop().unwrap();
+    handle_cabsim_rebuild(
+        &flags,
+        Some(&ir),
+        None,
+        44100,
+        Default::default(),
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+    assert!(failures.cabsim_retained.is_none());
+    let delivered = cons.pop().expect("the current request must be delivered");
+    assert_eq!(
+        delivered.generation,
+        flags.requested_cabsim_generation.load(Ordering::Acquire)
+    );
+    assert!(!std::ptr::eq(&*delivered, stale_ptr));
+    assert_eq!(delivered.pair.expect("pair").sample_rate, 44100);
+}
+
+#[test]
+fn nam_cabinet_full_channel_retains_failure_notice_without_rebuild() {
+    use crate::standalone::cabinet::{CabAssetKind, PipeCabNamPayload};
+
+    let flags = RtStatusFlags::new();
+    request_cabsim_rebuild(&flags, 64, 48000);
+    let sys = SystemSnapshot::capture();
+    let mut failures = RebuildFailureTracker::default();
+    let generation = flags.requested_cabsim_generation.load(Ordering::Acquire);
+
+    let (mut prod, mut cons) = rtrb::RingBuffer::<PipeCabNamPayload>::new(1);
+    prod.push(PipeCabNamPayload::failed(
+        0,
+        CabAssetKind::NamModel,
+        48000,
+        64,
+    ))
+    .unwrap();
+
+    handle_cabinet_nam_rebuild(
+        &flags,
+        b"not a neural cabinet",
+        CabAssetKind::NamModel,
+        "invalid",
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+    match &failures.cabsim_retained {
+        Some(RetainedCab::Nam { payload, .. }) => {
+            assert_eq!(payload.generation, generation);
+            assert_eq!(payload.failed_partition, Some(64));
+        }
+        _ => panic!("a full channel must retain the failure notice"),
+    }
+
+    handle_cabinet_nam_rebuild(
+        &flags,
+        b"not a neural cabinet",
+        CabAssetKind::NamModel,
+        "invalid",
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+    assert!(matches!(
+        failures.cabsim_retained,
+        Some(RetainedCab::Nam { .. })
+    ));
+
+    let _ = cons.pop().unwrap();
+    handle_cabinet_nam_rebuild(
+        &flags,
+        b"not a neural cabinet",
+        CabAssetKind::NamModel,
+        "invalid",
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
+    assert!(failures.cabsim_retained.is_none());
+    let delivered = cons.pop().expect("retained notice must be delivered");
+    assert_eq!(delivered.generation, generation);
+    assert_eq!(delivered.failed_partition, Some(64));
 }
 
 #[test]
@@ -483,6 +674,7 @@ fn cabsim_rebuild_resamples_to_requested_host_rate() {
             Default::default(),
             &sys,
             &mut prod,
+            &mut RebuildFailureTracker::default(),
         );
 
         assert!(
@@ -533,6 +725,7 @@ fn cabsim_rebuild_same_rate_no_resample() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
 
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
@@ -558,6 +751,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
     let pair = cons.pop().unwrap().pair.expect("pair delivered");
@@ -580,6 +774,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
     let pair = cons.pop().unwrap().pair.expect("pair delivered");
@@ -601,6 +796,7 @@ fn cabsim_rebuild_clamps_out_of_domain_partition_size() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
     let pair = cons.pop().unwrap().pair.expect("pair delivered");
@@ -624,6 +820,7 @@ fn cabsim_rebuild_failure_pushes_none_bypass() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
 
     assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD));
@@ -684,6 +881,7 @@ fn cabsim_full_protocol_installs_latest_and_gcs_retired_pair() {
         Default::default(),
         &sys,
         &mut prod,
+        &mut RebuildFailureTracker::default(),
     );
 
     let mut budget = SwapBudget::new(STRUCTURAL_SWAPS_PER_CALLBACK);
@@ -748,6 +946,7 @@ fn cabsim_initial_rate_mismatch_is_gated_and_rebuilds_to_host_rate_gain() {
             IrLevelPolicy::LegacyNamPlugin,
             &sys,
             &mut prod,
+            &mut RebuildFailureTracker::default(),
         );
         let payload = cons.pop().expect("rebuilt cabsim payload");
         let mut pair = payload.pair.expect("rebuilt cabsim pair");

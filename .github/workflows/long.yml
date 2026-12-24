@@ -153,8 +153,9 @@ jobs:
         # and rt-jitter are reserved for the operator's isolated host; the
         # build above is non-strict. No dispatch inputs are required.
         run: |
-          if ! sudo prlimit --memlock=unlimited:unlimited --pid "$$"; then
-            ml_rc=$?
+          ml_rc=0
+          sudo prlimit --memlock=unlimited:unlimited --pid "$$" || ml_rc=$?
+          if [ "$ml_rc" -ne 0 ]; then
             echo "::warning::prlimit --memlock=unlimited failed (rc=$ml_rc); continuing with runner default memlock limit"
             mkdir -p target/logs
             printf 'PHASE: memlock GAP prlimit_failed_rc=%s\n' "$ml_rc" | tee -a target/logs/summary.txt

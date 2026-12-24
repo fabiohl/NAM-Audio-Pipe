@@ -4,6 +4,7 @@
 //! Off-RT CabSim IR and neural cabinet dynamic rebuild handlers.
 
 use super::faults::rearm_if_superseded;
+use super::{RebuildFailureTracker, RetainedCab};
 use crate::standalone::colors::Colorize;
 use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::common::spsc::{self, CabSimSwapPayload, RtStatusFlags};
@@ -11,7 +12,46 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use std::sync::atomic::Ordering;
 
+/// Takes the retained payload when it still belongs to `generation`.
+/// A payload built for a superseded request is dropped here, off the RT thread.
+fn take_retained_cab(failures: &mut RebuildFailureTracker, generation: u64) -> Option<RetainedCab> {
+    let retained = failures.cabsim_retained.take()?;
+    (retained.generation() == generation).then_some(retained)
+}
+
+/// Pushes `payload` for `generation`. On a full channel the payload is retained in
+/// `failures` (not rebuilt) and `false` is returned; on success the request is
+/// cleared when it is still current.
+fn deliver_or_retain<T>(
+    rt_status: &RtStatusFlags,
+    generation: u64,
+    producer: &mut rtrb::Producer<T>,
+    failures: &mut RebuildFailureTracker,
+    payload: T,
+    retain: impl FnOnce(T) -> RetainedCab,
+) -> bool {
+    match producer.push(payload) {
+        Ok(()) => {
+            rearm_if_superseded(
+                rt_status,
+                spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
+                &rt_status.requested_cabsim_generation,
+                generation,
+            );
+            true
+        }
+        Err(rtrb::PushError::Full(payload)) => {
+            failures.cabsim_retained = Some(retain(payload));
+            false
+        }
+    }
+}
+
 /// Handles CabSim IR dynamic rebuild (partition policy and rate calibration).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The IR rebuild needs the raw IR pair and its rate and policy, the request flags, the system snapshot, the swap channel and the retry tracker"
+)]
 pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
     rt_status: &RtStatusFlags,
     ir_raw_samples: Option<&[f32]>,
@@ -20,6 +60,7 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
     ir_level_policy: crate::standalone::cli_domain::IrLevelPolicy,
     _sys: &SystemSnapshot,
     cabsim_producer: &mut rtrb::Producer<Box<CabSimSwapPayload>>,
+    failures: &mut RebuildFailureTracker,
 ) -> Option<u32> {
     if !rt_status.check_flag_acquire(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD) {
         return None;
@@ -27,6 +68,22 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
     let generation = rt_status
         .requested_cabsim_generation
         .load(Ordering::Acquire);
+    if let Some(RetainedCab::Ir { latency, payload }) = take_retained_cab(failures, generation) {
+        if !deliver_or_retain(
+            rt_status,
+            generation,
+            cabsim_producer,
+            failures,
+            payload,
+            |payload| RetainedCab::Ir { latency, payload },
+        ) {
+            log::debug!(
+                "[E3100 | PARAM_CHANNEL_FULL] Cab-sim payload for generation {generation} is still waiting for channel space; not rebuilt."
+            );
+            return None;
+        }
+        return Some(latency);
+    }
     let requested_partition = rt_status
         .requested_cabsim_partition_size
         .load(Ordering::Relaxed) as usize;
@@ -69,24 +126,26 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
                 latency_samples,
                 latency_ms,
             );
+            let latency = latency_samples as u32;
             let payload = Box::new(CabSimSwapPayload::new(generation, Some(Box::new(pair))));
-            if cabsim_producer.push(payload).is_err() {
+            if !deliver_or_retain(
+                rt_status,
+                generation,
+                cabsim_producer,
+                failures,
+                payload,
+                |payload| RetainedCab::Ir { latency, payload },
+            ) {
                 log::warn!(
-                    "[E3100 | PARAM_CHANNEL_FULL] Cab-sim rebuild channel full — rebuild will \
-                     be retried; the audio engine is overloaded (partition={}, PW={} Hz). \
-                     The swap is retried automatically until delivery succeeds.",
+                    "[E3100 | PARAM_CHANNEL_FULL] Cab-sim rebuild channel full — the built \
+                     swap is retained and re-offered without rebuilding; the audio engine is \
+                     overloaded (partition={}, PW={} Hz).",
                     partition_size,
                     target_host_rate
                 );
                 return None;
             }
-            rearm_if_superseded(
-                rt_status,
-                spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
-                &rt_status.requested_cabsim_generation,
-                generation,
-            );
-            Some(latency_samples as u32)
+            Some(latency)
         }
         Err(e) => {
             log::error!(
@@ -98,20 +157,24 @@ pub(in crate::standalone::pw_host) fn handle_cabsim_rebuild(
                 partition_size,
             );
             let payload = Box::new(CabSimSwapPayload::new(generation, None));
-            if cabsim_producer.push(payload).is_err() {
+            if !deliver_or_retain(
+                rt_status,
+                generation,
+                cabsim_producer,
+                failures,
+                payload,
+                |payload| RetainedCab::Ir {
+                    latency: 0,
+                    payload,
+                },
+            ) {
                 log::warn!(
-                    "[E3100 | PARAM_CHANNEL_FULL] Cab-sim bypass channel full — rebuild will \
-                     be retried; the audio engine is overloaded. The swap is retried \
-                     automatically until delivery succeeds."
+                    "[E3100 | PARAM_CHANNEL_FULL] Cab-sim bypass channel full — the bypass \
+                     swap is retained and re-offered without rebuilding; the audio engine is \
+                     overloaded."
                 );
                 return None;
             }
-            rearm_if_superseded(
-                rt_status,
-                spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
-                &rt_status.requested_cabsim_generation,
-                generation,
-            );
             Some(0)
         }
     }
@@ -125,6 +188,7 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
     display_name: &str,
     sys: &SystemSnapshot,
     cab_nam_producer: &mut rtrb::Producer<crate::standalone::cabinet::PipeCabNamPayload>,
+    failures: &mut RebuildFailureTracker,
 ) -> Option<u32> {
     if !rt_status.check_flag_acquire(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD) {
         return None;
@@ -135,6 +199,22 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
     let target_host_rate = rt_status.requested_cabsim_host_rate.load(Ordering::Relaxed);
     if target_host_rate == 0 {
         return None;
+    }
+    if let Some(RetainedCab::Nam { latency, payload }) = take_retained_cab(failures, generation) {
+        if !deliver_or_retain(
+            rt_status,
+            generation,
+            cab_nam_producer,
+            failures,
+            payload,
+            |payload| RetainedCab::Nam { latency, payload },
+        ) {
+            log::debug!(
+                "[E3100 | PARAM_CHANNEL_FULL] Neural cabinet payload for generation {generation} is still waiting for channel space; not rebuilt."
+            );
+            return None;
+        }
+        return Some(latency);
     }
 
     match crate::standalone::cabinet::build_cab_nam_slot(
@@ -155,19 +235,23 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
             );
             let payload =
                 crate::standalone::cabinet::PipeCabNamPayload::from_slot(generation, slot);
-            if cab_nam_producer.push(payload).is_err() {
+            if !deliver_or_retain(
+                rt_status,
+                generation,
+                cab_nam_producer,
+                failures,
+                payload,
+                |payload| RetainedCab::Nam {
+                    latency: lat,
+                    payload,
+                },
+            ) {
                 log::warn!(
-                    "[E3100 | PARAM_CHANNEL_FULL] Neural cabinet channel full — rebuild will be retried (PW={} Hz).",
+                    "[E3100 | PARAM_CHANNEL_FULL] Neural cabinet channel full — the built slot is retained and re-offered without rebuilding (PW={} Hz).",
                     target_host_rate
                 );
                 return None;
             }
-            rearm_if_superseded(
-                rt_status,
-                spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
-                &rt_status.requested_cabsim_generation,
-                generation,
-            );
             Some(lat)
         }
         Err(e) => {
@@ -185,19 +269,23 @@ pub(in crate::standalone::pw_host) fn handle_cabinet_nam_rebuild(
                 target_host_rate,
                 partition,
             );
-            if cab_nam_producer.push(payload).is_err() {
+            if !deliver_or_retain(
+                rt_status,
+                generation,
+                cab_nam_producer,
+                failures,
+                payload,
+                |payload| RetainedCab::Nam {
+                    latency: 0,
+                    payload,
+                },
+            ) {
                 log::warn!(
-                    "[E3100 | PARAM_CHANNEL_FULL] Neural cabinet failure notice channel full — the rebuild decision will be retried (PW={} Hz).",
+                    "[E3100 | PARAM_CHANNEL_FULL] Neural cabinet failure notice channel full — the notice is retained and re-offered without rebuilding (PW={} Hz).",
                     target_host_rate
                 );
                 return None;
             }
-            rearm_if_superseded(
-                rt_status,
-                spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
-                &rt_status.requested_cabsim_generation,
-                generation,
-            );
             Some(0)
         }
     }

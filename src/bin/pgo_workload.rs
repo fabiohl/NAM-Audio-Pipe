@@ -73,8 +73,8 @@ use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr;
 use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
 use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
 use neural_amp_modeler_rs::dsp::pipeline::{
-    DspBridge, DspBridgeWriter, DspPipelineContext, MAX_RESAMP_BUF, StreamingDspBuffers,
-    capture_dsp_pipeline_streaming,
+    DspBridge, DspBridgeReader, DspBridgeWriter, DspPipelineContext, MAX_RESAMP_BUF,
+    StreamingDspBuffers, capture_dsp_pipeline_streaming,
 };
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
@@ -84,6 +84,7 @@ use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use neural_amp_modeler_rs::testing::stress::generate_stress_signal_v2_default;
 
 use nam_audio_pipe::recording::transport::{RecordingReceiver, RecordingSender};
+use nam_audio_pipe::testing::bench::effective_model_sample_rate;
 
 use std::path::Path;
 use std::process;
@@ -214,6 +215,13 @@ struct CellProgress {
     oversample_frames: u64,
     /// Frames advanced through the CabSim convolution (IR cells only).
     cabsim_frames: u64,
+    /// Frames actually published to and consumed from the `DspBridge` by a
+    /// fresh-generation read (the playback-side contract), not produced frames.
+    bridge_frames: u64,
+    /// Blocks whose bridge read returned no fresh generation (skipped or empty).
+    bridge_undelivered: u64,
+    /// Blocks whose delivered frame count differed from the DSP output count.
+    bridge_mismatch: u64,
     /// Frames advanced through the recording transport (recording cells only).
     recording_frames: u64,
     recording_accepted: u64,
@@ -312,6 +320,10 @@ fn run_cell(
     let mut adaptive = AdaptiveCompute::new(AdaptiveComputeMode::Off);
 
     let mut bridge = DspBridge::new_boxed();
+    // SAFETY: `bridge` is exclusively owned by this thread and outlives the reader; the
+    // reader accesses only the front-buffer while each writer call targets the back-buffer.
+    let bridge_reader = unsafe { DspBridgeReader::new(&raw mut *bridge) };
+    let mut last_bridge_gen: u64 = 0;
 
     let mut resamp_out_l = vec![0.0; MAX_RESAMP_BUF];
     let mut resamp_out_r = vec![0.0; MAX_RESAMP_BUF];
@@ -415,6 +427,15 @@ fn run_cell(
             model_sr,
         );
         progress.frames += n_pw as u64;
+        match bridge_reader.read_block(&mut last_bridge_gen, |src_l, _| src_l.len()) {
+            Some(delivered) => {
+                progress.bridge_frames += delivered as u64;
+                if delivered != n_pw {
+                    progress.bridge_mismatch += 1;
+                }
+            }
+            None => progress.bridge_undelivered += 1,
+        }
         if cfg.os_mode != MODE_OFF {
             progress.oversample_frames += n_pw as u64;
         }
@@ -424,6 +445,14 @@ fn run_cell(
         if let Some(rec) = recording.as_mut() {
             rec.push(&resamp_out_l, &resamp_out_r, n_pw);
         }
+    }
+
+    if progress.bridge_undelivered > 0 || progress.bridge_mismatch > 0 {
+        eprintln!(
+            "pgo_workload: FATAL: DspBridge delivery failed for {} blocks ({} frame-count mismatches)",
+            progress.bridge_undelivered, progress.bridge_mismatch
+        );
+        process::exit(1);
     }
 
     if let Some(mut rec) = recording {
@@ -577,7 +606,6 @@ fn main() {
 
         // The neural models are the expensive construction; build once per
         // model and reuse across every cell of the coverage matrix.
-        let model_sr = model_data.sample_rate.unwrap_or(48_000.0) as u32;
         let mut opt_model_l: Option<Box<StaticModel>> = match build_model(&model_data) {
             Ok(mut m) => {
                 m.prewarm(2048);
@@ -604,6 +632,10 @@ fn main() {
                 process::exit(1);
             }
         };
+        let model_sr = effective_model_sample_rate(
+            opt_model_l.as_deref().expect("model L is built above"),
+            model_data.sample_rate,
+        );
         let stress_signal = generate_stress_signal_v2_default(model_sr);
         // Phase-shifted right channel keeps the stereo (decorrelated) detection
         // open so the CabSim pair actually convolves both channels every block.
@@ -772,7 +804,7 @@ fn main() {
                                         .min_frames_per_topology
                                         .get_mut(topo_label)
                                         .expect("bridge bucket"),
-                                    cell.frames,
+                                    cell.bridge_frames,
                                 );
                                 if cell.oversample_frames > 0 {
                                     tighten_group(

@@ -14,7 +14,10 @@ use std::time::{Duration, Instant};
 /// Decision after handling a PipeWire `connect` or stream-setup error inside
 /// the bounded-reconnect loop.
 pub(crate) enum RetryDecision {
-    Retry,
+    /// Another attempt is allowed. Carries this attempt's failure chained onto
+    /// the pending episode cause, so an intermediate diagnostic survives until
+    /// the episode either recovers or ends.
+    Retry((&'static str, String)),
     BreakHost((&'static str, String)),
 }
 
@@ -92,7 +95,11 @@ pub(super) fn handle_attempt_error_with<E: std::fmt::Display>(
                     pending_failure,
                 )))
             } else {
-                Ok(RetryDecision::Retry)
+                Ok(RetryDecision::Retry(chain_failure_cause(
+                    stream_label,
+                    format!("{stage} failed: {err}"),
+                    pending_failure,
+                )))
             }
         }
         None => Ok(RetryDecision::BreakHost(chain_failure_cause(

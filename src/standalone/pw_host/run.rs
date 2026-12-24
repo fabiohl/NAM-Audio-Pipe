@@ -294,13 +294,54 @@ pub fn run_pipewire_host_with_cabinet(
 
         // SAFETY: `pipewire::init()` was called in `main()`, `PW_THREAD_LOOP_NAME` is
         // static null-terminated, and the loop is stopped & dropped at instance teardown.
-        let thread_loop = unsafe {
+        let thread_loop = match unsafe {
             pipewire::thread_loop::ThreadLoopBox::new(Some(identity::PW_THREAD_LOOP_NAME), None)
-        }?;
+        } {
+            Ok(thread_loop) => thread_loop,
+            Err(e) => match handle_attempt_error(
+                e,
+                "connect",
+                "core",
+                &sys,
+                &mut reconnect,
+                &backend_status,
+                pending_failure.as_ref(),
+            )? {
+                RetryDecision::Retry(cause) => {
+                    pending_failure = Some(cause);
+                    continue 'host;
+                }
+                RetryDecision::BreakHost(failure) => {
+                    backend_failure = Some(failure);
+                    break 'host;
+                }
+            },
+        };
         let context_props = pw::properties::properties! {
             "config.name" => "client.conf",
         };
-        let context = pipewire::context::ContextBox::new(thread_loop.loop_(), Some(context_props))?;
+        let context =
+            match pipewire::context::ContextBox::new(thread_loop.loop_(), Some(context_props)) {
+                Ok(context) => context,
+                Err(e) => match handle_attempt_error(
+                    e,
+                    "connect",
+                    "core",
+                    &sys,
+                    &mut reconnect,
+                    &backend_status,
+                    pending_failure.as_ref(),
+                )? {
+                    RetryDecision::Retry(cause) => {
+                        pending_failure = Some(cause);
+                        continue 'host;
+                    }
+                    RetryDecision::BreakHost(failure) => {
+                        backend_failure = Some(failure);
+                        break 'host;
+                    }
+                },
+            };
         let core = match context.connect(None) {
             Ok(core) => core,
             Err(e) => match handle_attempt_error(
@@ -312,7 +353,10 @@ pub fn run_pipewire_host_with_cabinet(
                 &backend_status,
                 pending_failure.as_ref(),
             )? {
-                RetryDecision::Retry => continue 'host,
+                RetryDecision::Retry(cause) => {
+                    pending_failure = Some(cause);
+                    continue 'host;
+                }
                 RetryDecision::BreakHost(failure) => {
                     backend_failure = Some(failure);
                     break 'host;
@@ -358,7 +402,10 @@ pub fn run_pipewire_host_with_cabinet(
                 &backend_status,
                 pending_failure.as_ref(),
             )? {
-                RetryDecision::Retry => continue 'host,
+                RetryDecision::Retry(cause) => {
+                    pending_failure = Some(cause);
+                    continue 'host;
+                }
                 RetryDecision::BreakHost(failure) => {
                     backend_failure = Some(failure);
                     break 'host;
@@ -373,11 +420,10 @@ pub fn run_pipewire_host_with_cabinet(
             playback_stream,
         };
         // SAFETY: `app_state.playback_stream` remains live and pinned inside
-        // `AppState` for the active loop window; `playback_trigger.disarm()`
-        // runs after `thread_loop.stop()` and strictly before `drop(app_state)`.
-        unsafe {
-            playback_trigger.arm(&app_state.playback_stream);
-        }
+        // `AppState` until `armed_trigger` is dropped. That drop halts the loop and
+        // disarms the slot before `app_state` is released, on normal exit and on unwind.
+        let mut armed_trigger =
+            unsafe { playback_trigger.arm_until(&app_state.playback_stream, &thread_loop) };
         drop(teardown_guard.take());
         sys.emit_irq_advisory(target_cpu);
 
@@ -385,7 +431,7 @@ pub fn run_pipewire_host_with_cabinet(
         let thread_loop_pin = thread_loop.loop_().add_event(move || {
             let _ = rt_setup::apply_housekeeping_affinity(&housekeeping_for_thread_loop);
         });
-        thread_loop.start();
+        armed_trigger.start_loop();
         thread_loop_pin.signal();
 
         let initial_host_rate =
@@ -476,8 +522,7 @@ pub fn run_pipewire_host_with_cabinet(
             teardown::observe_late_panic(&rt_status, &mut instance_failure) || panic_is_terminal;
 
         teardown_guard = Some(backend_status.enter_teardown());
-        thread_loop.stop();
-        playback_trigger.disarm();
+        drop(armed_trigger);
         drop(app_state);
         drop(core);
         drop(context);

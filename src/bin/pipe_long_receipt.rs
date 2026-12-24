@@ -198,9 +198,15 @@ fn cmd_append(args: &[String]) {
         .unwrap_or_else(|| DEFAULT_OUT.to_string());
     let mut gaps: Vec<String> = split_list(flags.get("gaps"));
 
-    let (status, tests_executed, fail_reason, log_oracle_sha, log_fixture_sha) = match flags
-        .get("from-log")
-    {
+    let (
+        status,
+        tests_executed,
+        cargo_tests,
+        matrix_cells,
+        fail_reason,
+        log_oracle_sha,
+        log_fixture_sha,
+    ) = match flags.get("from-log") {
         Some(log) => {
             let rc: i32 = match flags.get("rc") {
                 Some(v) => match v.parse() {
@@ -234,6 +240,8 @@ fn cmd_append(args: &[String]) {
             (
                 status,
                 verdict.tests_executed,
+                Some(verdict.cargo_tests),
+                Some(verdict.matrix_cells),
                 verdict.fail_reason,
                 verdict.oracle_sha256,
                 verdict.fixture_sha256,
@@ -259,6 +267,25 @@ fn cmd_append(args: &[String]) {
                     .map(count_tests_executed_from_log)
                     .unwrap_or(0),
             };
+            let cargo_tests = match flags.get("cargo-tests") {
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => die_usage("append", "--cargo-tests must be a non-negative integer"),
+                },
+                None => log_path.as_deref().and_then(|path| {
+                    let text = fs::read_to_string(path).ok()?;
+                    text.lines()
+                        .any(|line| line.trim_start().starts_with("test result:"))
+                        .then(|| count_tests_executed_from_log(path))
+                }),
+            };
+            let matrix_cells = match flags.get("matrix-cells") {
+                Some(v) => match v.parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => die_usage("append", "--matrix-cells must be a non-negative integer"),
+                },
+                None => None,
+            };
             if gaps.is_empty()
                 && let Some(id) = status.gap_id()
             {
@@ -274,6 +301,8 @@ fn cmd_append(args: &[String]) {
             (
                 status,
                 tests_executed,
+                cargo_tests,
+                matrix_cells,
                 flags.get("fail-reason").cloned(),
                 None,
                 None,
@@ -305,6 +334,8 @@ fn cmd_append(args: &[String]) {
         status,
         duration_ms,
         tests_executed,
+        cargo_tests,
+        matrix_cells,
         gaps,
         timestamp: now_iso8601(),
         oracle_sha256: flags.get("oracle-sha256").cloned().or(log_oracle_sha),

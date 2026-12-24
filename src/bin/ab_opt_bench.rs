@@ -82,7 +82,8 @@ use nam_audio_pipe::standalone::pw_host::{
 };
 use nam_audio_pipe::standalone::rt_setup::affinity::select_optimal_cpu;
 use nam_audio_pipe::testing::bench::{
-    Stats, counter_freq_hz, cycles_to_ns, cycles_to_ns_f64, pin_thread, rdtsc_cycles,
+    Stats, counter_freq_hz, cycles_to_ns, cycles_to_ns_f64, effective_model_sample_rate,
+    pin_thread, rdtsc_cycles,
 };
 use nam_audio_pipe::testing::json::{JsonValue, kv, obj};
 use pipewire::spa::sys::spa_chunk;
@@ -390,8 +391,6 @@ fn run_measured(
         eprintln!("ab_opt_bench: FATAL: cannot parse {path:?}: {e}");
         std::process::exit(1);
     });
-    let model_sr = model_data.sample_rate.unwrap_or(48_000.0) as u32;
-
     let model_l: Box<StaticModel> = match build_model(&model_data) {
         Ok(mut m) => {
             m.prewarm(2048);
@@ -412,6 +411,7 @@ fn run_measured(
             std::process::exit(1);
         }
     };
+    let model_sr = effective_model_sample_rate(&model_l, model_data.sample_rate);
     let target_rate = model_sr.max(rate);
 
     let os_factor = match os_mode {
@@ -543,6 +543,9 @@ fn run_measured(
 
     let mut cycle_samples = Vec::with_capacity(blocks as usize);
     let mut total_frames: u64 = 0;
+    let mut measured_capture_failures = 0u64;
+    let mut measured_undelivered = 0u64;
+    let mut measured_frame_mismatch = 0u64;
 
     for block in 0..blocks {
         fill_capture(
@@ -568,12 +571,42 @@ fn run_measured(
         // keeping `POOL_CAPACITY = 256` from ever saturating.
         run.recycle_recording();
 
-        total_frames += res.n_pw as u64;
+        if !res.capture_ok {
+            measured_capture_failures += 1;
+        }
+        match res.delivered {
+            Some(n) => {
+                if n != res.n_pw {
+                    measured_frame_mismatch += 1;
+                }
+                total_frames += n as u64;
+            }
+            None => measured_undelivered += 1,
+        }
         cycle_samples.push(t1 - t0);
     }
 
     if let Some(p) = pmcs.as_mut() {
         p.disable();
+    }
+
+    if measured_capture_failures > 0 {
+        eprintln!(
+            "ab_opt_bench: FATAL: {measured_capture_failures} capture SPA validations failed during measurement"
+        );
+        std::process::exit(1);
+    }
+    if measured_undelivered > 0 {
+        eprintln!(
+            "ab_opt_bench: FATAL: {measured_undelivered} measured blocks were not delivered to playback"
+        );
+        std::process::exit(1);
+    }
+    if measured_frame_mismatch > 0 {
+        eprintln!(
+            "ab_opt_bench: FATAL: {measured_frame_mismatch} measured blocks delivered a frame count different from DSP output"
+        );
+        std::process::exit(1);
     }
 
     let overrun_after = OVERRUN_COUNT.load(Ordering::Relaxed);

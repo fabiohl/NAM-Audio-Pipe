@@ -1417,3 +1417,39 @@ fn steady_state_without_mute_keeps_fresh_blocks() {
     );
     free_bridge(ptr);
 }
+
+#[test]
+fn skip_rebuild_epoch_invalidation_rejects_pending_block() {
+    use crate::standalone::pw_host::spa_format::mark_stream_active;
+
+    let (ptr, writer, reader) = bridge_pair();
+    let ss = crate::standalone::pw_host::StreamStatusFlags::default();
+    let mut last_gen = 0u64;
+
+    mark_stream_active(&ss, "capture", true);
+    mark_stream_active(&ss, "playback", true);
+    let epoch = ss.stable_unmuted_epoch().expect("streams unmuted");
+    // Block published by the previous rate/generation and still pending when
+    // the capture prologue takes the Skip path (`invalidate_bridge_epoch`).
+    publish_block_epoch(&writer, 0.6, epoch);
+
+    ss.invalidate_bridge_epoch();
+
+    let new_epoch = ss
+        .stable_unmuted_epoch()
+        .expect("latches stay unmuted across the epoch invalidation");
+    assert_ne!(epoch, new_epoch);
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, new_epoch),
+        None,
+        "the pending pre-Skip block must become StaleEpoch and never be delivered"
+    );
+
+    publish_block_epoch(&writer, 0.7, new_epoch);
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, new_epoch),
+        Some(0.7),
+        "blocks stamped with the post-invalidation epoch remain eligible"
+    );
+    free_bridge(ptr);
+}
