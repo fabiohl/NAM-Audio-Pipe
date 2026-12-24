@@ -13,8 +13,6 @@ name: CI
 # Shared setup lives in composite actions (.github/actions/): load-env, engine-checkout,
 # record-provenance and qa-summary. Matrix legs keep their historical check names through `label`.
 on:
-  push:
-    branches: [main, dev, 'dev-*']
   pull_request:
   workflow_dispatch:
 

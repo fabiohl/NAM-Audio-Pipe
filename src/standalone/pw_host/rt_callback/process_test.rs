@@ -1936,7 +1936,7 @@ fn rt_quantum_prologue_skips_when_resampler_swap_pending() {
 
 #[test]
 #[cfg(feature = "testing")]
-fn rt_quantum_prologue_fail_open_rollback() {
+fn rt_quantum_prologue_fail_closed_mute() {
     use crate::standalone::pw_host::RtSwapHarness;
     use neural_amp_modeler_rs::common::spsc::RT_STATUS_RESAMP_SWAP_PENDING;
 
@@ -1958,34 +1958,28 @@ fn rt_quantum_prologue_fail_open_rollback() {
     let outcome = rt_side.run_prologue();
 
     assert!(
-        matches!(
-            outcome,
-            PrologueOutcome::Proceed {
-                current_host_rate: 48000,
-                ..
-            }
-        ),
-        "fail-open rollback must clear skip condition and allow quantum to proceed"
+        matches!(outcome, PrologueOutcome::Skip { .. }),
+        "fail-closed guard must keep the quantum muted for the failed generation"
     );
     assert!(
-        !rt_side.rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
-        "fail-open rollback must disarm RT_STATUS_RESAMP_SWAP_PENDING"
+        rt_side.rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
+        "fail-closed guard must keep RT_STATUS_RESAMP_SWAP_PENDING armed"
     );
     assert_eq!(
         rt_side
             .rt_status
             .applied_rate_generation
             .load(Ordering::Relaxed),
-        2,
-        "generation must be advanced to prevent repeated rollback"
+        0,
+        "the failed generation must never be marked applied"
     );
     assert_eq!(
         rt_side
             .rt_status
             .resampler_failed_generation
             .load(Ordering::Relaxed),
-        0,
-        "failed generation must be reset to 0"
+        2,
+        "failed generation must stay latched while muted"
     );
 }
 
@@ -2179,6 +2173,7 @@ fn test_silence_gate_closed_drains_neural_cabinet_tail() {
             &mut state.dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
+            0,
         )
         .n_pw
     };

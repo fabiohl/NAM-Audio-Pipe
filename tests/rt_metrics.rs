@@ -1551,7 +1551,7 @@ fn concurrent_state_interleaving_stress_16_threads() {
     // Dispatching the swap *before* the RT observes the publish is the Phase-5
     // starvation bug: the envelope carries a stale generation, is discarded by
     // `drain_resamplers` without unmuting, and `RESAMP_SWAP_PENDING` stays
-    // armed — the fail-open rollback guard skips every callback and
+    // armed — the fail-closed rollback guard skips every callback and
     // `frame_count` never advances. The publishing window bounds the publisher
     // role so rate workers spend the final second exclusively in the constructor
     // role; the constructor role keeps polling until `stop`, so the final

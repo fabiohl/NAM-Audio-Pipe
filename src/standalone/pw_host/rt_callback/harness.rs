@@ -13,7 +13,7 @@
 //!    oversampling engines,
 //! 3. rate synchronization (`sync_rate`),
 //! 4. gain-multiplier recompute on parameter change,
-//! 5. the `RESAMP_SWAP_PENDING` fail-open rollback guard,
+//! 5. the `RESAMP_SWAP_PENDING` fail-closed rollback guard,
 //! 6. the full DSP pipeline (`capture_dsp_pipeline`) with the exact
 //!    `DspPipelineContext`/`DspBuffers` the real callback builds.
 //!

@@ -13,15 +13,121 @@ use crate::standalone::pw_host::output_pw::{
 };
 use crate::standalone::pw_host::props_guard::{PropsGuardState, STEREO_CHANNELS};
 use crate::standalone::pw_host::rt_callback;
-use crate::standalone::pw_host::{SharedBackendStatus, observe_stream_state};
+use crate::standalone::pw_host::{SharedBackendStatus, StreamStatusFlags, observe_stream_state};
 use anyhow::Context;
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
+use neural_amp_modeler_rs::dsp::limiter::{OutputLimitPolicy, OutputLimiter};
 use neural_amp_modeler_rs::dsp::pipeline::{BridgeRef, DspBridgeReader};
 
 use pipewire as pw;
 use pw::properties::properties;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+/// Resolves the playback stream's limiter rate from the negotiated playback
+/// format, falling back to the last known stream rate and finally 48 kHz only
+/// before any negotiation has been observed.
+pub(crate) fn resolve_playback_sample_rate(stream_status: &StreamStatusFlags) -> u32 {
+    let playback = stream_status
+        .playback_negotiated_rate
+        .load(Ordering::Acquire);
+    if playback != 0 {
+        return playback;
+    }
+    let last_known = stream_status.last_known_rate.load(Ordering::Acquire);
+    if last_known != 0 { last_known } else { 48_000 }
+}
+
+/// Off-RT owner of the playback output-limiter swap channels.
+///
+/// The RT playback callback owns the active [`OutputLimiter`]. When the
+/// negotiated playback rate changes, the control loop builds a replacement
+/// limiter off-RT and publishes it through the install ring; the RT callback
+/// swaps it in place and returns the retired limiter through the reclaim ring
+/// for off-RT destruction (zero allocation/drop on the audio thread).
+pub(crate) struct PlaybackLimiterControl {
+    install: rtrb::Producer<Box<OutputLimiter>>,
+    retired: rtrb::Consumer<Box<OutputLimiter>>,
+    prepared_rate: u32,
+    policy: OutputLimitPolicy,
+    latency_samples: u32,
+}
+
+impl PlaybackLimiterControl {
+    pub(crate) fn new(
+        install: rtrb::Producer<Box<OutputLimiter>>,
+        retired: rtrb::Consumer<Box<OutputLimiter>>,
+        initial_rate: u32,
+        policy: OutputLimitPolicy,
+        initial_latency: u32,
+    ) -> Self {
+        Self {
+            install,
+            retired,
+            prepared_rate: initial_rate.max(1),
+            policy,
+            latency_samples: initial_latency,
+        }
+    }
+
+    /// Drains retired limiters off-RT and prepares a replacement when the
+    /// effective playback rate differs from the installed/prepared one.
+    /// Returns the limiter latency that the rate/policy implies.
+    pub(crate) fn sync_for_rate(&mut self, sample_rate: u32) -> u32 {
+        self.drain_retired();
+        let target = sample_rate.max(1);
+        if target != self.prepared_rate && !self.install.is_full() {
+            let limiter = OutputLimiter::with_policy(target, self.policy);
+            let latency = limiter.latency_samples();
+            if self.install.push(Box::new(limiter)).is_ok() {
+                log::info!(
+                    "Output limiter prepared off-RT for {target} Hz (policy={}, latency={} samples)",
+                    self.policy.as_str(),
+                    latency
+                );
+                self.prepared_rate = target;
+                self.latency_samples = latency;
+            }
+        }
+        self.latency_samples
+    }
+
+    pub(crate) fn drain_retired(&mut self) {
+        while let Ok(retired) = self.retired.pop() {
+            drop(retired);
+        }
+    }
+}
+
+/// Installs a limiter prepared off-RT, retiring the previous one without
+/// dropping any heap allocation on the audio thread.
+#[inline(always)]
+fn try_install_prepared_limiter(
+    current: &mut OutputLimiter,
+    install: &mut rtrb::Consumer<Box<OutputLimiter>>,
+    retired: &mut rtrb::Producer<Box<OutputLimiter>>,
+    pending_retire: &mut Option<Box<OutputLimiter>>,
+) {
+    if let Some(old) = pending_retire.take() {
+        match retired.push(old) {
+            Ok(()) => {}
+            Err(rtrb::PushError::Full(old)) => {
+                *pending_retire = Some(old);
+                return;
+            }
+        }
+    }
+    if retired.is_full() {
+        return;
+    }
+    let Ok(mut incoming) = install.pop() else {
+        return;
+    };
+    core::mem::swap(current, incoming.as_mut());
+    if let Err(rtrb::PushError::Full(old)) = retired.push(incoming) {
+        *pending_retire = Some(old);
+    }
+}
 
 /// Records whether the playback callback runs off the capture-marked RT thread,
 /// and grants the playback RT role to a divergent thread.
@@ -186,7 +292,11 @@ pub fn setup_playback_stream<'c>(
     backend_status: Arc<SharedBackendStatus>,
     output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
     playback_owner_id: u64,
-) -> anyhow::Result<(pw::stream::StreamBox<'c>, pw::stream::StreamListener<()>)> {
+) -> anyhow::Result<(
+    pw::stream::StreamBox<'c>,
+    pw::stream::StreamListener<()>,
+    PlaybackLimiterControl,
+)> {
     // SAFETY: the PipeWire playback callback is the sole SPSC consumer on `bridge_ptr`.
     let bridge_ptr_playback = unsafe { DspBridgeReader::from_ref(bridge_ptr) }
         .context("BridgeRef cannot be null when setting up playback stream")?;
@@ -202,8 +312,22 @@ pub fn setup_playback_stream<'c>(
     let mut pb_callback_count: u32 = 0;
     // Engine output limiter lives on the playback thread only; recording is
     // tapped upstream in the capture stream, so `--record` stays raw.
-    let mut output_limiter =
-        neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(48_000, output_limit);
+    let initial_limiter_rate = resolve_playback_sample_rate(&stream_status_playback);
+    let initial_limiter = OutputLimiter::with_policy(initial_limiter_rate, output_limit);
+    let initial_limiter_latency = initial_limiter.latency_samples();
+    let (limiter_install_prod, mut limiter_install_cons) =
+        rtrb::RingBuffer::<Box<OutputLimiter>>::new(2);
+    let (mut limiter_retired_prod, limiter_retired_cons) =
+        rtrb::RingBuffer::<Box<OutputLimiter>>::new(2);
+    let limiter_control = PlaybackLimiterControl::new(
+        limiter_install_prod,
+        limiter_retired_cons,
+        initial_limiter_rate,
+        output_limit,
+        initial_limiter_latency,
+    );
+    let mut output_limiter = initial_limiter;
+    let mut pending_limiter_retire: Option<Box<OutputLimiter>> = None;
 
     let rt_status_for_params = rt_status_playback.clone();
     let backend_for_state = backend_status.clone();
@@ -258,6 +382,12 @@ pub fn setup_playback_stream<'c>(
                         crate::standalone::pw_host::PLAYBACK_BRINGUP_QUANTUMS,
                     );
 
+                    try_install_prepared_limiter(
+                        &mut output_limiter,
+                        &mut limiter_install_cons,
+                        &mut limiter_retired_prod,
+                        &mut pending_limiter_retire,
+                    );
                     playback_dsp_cycle(
                         stream,
                         &bridge_ptr_playback,
@@ -315,7 +445,7 @@ pub fn setup_playback_stream<'c>(
         "🔊".bright_blue()
     );
 
-    Ok((playback_stream, playback_listener))
+    Ok((playback_stream, playback_listener, limiter_control))
 }
 
 #[cfg(test)]
@@ -421,5 +551,76 @@ mod tests {
             0,
             "the marked capture data thread must not report divergence"
         );
+    }
+    #[test]
+    fn limiter_rate_resolution_prefers_negotiated_then_last_known_then_fallback() {
+        let ss = super::super::StreamStatusFlags::default();
+        ss.playback_negotiated_rate.store(0, Ordering::Release);
+        ss.last_known_rate.store(0, Ordering::Release);
+        assert_eq!(resolve_playback_sample_rate(&ss), 48_000);
+        ss.last_known_rate.store(44_100, Ordering::Release);
+        assert_eq!(resolve_playback_sample_rate(&ss), 44_100);
+        ss.playback_negotiated_rate.store(96_000, Ordering::Release);
+        assert_eq!(resolve_playback_sample_rate(&ss), 96_000);
+    }
+
+    #[test]
+    fn limiter_swap_prepares_off_rt_and_updates_latency_on_rate_change() {
+        let (install_prod, mut install_cons) = rtrb::RingBuffer::<Box<OutputLimiter>>::new(2);
+        let (mut retired_prod, retired_cons) = rtrb::RingBuffer::<Box<OutputLimiter>>::new(2);
+        let initial_rate = 44_100;
+        let initial_latency =
+            OutputLimiter::with_policy(initial_rate, OutputLimitPolicy::TruePeak).latency_samples();
+        let mut control = PlaybackLimiterControl::new(
+            install_prod,
+            retired_cons,
+            initial_rate,
+            OutputLimitPolicy::TruePeak,
+            initial_latency,
+        );
+        let mut current = OutputLimiter::with_policy(initial_rate, OutputLimitPolicy::TruePeak);
+        let mut pending_retire = None;
+
+        assert_eq!(control.sync_for_rate(initial_rate), initial_latency);
+        assert!(
+            install_cons.is_empty(),
+            "same rate must not allocate a swap"
+        );
+
+        let latency_48 = control.sync_for_rate(48_000);
+        let expected_48 =
+            OutputLimiter::with_policy(48_000, OutputLimitPolicy::TruePeak).latency_samples();
+        assert_eq!(latency_48, expected_48);
+        assert_ne!(latency_48, initial_latency);
+        try_install_prepared_limiter(
+            &mut current,
+            &mut install_cons,
+            &mut retired_prod,
+            &mut pending_retire,
+        );
+        assert_eq!(current.latency_samples(), expected_48);
+        let retired = control.retired.pop().expect("old limiter returned off-RT");
+        assert_eq!(retired.latency_samples(), initial_latency);
+        drop(retired);
+        control.drain_retired();
+
+        let latency_96 = control.sync_for_rate(96_000);
+        assert_eq!(
+            latency_96,
+            OutputLimiter::with_policy(96_000, OutputLimitPolicy::TruePeak).latency_samples()
+        );
+        try_install_prepared_limiter(
+            &mut current,
+            &mut install_cons,
+            &mut retired_prod,
+            &mut pending_retire,
+        );
+        assert_eq!(current.latency_samples(), latency_96);
+        assert!(pending_retire.is_none());
+        let retired_48 = control
+            .retired
+            .pop()
+            .expect("48 kHz limiter retired off-RT");
+        assert_eq!(retired_48.latency_samples(), expected_48);
     }
 }

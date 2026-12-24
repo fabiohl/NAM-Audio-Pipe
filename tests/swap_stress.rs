@@ -433,7 +433,7 @@ fn swap_soak_heap_audit_zero_alloc() {
     let mut h = RtSwapHarness::new(SAMPLE_RATE, SAMPLE_RATE).expect("harness");
 
     // Prime a resampler renegotiation so the guarded callbacks exercise the
-    // versioned resampler drain + fail-open guard too.
+    // versioned resampler drain + fail-closed guard too.
     h.publish_host_rate(44_100);
     let mut l = [0.1f32; BLOCK];
     let mut r = [0.2f32; BLOCK];
@@ -782,7 +782,7 @@ fn swap_soak_heap_audit_remaining_families_some_to_some() {
     }
 }
 
-/// Resampler swap under heap audit (uses the fail-open rollback path).
+/// Resampler swap under heap audit (uses the fail-closed rollback path).
 #[cfg(feature = "heap-audit")]
 #[test]
 fn swap_soak_heap_audit_includes_resampler() {
@@ -815,7 +815,7 @@ fn swap_soak_heap_audit_includes_resampler() {
     assert_eq!(reallocs, 0, "realloc no callback RT");
     assert_eq!(h.current_host_rate(), 96_000);
 
-    // Fail-open rollback path must also be zero-alloc.
+    // Fail-closed rollback path must also be zero-alloc.
     h.publish_host_rate(48_000);
     let _ = h.run_callback(&mut l, &mut r, BLOCK); // request another rebuild
     h.rt_status().set_flag(RT_STATUS_RESAMPLER_REBUILD_FAILED);
@@ -823,13 +823,13 @@ fn swap_soak_heap_audit_includes_resampler() {
         let _guard = TrackingGuard::new();
         let mut in_l = [0.1f32; BLOCK];
         let mut in_r = [0.2f32; BLOCK];
-        let _ = h.run_callback(&mut in_l, &mut in_r, BLOCK); // fail-open rollback
+        let _ = h.run_callback(&mut in_l, &mut in_r, BLOCK); // fail-closed rollback
         (get_alloc_count(), get_dealloc_count(), get_realloc_count())
     };
-    // Measured: alloc=0, dealloc=0, realloc=0 (quantum=64, resampler fail-open rollback)
+    // Measured: alloc=0, dealloc=0, realloc=0 (quantum=64, resampler fail-closed rollback)
     assert_eq!(
         allocs, 0,
-        "fail-open rollback path allocated on RT: {allocs}"
+        "fail-closed rollback path allocated on RT: {allocs}"
     );
     assert_eq!(deallocs, 0, "dealloc no callback RT");
     assert_eq!(reallocs, 0, "realloc no callback RT");

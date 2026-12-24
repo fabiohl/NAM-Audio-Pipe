@@ -30,8 +30,8 @@ use neural_amp_modeler_rs::common::spsc::SHUTDOWN;
 
 use crate::recording::buffer::{AlignedBlock, AudioMetadata, MAX_BLOCK_SIZE};
 use crate::recording::disk::{
-    AsyncWavWriter, WavSink, create_new_capture, disk_writer_loop_inner, spawn_recording_worker,
-    validate_output_dir,
+    AsyncWavWriter, WavSink, create_new_capture, disk_writer_loop_inner, drain_and_publish,
+    spawn_recording_worker, validate_output_dir,
 };
 use crate::recording::io::{FaultInjectingWriter, WriteAt};
 use crate::recording::pool::POOL_CAPACITY;
@@ -42,6 +42,7 @@ use crate::recording::status::{
 };
 use crate::recording::transport::create_recording_transport;
 use crate::recording::wav_header::{build_wav_header, capture_filename};
+use crate::recording::writer::WavWriter;
 use crate::standalone::signals::{
     HandlerRestoreGuard, install_termination_signal_handlers, termination_stage_snapshot_for_tests,
 };
@@ -1635,6 +1636,326 @@ async fn low_space_checked_under_continuous_load() {
 
             let disks = sink.disks.lock().unwrap();
             assert_eq!(disks.len(), 1, "a single capture file must be produced");
+        })
+        .await;
+}
+
+// ---------------------------------------------------------------------------
+// Worker panic, free-space continuity and partial-write contract
+// ---------------------------------------------------------------------------
+
+/// Test writer that panics while draining its first audio block, after the
+/// capture segment was opened and the status was activated.
+struct PanickingWriter {
+    metadata: AudioMetadata,
+}
+
+impl WavWriter for PanickingWriter {
+    fn metadata(&self) -> AudioMetadata {
+        self.metadata
+    }
+
+    fn would_overflow(&self, _sample_count: usize) -> bool {
+        false
+    }
+
+    async fn write_block(&mut self, _block: &AlignedBlock<MAX_BLOCK_SIZE>) -> Result<()> {
+        panic!("injected writer panic");
+    }
+
+    async fn write_silence(&mut self, _frames: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn checkpoint_due(&self) -> bool {
+        false
+    }
+
+    async fn checkpoint(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn finalize(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Test sink whose only capture segment panics on its first audio block.
+struct PanickingWriteSink;
+
+impl WavSink for PanickingWriteSink {
+    type Writer = PanickingWriter;
+
+    async fn create(&self, part: u32, metadata: AudioMetadata) -> Result<(Self::Writer, PathBuf)> {
+        Ok((
+            PanickingWriter { metadata },
+            std::env::temp_dir().join(format!("mock_panic_part{part}.wav")),
+        ))
+    }
+}
+
+/// Acceptance (D13): a writer panic after activation is published as a worker
+/// failure — status `Failed`, RT failure flag raised, error returned to the
+/// join — instead of escaping the publication point.
+#[tokio::test(flavor = "current_thread")]
+async fn writer_panic_after_activation_publishes_failure_and_raises_flag() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (mut sender, receiver) = create_recording_transport();
+            let status: SharedRecordingStatus = Arc::new(Mutex::new(RecordingStatus::Starting));
+            let failed_flag = Arc::new(AtomicBool::new(false));
+
+            let left = vec![0.25f32; 64];
+            let right = vec![-0.25f32; 64];
+            assert!(sender.try_push_metadata(META), "metadata push must succeed");
+            assert!(
+                sender.try_push_audio(&left, &right),
+                "audio push must succeed"
+            );
+
+            let result =
+                drain_and_publish(PanickingWriteSink, receiver, &status, &failed_flag).await;
+            let error = result.expect_err("a writer panic must surface as a worker error");
+            assert!(
+                format!("{error:#}").contains("injected writer panic"),
+                "unexpected error: {error:#}"
+            );
+            match &*status.lock().unwrap() {
+                RecordingStatus::Failed { reason } => assert!(
+                    reason.contains("injected writer panic"),
+                    "failure reason must keep the panic payload: {reason}"
+                ),
+                other => panic!("status must be Failed, got {other:?}"),
+            }
+            assert!(
+                failed_flag.load(Ordering::Acquire),
+                "the RT failure flag must be raised so producers stop sending"
+            );
+        })
+        .await;
+}
+
+/// Test sink whose free-space probe reports a low-space volume for the 48 kHz
+/// segment and an unknown result (`None`) for every other segment.
+#[derive(Default)]
+struct RateProbeSink {
+    disks: Arc<Mutex<Vec<SharedDisk>>>,
+}
+
+impl WavSink for RateProbeSink {
+    type Writer = AsyncWavWriter<SharedDiskWriter>;
+
+    async fn create(&self, part: u32, metadata: AudioMetadata) -> Result<(Self::Writer, PathBuf)> {
+        let inner = MockWavSink {
+            disks: Arc::clone(&self.disks),
+            finalize_delay: None,
+        };
+        inner.create(part, metadata).await
+    }
+
+    fn free_bytes(&self, metadata: &AudioMetadata) -> Option<u64> {
+        (metadata.sample_rate == META.sample_rate).then_some(0)
+    }
+
+    fn space_check_interval(&self) -> std::time::Duration {
+        std::time::Duration::ZERO
+    }
+}
+
+/// Acceptance (D14): a low-space warning survives a segment rollover whose
+/// free-space probe fails, across the repeated probes of the drain loop.
+#[tokio::test(flavor = "current_thread")]
+async fn rollover_with_failed_probe_keeps_the_low_space_warning() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let meta_44100 = AudioMetadata {
+                sample_rate: 44100.0,
+                bit_depth: 32,
+                channels: 2,
+            };
+            let left = vec![0.1f32; 128];
+            let right = vec![-0.1f32; 128];
+
+            let (mut sender, mut receiver) = create_recording_transport();
+            let status: SharedRecordingStatus = Arc::new(Mutex::new(RecordingStatus::Starting));
+            let sink = RateProbeSink::default();
+
+            assert!(sender.try_push_metadata(META), "metadata push must succeed");
+            assert!(
+                sender.try_push_audio(&left, &right),
+                "audio push must succeed"
+            );
+            assert!(
+                sender.try_push_metadata(meta_44100),
+                "rollover metadata push must succeed"
+            );
+            assert!(
+                sender.try_push_audio(&left, &right),
+                "audio push must succeed"
+            );
+            assert!(
+                sender.try_push_stream_stop(),
+                "StreamStop push must succeed"
+            );
+
+            let worker_status = Arc::clone(&status);
+            let worker = tokio::task::spawn_local(async move {
+                disk_writer_loop_inner(&sink, &mut receiver, &worker_status).await
+            });
+            worker
+                .await
+                .expect("worker must not panic")
+                .expect("drain must finalize both segments");
+
+            match &*status.lock().unwrap() {
+                RecordingStatus::Active {
+                    space_warning: Some(warning),
+                    ..
+                } => assert!(
+                    warning.contains("free"),
+                    "the low-space warning must survive the rollover: {warning}"
+                ),
+                other => panic!("the warning must survive a failed probe, got {other:?}"),
+            }
+        })
+        .await;
+}
+
+/// Positioned writer over [`SharedDisk`] that fails its `fail_on`-th call
+/// (0-based; the header is call 0) after persisting `partial` bytes of it,
+/// modelling a short write followed by an I/O error.
+struct PartialFailDiskWriter {
+    disk: SharedDisk,
+    calls: usize,
+    fail_on: usize,
+    partial: usize,
+}
+
+fn persist_into(disk: &SharedDisk, bytes: &[u8], offset: u64) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut guard = disk.bytes.lock().unwrap();
+    let start = offset as usize;
+    let end = start + bytes.len();
+    if guard.len() < end {
+        guard.resize(end, 0);
+    }
+    guard[start..end].copy_from_slice(bytes);
+}
+
+impl WriteAt for PartialFailDiskWriter {
+    async fn write_at(&mut self, buf: Vec<u8>, offset: u64) -> (io::Result<usize>, Vec<u8>) {
+        let call = self.calls;
+        self.calls += 1;
+        if call == self.fail_on {
+            persist_into(&self.disk, &buf[..self.partial.min(buf.len())], offset);
+            return (Err(io::Error::from(ErrorKind::StorageFull)), buf);
+        }
+        persist_into(&self.disk, &buf, offset);
+        (Ok(buf.len()), buf)
+    }
+
+    async fn sync_all(&mut self) -> io::Result<()> {
+        self.disk.sync_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+/// Test sink whose single capture file fails mid-block on a chosen write.
+struct PartialFailSink {
+    fail_on: usize,
+    partial: usize,
+    disks: Arc<Mutex<Vec<SharedDisk>>>,
+}
+
+impl WavSink for PartialFailSink {
+    type Writer = AsyncWavWriter<PartialFailDiskWriter>;
+
+    async fn create(&self, part: u32, metadata: AudioMetadata) -> Result<(Self::Writer, PathBuf)> {
+        let disk = SharedDisk::default();
+        let writer = AsyncWavWriter::<PartialFailDiskWriter>::open(
+            PartialFailDiskWriter {
+                disk: disk.clone(),
+                calls: 0,
+                fail_on: self.fail_on,
+                partial: self.partial,
+            },
+            metadata,
+        )
+        .await?;
+        self.disks.lock().unwrap().push(disk);
+        Ok((
+            writer,
+            std::env::temp_dir().join(format!("mock_partial_part{part}.wav")),
+        ))
+    }
+}
+
+/// Product check (E11): a write failure after one complete block and a
+/// partial block must surface as the error, keep exactly the bytes that reached
+/// the disk, and leave the header declaring no more audio than the last
+/// checkpoint (here the initial header, since no periodic checkpoint fired).
+#[tokio::test(flavor = "current_thread")]
+async fn write_failure_after_complete_and_partial_blocks_never_over_declares() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            const FRAMES: usize = 128;
+            const PARTIAL_BYTES: usize = 100;
+            let left_a: Vec<f32> = (0..FRAMES).map(|i| i as f32 * 0.001).collect();
+            let right_a: Vec<f32> = left_a.iter().map(|v| -v).collect();
+            let left_b: Vec<f32> = (0..FRAMES).map(|i| 0.5 + i as f32 * 0.001).collect();
+            let right_b: Vec<f32> = left_b.iter().map(|v| -v).collect();
+
+            let (mut sender, mut receiver) = create_recording_transport();
+            let status: SharedRecordingStatus = Arc::new(Mutex::new(RecordingStatus::Starting));
+            let sink = PartialFailSink {
+                fail_on: 2,
+                partial: PARTIAL_BYTES,
+                disks: Arc::new(Mutex::new(Vec::new())),
+            };
+            let disks_handle = Arc::clone(&sink.disks);
+
+            assert!(sender.try_push_metadata(META), "metadata push must succeed");
+            assert!(
+                sender.try_push_audio(&left_a, &right_a),
+                "audio push must succeed"
+            );
+            assert!(
+                sender.try_push_audio(&left_b, &right_b),
+                "audio push must succeed"
+            );
+
+            let err = disk_writer_loop_inner(&sink, &mut receiver, &status)
+                .await
+                .expect_err("the injected write fault must abort the drain");
+            assert!(
+                format!("{err:#}").contains("Failed to write audio block"),
+                "the write error must not be masked: {err:#}"
+            );
+
+            let disks = disks_handle.lock().unwrap();
+            assert_eq!(disks.len(), 1, "a single capture file must be produced");
+            let disk = disks[0].bytes.lock().unwrap();
+            let initial_header = build_wav_header(&META, 0).expect("initial header build");
+            let header_len = initial_header.len();
+            assert_eq!(
+                &disk[..header_len],
+                &initial_header[..],
+                "no checkpoint fired, so the header must still declare zero data bytes"
+            );
+
+            let mut expected_payload = interleave(&left_a, &right_a);
+            let block_b = interleave(&left_b, &right_b);
+            expected_payload.extend_from_slice(&block_b[..PARTIAL_BYTES]);
+            assert_eq!(
+                &disk[header_len..],
+                &expected_payload[..],
+                "the file must hold the complete block followed by the persisted prefix"
+            );
         })
         .await;
 }

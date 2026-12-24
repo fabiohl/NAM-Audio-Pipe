@@ -20,6 +20,25 @@ use neural_amp_modeler_rs::models::slimmable::{SlicingError, slice_wavenet_model
 use neural_amp_modeler_rs::models::wavenet::WaveNetModelDyn;
 use std::sync::atomic::Ordering;
 
+/// Maximum delivery attempts per request generation while the SPSC queue stays
+/// full. Leaves the request armed for the first attempts, then retires it until
+/// a newer generation arrives so a permanently full queue cannot rebuild
+/// forever off-RT.
+const MAX_FULL_QUEUE_ATTEMPTS: u32 = 3;
+
+fn record_full_queue_attempt(
+    retry_generation: &mut u64,
+    retry_attempts: &mut u32,
+    generation: u64,
+) -> u32 {
+    if *retry_generation != generation {
+        *retry_generation = generation;
+        *retry_attempts = 0;
+    }
+    *retry_attempts = retry_attempts.saturating_add(1);
+    *retry_attempts
+}
+
 fn slice_and_prewarm(
     model: &StaticModel,
     target_ch: usize,
@@ -174,13 +193,35 @@ pub(in crate::standalone::pw_host) fn handle_slimmable_rebuild(
         model_r,
     ));
     if slimmable_producer.push(pair).is_err() {
+        let attempts = record_full_queue_attempt(
+            &mut failures.slimmable_full_retry_generation,
+            &mut failures.slimmable_full_retry_attempts,
+            generation,
+        );
+        if attempts >= MAX_FULL_QUEUE_ATTEMPTS {
+            log::error!(
+                "[E3100 | PARAM_CHANNEL_FULL] Slimmable model channel stayed full after \
+                 {attempts} delivery attempts for generation {generation} (target_ch={target_ch}) — \
+                 keeping the previous model until a newer request arrives."
+            );
+            failures.slimmable_failed_generation = generation;
+            rearm_if_superseded(
+                rt_status,
+                spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD,
+                &rt_status.requested_slimmable_generation,
+                generation,
+            );
+            return;
+        }
         log::warn!(
-            "[E3100 | PARAM_CHANNEL_FULL] Slimmable model channel full — rebuild will be \
-             retried; the audio engine is overloaded (target_ch={target_ch}). The swap is \
-             retried automatically until delivery succeeds."
+            "[E3100 | PARAM_CHANNEL_FULL] Slimmable model channel full — retry \
+             {attempts}/{MAX_FULL_QUEUE_ATTEMPTS} for generation {generation} \
+             (target_ch={target_ch}); the audio engine is overloaded."
         );
         return;
     }
+    failures.slimmable_full_retry_attempts = 0;
+    failures.slimmable_full_retry_generation = 0;
     rearm_if_superseded(
         rt_status,
         spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD,
@@ -376,9 +417,12 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
             os_scratch_len = os_scratch_len,
         );
         failures.os_failed_generation = generation;
-        if rt_status.requested_os_generation.load(Ordering::Acquire) == generation {
-            rt_status.clear_flag_relaxed(spsc::RT_STATUS_NEEDS_OS_REBUILD);
-        }
+        rearm_if_superseded(
+            rt_status,
+            spsc::RT_STATUS_NEEDS_OS_REBUILD,
+            &rt_status.requested_os_generation,
+            generation,
+        );
         return;
     }
     // The effective factor is resolved *before* the half-band engines are
@@ -401,13 +445,35 @@ pub(in crate::standalone::pw_host) fn handle_oversample_rebuild(
                 factor,
             );
             if os_producer.push(pair).is_err() {
+                let attempts = record_full_queue_attempt(
+                    &mut failures.os_full_retry_generation,
+                    &mut failures.os_full_retry_attempts,
+                    generation,
+                );
+                if attempts >= MAX_FULL_QUEUE_ATTEMPTS {
+                    log::error!(
+                        "[E3100 | PARAM_CHANNEL_FULL] OS engine channel stayed full after \
+                         {attempts} delivery attempts for generation {generation} — keeping \
+                         the previous oversampling state until a newer request arrives."
+                    );
+                    failures.os_failed_generation = generation;
+                    rearm_if_superseded(
+                        rt_status,
+                        spsc::RT_STATUS_NEEDS_OS_REBUILD,
+                        &rt_status.requested_os_generation,
+                        generation,
+                    );
+                    return;
+                }
                 log::warn!(
-                    "[E3100 | PARAM_CHANNEL_FULL] OS engine channel full — rebuild will be \
-                     retried; the audio engine is overloaded. The oversampling swap is \
-                     retried automatically until delivery succeeds."
+                    "[E3100 | PARAM_CHANNEL_FULL] OS engine channel full — retry \
+                     {attempts}/{MAX_FULL_QUEUE_ATTEMPTS} for generation {generation}; \
+                     the audio engine is overloaded."
                 );
                 return;
             }
+            failures.os_full_retry_attempts = 0;
+            failures.os_full_retry_generation = 0;
             rearm_if_superseded(
                 rt_status,
                 spsc::RT_STATUS_NEEDS_OS_REBUILD,

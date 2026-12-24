@@ -227,9 +227,11 @@ fn test_harness_return_to_active_rate() {
     );
 }
 
-/// Verifies failure latch and recovery with a new request in RtSwapHarness.
+/// Verifies the fail-closed failure latch: a failed rebuild keeps the output muted,
+/// the generation is never marked applied, and recovery happens on return to the
+/// active rate or on a new request.
 #[test]
-fn test_harness_failure_rollback_and_recovery() {
+fn test_harness_failure_fail_closed_and_recovery() {
     let (_producer, mut rt_side) = RtSwapHarness::new(48000, 48000)
         .expect("harness creation")
         .into_parts();
@@ -247,37 +249,40 @@ fn test_harness_failure_rollback_and_recovery() {
         .load(Ordering::Relaxed);
     assert_eq!(requested_gen, 1);
 
-    // 2. Simulate build failure from main thread
+    // 2. Simulate build failure from main thread (the request is consumed)
+    rt_side
+        .rt_status
+        .clear_flag(RT_STATUS_NEEDS_RESAMPLER_REBUILD);
     rt_side
         .rt_status
         .resampler_failed_generation
         .store(requested_gen, Ordering::Release);
 
-    // 3. Next prologue runs: fail-open rollback executes!
-    let outcome_rollback = rt_side.run_prologue();
+    // 3. Next prologue runs: fail-closed guard keeps the callback muted
+    let outcome_failed = rt_side.run_prologue();
     assert!(
-        matches!(outcome_rollback, PrologueOutcome::Proceed { .. }),
-        "rollback must unmute and proceed on fallback resampler"
+        matches!(outcome_failed, PrologueOutcome::Skip { .. }),
+        "failed rebuild must keep the output muted"
     );
     assert!(
-        !rt_side.rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
-        "swap pending must be cleared by rollback"
+        rt_side.rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
+        "swap pending must stay armed while the tuple does not match the active resampler"
     );
     assert_eq!(
         rt_side
             .rt_status
-            .resampler_failed_generation
+            .applied_rate_generation
             .load(Ordering::Relaxed),
         0,
-        "failed generation must be reset"
+        "the failed generation must never be marked applied"
     );
 
-    // 4. Subsequent 10 callbacks with same rate: must stay unmuted on fallback without retry storm!
+    // 4. Subsequent 10 callbacks with same rate: must stay muted without retry storm!
     for _ in 0..10 {
         let outcome_loop = rt_side.run_prologue();
         assert!(
-            matches!(outcome_loop, PrologueOutcome::Proceed { .. }),
-            "must stay unmuted on fallback"
+            matches!(outcome_loop, PrologueOutcome::Skip { .. }),
+            "must stay muted for the failed tuple"
         );
         assert!(
             !rt_side
@@ -295,7 +300,30 @@ fn test_harness_failure_rollback_and_recovery() {
         );
     }
 
-    // 5. New request for a valid rate (96 kHz): failure latch clears and rebuild proceeds!
+    // 5. Host returns to the active resampler's rate: unmute on the active resampler
+    rt_side
+        .state
+        .shared_target_rate
+        .store(48000, Ordering::Release);
+    let outcome_recovered = rt_side.run_prologue();
+    assert!(
+        matches!(outcome_recovered, PrologueOutcome::Proceed { .. }),
+        "return to the active tuple must unmute"
+    );
+    assert!(
+        !rt_side.rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
+        "swap pending must be cleared on return to the active tuple"
+    );
+    assert_eq!(
+        rt_side
+            .rt_status
+            .resampler_failed_generation
+            .load(Ordering::Relaxed),
+        0,
+        "failed generation must be reset"
+    );
+
+    // 6. New request for a valid rate (96 kHz): rebuild proceeds with a fresh generation
     rt_side
         .state
         .shared_target_rate
@@ -310,8 +338,8 @@ fn test_harness_failure_rollback_and_recovery() {
             .rt_status
             .requested_rate_generation
             .load(Ordering::Relaxed),
-        2,
-        "new request must advance generation to 2"
+        3,
+        "new request must advance generation past the failed one"
     );
     assert!(
         rt_side

@@ -46,7 +46,7 @@ Fixes #
 <!--
 Responsible Verification Model:
 - Fast Local Feedback: Run cargo check and targeted tests for quick local iteration.
-- GitHub CI Automation: The fast test matrix (x86_64, Linux ARM64, MSRV 1.99.0, sibling engine integration, and non-ignored PipeWire tests) runs automatically on every push and PR via `ci.yml`; the hosted long suite runs via manual dispatch (`long.yml`).
+- GitHub CI Automation: The fast test matrix (x86_64, Linux ARM64, MSRV 1.99.0, sibling engine integration, and non-ignored PipeWire tests) runs automatically on every pull request via `ci.yml`; the hosted long suite and Miri audit run via manual dispatch (`long.yml`).
 - Friendly Tip for Contributors: If you don't have PipeWire development headers or the sibling engine configured locally, open a DRAFT PR and let GitHub Actions run the full verification matrix for you!
 -->
 

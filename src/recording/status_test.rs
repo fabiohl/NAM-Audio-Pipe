@@ -162,3 +162,29 @@ fn recording_init_constructor_defaults_to_real_probe() {
     // Debug output must be non-empty (observable diagnostics).
     assert!(!format!("{init:?}").is_empty());
 }
+
+#[test]
+fn mark_active_carries_low_space_warning_until_a_probe_replaces_it() {
+    let status: SharedRecordingStatus = Arc::new(Mutex::new(RecordingStatus::Starting));
+    mark_active(&status, PathBuf::from("/tmp/part1.wav"));
+    publish_space_warning(&status, Some("0.4 GiB free".to_string()));
+
+    mark_active(&status, PathBuf::from("/tmp/part2.wav"));
+    assert_eq!(
+        *status.lock().unwrap(),
+        RecordingStatus::Active {
+            path: PathBuf::from("/tmp/part2.wav"),
+            space_warning: Some("0.4 GiB free".to_string()),
+        },
+        "a rollover must not clear the warning before a probe reports"
+    );
+
+    publish_space_warning(&status, None);
+    assert!(matches!(
+        &*status.lock().unwrap(),
+        RecordingStatus::Active {
+            space_warning: None,
+            ..
+        }
+    ));
+}

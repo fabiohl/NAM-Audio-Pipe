@@ -13,7 +13,7 @@ use crate::standalone::pw_host::stream_status::StreamStatusFlags;
 use crate::standalone::rt_setup;
 use neural_amp_modeler_rs::common::spsc::RT_STATUS_HOST_CONTRACT_VIOLATION;
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
-use neural_amp_modeler_rs::dsp::pipeline::DspBridgeReader;
+use neural_amp_modeler_rs::dsp::pipeline::{BridgeRead, DspBridgeReader};
 use pipewire as pw;
 use std::sync::atomic::Ordering;
 
@@ -55,6 +55,11 @@ pub fn playback_dsp_cycle(
         return;
     }
 
+    // Every block is stamped with the stream epoch observed when capture began.
+    // Only the current epoch is eligible; any pre-transition block is
+    // acknowledged (so the writer can publish again) and replaced by silence.
+    let required_epoch = stream_status.bridge_epoch();
+
     let Some(mut buf) = stream.dequeue_buffer() else {
         rt_status.output_buffer_miss.fetch_add(1, Ordering::Relaxed);
         return;
@@ -95,7 +100,7 @@ pub fn playback_dsp_cycle(
     // before it returns. Single-reader safety relies on playback `process()` being
     // non-reentrant on `pw_data_loop`, and on teardown stopping the streams and loops
     // before `reset_to_silence`/`prime_silence` touch the bridge.
-    let delivered = bridge.read_block_stamped(last_bridge_gen, |src_l, src_r| {
+    let delivered = bridge.read_block_for_epoch(last_bridge_gen, required_epoch, |src_l, src_r| {
         // SAFETY: `ptr_l`/`ptr_r`/`max_l`/`max_r`/`chunk_l`/`chunk_r` are the SPA
         // buffer descriptors of the current callback (the dequeued buffer is
         // alive and owned by this frame). `src_l`/`src_r` are the live bridge
@@ -119,6 +124,27 @@ pub fn playback_dsp_cycle(
             )
         }
     });
+
+    let delivered = match delivered {
+        Some(BridgeRead::Fresh {
+            generation,
+            capture_tsc,
+            value,
+        }) => Some((generation, capture_tsc, value)),
+        Some(BridgeRead::StaleEpoch { .. }) => {
+            stream_status
+                .playback_last_capture_tsc
+                .store(0, Ordering::Relaxed);
+            deliver_silence_into(
+                buf.datas_mut(),
+                rt_status,
+                stream_status,
+                SilenceReason::StaleEpoch,
+            );
+            return;
+        }
+        None => None,
+    };
 
     let Some((_generation, capture_tsc, delivered)) = delivered else {
         // Distinguish an acknowledged zero-frame silence generation

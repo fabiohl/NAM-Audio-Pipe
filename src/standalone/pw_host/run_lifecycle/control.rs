@@ -7,6 +7,7 @@ use super::super::SharedBackendStatus;
 use super::super::handlers;
 use super::super::latency;
 use super::super::output_pw::AppState;
+use super::super::playback::PlaybackLimiterControl;
 use super::status::{maybe_emit_status_banner, sample_bridge_diagnostics};
 use crate::standalone::banner::BannerRequest;
 use crate::standalone::rt_setup;
@@ -42,6 +43,7 @@ pub(crate) fn run_control_housekeeping(
     backend_status: &SharedBackendStatus,
     buffer_size: u32,
     latency_tracker: &mut latency::LatencyPublicationTracker,
+    limiter_control: &mut PlaybackLimiterControl,
     thread_loop: &pw::thread_loop::ThreadLoopBox,
     app_state: &AppState<
         pw::stream::StreamListener<()>,
@@ -118,8 +120,23 @@ pub(crate) fn run_control_housekeeping(
     };
     let active_os_latency =
         latency::convert_os_latency_to_host(active_os_native_latency, host_rate, model_rate);
+    let playback_rate = {
+        let negotiated = backend_status
+            .stream_status()
+            .playback_negotiated_rate
+            .load(Ordering::Acquire);
+        if negotiated != 0 {
+            negotiated
+        } else {
+            host_rate
+        }
+    };
+    let limiter_latency_native = limiter_control.sync_for_rate(playback_rate);
+    let limiter_latency =
+        latency::convert_os_latency_to_host(limiter_latency_native, host_rate, playback_rate);
 
-    let current_dsp_latency = active_cabsim_latency + active_resampler_latency + active_os_latency;
+    let current_dsp_latency =
+        active_cabsim_latency + active_resampler_latency + active_os_latency + limiter_latency;
     handlers::handle_quantum_log(rt_status, buffer_size, current_dsp_latency, host_rate);
 
     let latency_target = latency::LatencyTarget {

@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed [Unreleased]
 
+- **Fail-closed resampler rebuild:** when a host-rate rebuild fails, the output stays muted until the host rate returns to the active resampler or a different rate is negotiated, instead of running the previous resampler at the wrong rate. A failed rate is not retried automatically, and the diagnostic now states the mute. Covered by `tests/resampler_rate_transitions.rs` at 44.1, 48 and 96 kHz (frame accounting and a DC oracle for the active model).
+- **Playback mute releases stale audio:** a bridge block published before a mute is discarded on the first unmuted quantum, so it can no longer reappear after the output is reopened.
+- **Oversampling rebuild rearm:** a rejected scratch-size request is retired with the lost-wakeup guard, and the guard reads the generation after an Acquire fence, so a newer request published during the clear is not lost.
 - **No `free()` on the RT panic path:** a panic captured by `run_rt_callback_body` forgets its payload instead of dropping it, so `free@GLIBC`/`free@plt` no longer appear in the `playback_dsp_cycle` and `process_dsp_buffer` codegen; the matching exceptions are removed from `utils/codegen-profile.json`.
 - **Output buffer is dequeued before the bridge is read:** a missing PipeWire output buffer no longer consumes a bridge block. The bridge front-buffer is copied straight into the dequeued SPA buffer, and a bridge miss writes silence into that same buffer without a second dequeue.
 - **Tail-latency statistics are gated by sample count:** every playback callback is measured in testing and heap-audit builds. `pw_integration` requires at least 500 E2E samples for p99 and reports `p999_ns=insufficient_samples` / `p999_exact_ns=insufficient_samples` below 1000 samples.

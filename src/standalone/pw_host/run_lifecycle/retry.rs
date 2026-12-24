@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 /// the bounded-reconnect loop.
 pub(crate) enum RetryDecision {
     Retry,
-    BreakHost(Option<(&'static str, String)>),
+    BreakHost((&'static str, String)),
 }
 
 /// Handles a startup or reconnect error uniformly for both `connect` and
@@ -28,6 +28,35 @@ pub(crate) fn handle_attempt_error<E: std::fmt::Display>(
     sys: &SystemSnapshot,
     reconnect: &mut ReconnectCycle,
     backend_status: &SharedBackendStatus,
+    pending_failure: Option<&(&'static str, String)>,
+) -> Result<RetryDecision, E> {
+    handle_attempt_error_with(
+        err,
+        stage,
+        stream_label,
+        sys,
+        reconnect,
+        backend_status,
+        pending_failure,
+        sleep_interruptible,
+    )
+}
+
+/// Same as [`handle_attempt_error`] with the backoff sleeper injected; the
+/// sleeper returns `true` when shutdown interrupted the wait.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "startup/reconnect error path threads explicit state for deterministic tests"
+)]
+pub(super) fn handle_attempt_error_with<E: std::fmt::Display>(
+    err: E,
+    stage: &'static str,
+    stream_label: &'static str,
+    sys: &SystemSnapshot,
+    reconnect: &mut ReconnectCycle,
+    backend_status: &SharedBackendStatus,
+    pending_failure: Option<&(&'static str, String)>,
+    sleep: impl FnOnce(std::time::Duration) -> bool,
 ) -> Result<RetryDecision, E> {
     if reconnect.attempts_made() == 0 {
         emit_startup_backend_diagnostic(sys, stage, &err);
@@ -52,17 +81,43 @@ pub(crate) fn handle_attempt_error<E: std::fmt::Display>(
                 reconnect.policy().max_attempts,
                 backoff,
             );
-            if sleep_interruptible(backoff) {
-                Ok(RetryDecision::BreakHost(None))
+            if sleep(backoff) {
+                // Shutdown arrived after a failed attempt: the failure must
+                // survive into the exit code and the diagnostic, not collapse
+                // into a clean exit. Keep the prior episode cause chained so a
+                // later retry failure never replaces it silently.
+                Ok(RetryDecision::BreakHost(chain_failure_cause(
+                    stream_label,
+                    format!("{stage} failed: {err}; shutdown interrupted the reconnect backoff"),
+                    pending_failure,
+                )))
             } else {
                 Ok(RetryDecision::Retry)
             }
         }
-        None => Ok(RetryDecision::BreakHost(Some((
+        None => Ok(RetryDecision::BreakHost(chain_failure_cause(
             stream_label,
             format!("{stage} failed: {err}"),
-        )))),
+            pending_failure,
+        ))),
     }
+}
+
+/// Appends the prior episode cause as secondary context while keeping the
+/// newest failure primary. Used whenever a retry attempt or late teardown
+/// observation fails before recovery was confirmed.
+pub(crate) fn chain_failure_cause(
+    stream: &'static str,
+    mut reason: String,
+    previous: Option<&(&'static str, String)>,
+) -> (&'static str, String) {
+    if let Some((prev_stream, prev_reason)) = previous {
+        reason.push_str("; previous failure (");
+        reason.push_str(prev_stream);
+        reason.push_str("): ");
+        reason.push_str(prev_reason);
+    }
+    (stream, reason)
 }
 
 /// Emits the first-connection backend diagnostic with a stage-specific hint.

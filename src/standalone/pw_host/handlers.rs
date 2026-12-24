@@ -25,7 +25,7 @@ pub(super) use slimmable_os::{handle_oversample_rebuild, handle_slimmable_rebuil
 ///
 /// `RtStatusFlags` (owned by the `NeuralAmpModeler-rs` crate) already tracks
 /// `resampler_failed_generation` because the RT callback reads it for the
-/// fail-open unmute guard. Oversampling and slimmable rebuilds have no RT-side
+/// fail-closed mute guard. Oversampling and slimmable rebuilds have no RT-side
 /// reader, so their failed generations live here — plain main-thread state
 /// owned by the control loop. It mirrors the resampler semantics exactly: a
 /// build failure for generation N suppresses further attempts until a newer
@@ -37,6 +37,14 @@ pub(super) struct RebuildFailureTracker {
     pub(super) os_failed_generation: u64,
     /// Last slimmable slice generation that failed (`0` = none).
     pub(super) slimmable_failed_generation: u64,
+    /// Oversample generation whose delivery retry budget is being counted.
+    pub(super) os_full_retry_generation: u64,
+    /// Delivery attempts already spent for `os_full_retry_generation`.
+    pub(super) os_full_retry_attempts: u32,
+    /// Slimmable generation whose delivery retry budget is being counted.
+    pub(super) slimmable_full_retry_generation: u64,
+    /// Delivery attempts already spent for `slimmable_full_retry_generation`.
+    pub(super) slimmable_full_retry_attempts: u32,
 }
 
 #[cfg(test)]

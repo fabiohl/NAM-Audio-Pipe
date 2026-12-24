@@ -1286,3 +1286,134 @@ fn intentional_gate_silence_does_not_count_as_early_or_starvation() {
         SilenceReason::Starvation
     );
 }
+
+fn bridge_pair() -> (
+    *mut neural_amp_modeler_rs::dsp::pipeline::DspBridge,
+    neural_amp_modeler_rs::dsp::pipeline::DspBridgeWriter,
+    neural_amp_modeler_rs::dsp::pipeline::DspBridgeReader,
+) {
+    use neural_amp_modeler_rs::dsp::pipeline::{
+        BridgeRef, DspBridge, DspBridgeReader, DspBridgeWriter,
+    };
+    let ptr = Box::into_raw(DspBridge::new_boxed());
+    // SAFETY: `ptr` is a fresh, exclusively owned allocation freed only by `free_bridge`
+    // after both faces are dropped.
+    let bref = unsafe { BridgeRef::new(ptr) };
+    // SAFETY: `bref` refers to the live bridge above; the test is the single writer and reader.
+    let writer = unsafe { DspBridgeWriter::from_ref(bref) }.expect("writer");
+    // SAFETY: see above.
+    let reader = unsafe { DspBridgeReader::from_ref(bref) }.expect("reader");
+    (ptr, writer, reader)
+}
+
+fn free_bridge(ptr: *mut neural_amp_modeler_rs::dsp::pipeline::DspBridge) {
+    // SAFETY: `ptr` came from `Box::into_raw` in `bridge_pair` and both faces are gone.
+    drop(unsafe { Box::from_raw(ptr) });
+}
+
+fn publish_block_epoch(
+    writer: &neural_amp_modeler_rs::dsp::pipeline::DspBridgeWriter,
+    value: f32,
+    epoch: u64,
+) {
+    let block = [value; 64];
+    writer.write_block_epoch(&block, &block, 64, false, 0, epoch);
+}
+
+fn read_block_for_epoch_value(
+    reader: &neural_amp_modeler_rs::dsp::pipeline::DspBridgeReader,
+    last_gen: &mut u64,
+    epoch: u64,
+) -> Option<f32> {
+    use neural_amp_modeler_rs::dsp::pipeline::BridgeRead;
+    match reader.read_block_for_epoch(last_gen, epoch, |l, _| l[0]) {
+        Some(BridgeRead::Fresh { value, .. }) => Some(value),
+        Some(BridgeRead::StaleEpoch { .. }) | None => None,
+    }
+}
+
+#[test]
+fn pre_mute_block_published_before_reopen_is_rejected_by_epoch() {
+    use crate::standalone::pw_host::spa_format::mark_stream_active;
+
+    let (ptr, writer, reader) = bridge_pair();
+    let ss = crate::standalone::pw_host::StreamStatusFlags::default();
+    let mut last_gen = 0u64;
+
+    mark_stream_active(&ss, "capture", true);
+    mark_stream_active(&ss, "playback", true);
+    let old_epoch = ss.bridge_epoch();
+    publish_block_epoch(&writer, 0.1, old_epoch);
+
+    // Mute + reopen occur between callbacks: both transitions advance the
+    // observable epoch, so the pending pre-mute block is stale at first unmute.
+    mark_stream_active(&ss, "capture", false);
+    mark_stream_active(&ss, "playback", false);
+    mark_stream_active(&ss, "capture", true);
+    mark_stream_active(&ss, "playback", true);
+    let new_epoch = ss.bridge_epoch();
+    assert_ne!(old_epoch, new_epoch);
+
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, new_epoch),
+        None,
+        "the pre-mute block must be acknowledged and never delivered"
+    );
+
+    publish_block_epoch(&writer, 0.3, new_epoch);
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, new_epoch),
+        Some(0.3),
+        "a block captured in the new epoch is eligible"
+    );
+    free_bridge(ptr);
+}
+
+#[test]
+fn block_published_after_reopen_but_stamped_before_is_rejected() {
+    use crate::standalone::pw_host::spa_format::mark_stream_active;
+
+    let (ptr, writer, reader) = bridge_pair();
+    let ss = crate::standalone::pw_host::StreamStatusFlags::default();
+    let mut last_gen = 0u64;
+
+    mark_stream_active(&ss, "capture", true);
+    mark_stream_active(&ss, "playback", true);
+    // Capture callback began before unmute (old epoch) and publishes only
+    // after playback already armed for the reopen.
+    let in_flight_epoch = ss.bridge_epoch();
+    mark_stream_active(&ss, "capture", false);
+    mark_stream_active(&ss, "capture", true);
+    let current_epoch = ss.bridge_epoch();
+    assert_ne!(in_flight_epoch, current_epoch);
+    publish_block_epoch(&writer, 0.2, in_flight_epoch);
+
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, current_epoch),
+        None,
+        "an in-flight pre-unmute capture must not become eligible after reopen"
+    );
+
+    publish_block_epoch(&writer, 0.4, current_epoch);
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, current_epoch),
+        Some(0.4)
+    );
+    free_bridge(ptr);
+}
+
+#[test]
+fn steady_state_without_mute_keeps_fresh_blocks() {
+    let (ptr, writer, reader) = bridge_pair();
+    let mut last_gen = 0u64;
+    let ss = crate::standalone::pw_host::StreamStatusFlags::default();
+    let epoch = ss.bridge_epoch();
+
+    publish_block_epoch(&writer, 0.4, epoch);
+    assert_eq!(
+        read_block_for_epoch_value(&reader, &mut last_gen, epoch),
+        Some(0.4),
+        "without a transition the current epoch stays eligible"
+    );
+    free_bridge(ptr);
+}

@@ -12,7 +12,7 @@ pub use crate::recording::writer::CHECKPOINT_INTERVAL_SECS;
 use session::disk_writer_loop_inner;
 pub use startup::{disk_writer_loop, spawn_recording_worker};
 #[cfg(test)]
-use startup::{publish_worker_result, validate_output_dir};
+use startup::{drain_and_publish, publish_worker_result, validate_output_dir};
 
 #[cfg(test)]
 pub(super) use crate::recording::writer::{AsyncWavWriter, WavSink, create_new_capture};

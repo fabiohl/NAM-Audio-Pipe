@@ -36,14 +36,19 @@ pub(crate) unsafe fn snapshot_and_publish_initial_latencies(
         let os = state.os_l.latency_samples() as u32;
         (resamp, cab, os, state.current_nam_rate)
     };
+    let initial_host_rate =
+        super::super::playback::resolve_playback_sample_rate(backend_status.stream_status());
     let initial_os_lat =
-        latency::convert_os_latency_to_host(initial_os_native, 48_000, initial_nam_rate);
+        latency::convert_os_latency_to_host(initial_os_native, initial_host_rate, initial_nam_rate);
     // The playback limiter is part of the delivered signal path. Its
     // true-peak look-ahead (zero for Off/Clamp/SoftClip) must be reported so
-    // hosts and PipeWire compensate the full latency.
-    let limiter_latency =
-        neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(48_000, output_limit)
-            .latency_samples();
+    // hosts and PipeWire compensate the full latency, using the same negotiated
+    // rate the playback limiter is prepared for.
+    let limiter_latency = neural_amp_modeler_rs::dsp::limiter::OutputLimiter::with_policy(
+        initial_host_rate,
+        output_limit,
+    )
+    .latency_samples();
     let initial_latency_samples =
         initial_resamp_lat + initial_cab_lat + initial_os_lat + limiter_latency;
     let ss = backend_status.stream_status();

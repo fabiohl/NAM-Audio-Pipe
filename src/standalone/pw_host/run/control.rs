@@ -19,14 +19,17 @@ pub(super) fn poll_recording_alert(
     }
 }
 
+/// Feeds the stability window and returns `true` when healthy streaming after
+/// at least one reconnect attempt confirms recovery.
 pub(super) fn note_stream_stability(
     backend_status: &SharedBackendStatus,
     reconnect: &mut ReconnectCycle,
-) {
+) -> bool {
     if backend_status.is_running() {
         match reconnect.note_stable() {
             StabilityEvent::Restored { attempts } => {
                 log::info!("🎸 Audio restored after {attempts} attempt(s)");
+                return true;
             }
             StabilityEvent::Replenished => {
                 log::debug!(
@@ -38,4 +41,5 @@ pub(super) fn note_stream_stability(
     } else {
         reconnect.note_unstable();
     }
+    false
 }

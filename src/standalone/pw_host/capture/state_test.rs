@@ -96,6 +96,7 @@ fn capture_state_off_oversample_runs_closed_silence_gate_without_panic() {
             &mut state.dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
+            0,
         );
         if outcome.n_pw == 0 {
             // The gate-closed quantum must be reported as intentional silence,

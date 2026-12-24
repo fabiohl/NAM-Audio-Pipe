@@ -8,13 +8,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use crate::recording::guard::panic_payload_message;
 use crate::recording::probe::{IoUringSupport, probe_io_uring};
 use crate::recording::space::StatvfsFreeSpace;
 use crate::recording::status::{
     RecordingInit, RecordingStatus, SharedRecordingStatus, mark_active, record_failure,
 };
 use crate::recording::transport::RecordingReceiver;
-use crate::recording::writer::TokioUringSink;
+use crate::recording::writer::{TokioUringSink, WavSink};
 
 use super::session::disk_writer_loop_inner;
 
@@ -40,11 +41,14 @@ static OUTPUT_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
 /// the drain loop. The drain loop ignores the process-global `SHUTDOWN` flag:
 /// it terminates only when the [`crate::recording::buffer::ControlPayload::StreamStop`] token is consumed
 /// or the ring `Producer` is dropped with the ring fully drained — never
-/// while the RT producer can still emit. Every terminal path drains all
-/// remaining data, rewrites the WAV header with the final byte count and
-/// `fsync`s before returning. Any fatal error transitions the observable
-/// [`RecordingStatus`] to `Failed` and raises the RT-observable failure flag.
-pub async fn disk_writer_loop(mut receiver: RecordingReceiver, init: RecordingInit) -> Result<()> {
+/// while the RT producer can still emit. Graceful terminal paths drain all
+/// remaining data, rewrite the WAV header with the final byte count and
+/// `fsync` before returning. Error and panic paths return the failure without
+/// finalizing the header: the partial file is kept as written, and the header
+/// declares only the bytes covered by the last checkpoint. Any fatal error
+/// transitions the observable [`RecordingStatus`] to `Failed` and raises the
+/// RT-observable failure flag.
+pub async fn disk_writer_loop(receiver: RecordingReceiver, init: RecordingInit) -> Result<()> {
     let RecordingInit {
         status,
         handshake,
@@ -69,16 +73,47 @@ pub async fn disk_writer_loop(mut receiver: RecordingReceiver, init: RecordingIn
         base_dir.display()
     );
 
-    let space = StatvfsFreeSpace;
     let sink = TokioUringSink {
-        base_dir: &base_dir,
-        space: &space,
+        base_dir,
+        space: StatvfsFreeSpace,
     };
-    let result = disk_writer_loop_inner(&sink, &mut receiver, &status).await;
+    drain_and_publish(sink, receiver, &status, &failed_flag).await
+}
 
-    publish_worker_result(&result, &status, &failed_flag);
-
+/// Runs the drain loop in isolation and publishes its terminal result.
+///
+/// A panic inside the writer is converted into a worker error, so the status
+/// becomes `Failed` and the RT failure flag is raised instead of the panic
+/// bypassing publication. The returned result is the one the join reports.
+pub(super) async fn drain_and_publish<S: WavSink + 'static>(
+    sink: S,
+    receiver: RecordingReceiver,
+    status: &SharedRecordingStatus,
+    failed_flag: &AtomicBool,
+) -> Result<()> {
+    let result = drain_isolated(sink, receiver, status.clone()).await;
+    publish_worker_result(&result, status, failed_flag);
     result
+}
+
+async fn drain_isolated<S: WavSink + 'static>(
+    sink: S,
+    mut receiver: RecordingReceiver,
+    status: SharedRecordingStatus,
+) -> Result<()> {
+    let joined = tokio::task::spawn_local(async move {
+        disk_writer_loop_inner(&sink, &mut receiver, &status).await
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(error) if error.is_panic() => {
+            let payload = error.into_panic();
+            let message = panic_payload_message(&*payload);
+            Err(anyhow::anyhow!("recording worker panicked: {message}"))
+        }
+        Err(error) => Err(anyhow::anyhow!("recording worker task aborted: {error}")),
+    }
 }
 
 /// Publishes the terminal worker result on the observable status.

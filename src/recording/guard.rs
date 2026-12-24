@@ -402,7 +402,7 @@ pub(crate) fn join_recording_io(
 /// `panic!("literal")` may surface the payload as a `&str`, a `String`, or —
 /// depending on the compiler — as a nested `Box<dyn Any + Send>`; the
 /// recursive unwrap below covers all forms.
-fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+pub(crate) fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
     let mut current = payload;
     loop {
         if let Some(s) = current.downcast_ref::<&str>() {

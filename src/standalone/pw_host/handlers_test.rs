@@ -860,7 +860,7 @@ fn resampler_failure_preserves_newer_generation() {
     assert_eq!(
         flags.resampler_failed_generation.load(Ordering::Relaxed),
         1,
-        "the failed generation must remain recorded for the RT fail-open guard"
+        "the failed generation must remain recorded for the RT fail-closed guard"
     );
     assert!(flags.check_flag(spsc::RT_STATUS_RESAMP_SWAP_PENDING));
 
@@ -928,14 +928,14 @@ fn resampler_failure_without_newer_generation_still_clears() {
         !flags.check_flag(spsc::RT_STATUS_NEEDS_RESAMPLER_REBUILD),
         "a failure without a newer request must clear the rebuild flag"
     );
-    // ...the failed generation stays recorded for the RT fail-open guard...
+    // ...the failed generation stays recorded for the RT fail-closed guard...
     assert_eq!(
         flags.resampler_failed_generation.load(Ordering::Relaxed),
         1,
         "the failed generation must remain recorded"
     );
-    // ...and no payload is delivered (the RT stays muted until the fail-open
-    // rollback resolves the failed generation).
+    // ...and no payload is delivered (the RT stays muted until the host rate
+    // returns to the active resampler or a newer request supersedes it).
     assert!(flags.check_flag(spsc::RT_STATUS_RESAMP_SWAP_PENDING));
     assert!(
         cons.pop().is_err(),
@@ -1352,6 +1352,85 @@ fn oversample_channel_full_keeps_flag_for_retry() {
     );
 }
 
+/// Scratch rejection retires the request through the lost-wakeup guard: with no
+/// newer generation the flag is cleared and the rejected generation is recorded,
+/// so the same request is not retried.
+#[test]
+fn oversample_scratch_rejection_clears_flag_without_newer_request() {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(1);
+    let mut failures = RebuildFailureTracker::default();
+
+    flags
+        .requested_os_factor
+        .store(OversampleFactor::X4.to_f32() as u32, Ordering::Relaxed);
+    flags.requested_os_generation.store(5, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+
+    handle_oversample_rebuild(&flags, &sys, &mut prod, &mut failures, 0, None, false);
+
+    assert!(
+        !flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD),
+        "rejection without a newer generation must clear the request"
+    );
+    assert_eq!(failures.os_failed_generation, 5);
+    assert!(
+        cons.pop().is_err(),
+        "rejected request must not deliver a pair"
+    );
+}
+
+/// A full channel keeps the request armed; the retry delivers once space frees
+/// and the generation is stamped with the captured request.
+#[test]
+fn oversample_channel_full_retry_delivers_after_space_frees() {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(1);
+    let mut failures = RebuildFailureTracker::default();
+
+    prod.push(Box::new(OsEnginePair::new(
+        0,
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+    )))
+    .unwrap();
+
+    flags
+        .requested_os_factor
+        .store(OversampleFactor::X2.to_f32() as u32, Ordering::Relaxed);
+    flags.requested_os_generation.store(3, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
+    assert!(flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD));
+
+    let _occupied = cons.pop().expect("occupying pair drained");
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
+
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD));
+    let pair = cons.pop().expect("retried pair delivered");
+    assert_eq!(pair.generation, 3);
+    assert_eq!(pair.l.factor(), OversampleFactor::X2);
+}
+
 /// Requests an oversampling engine rebuild exactly like the RT callback does
 /// (factor first, then the generation bump, then the flag).
 #[cfg(feature = "testing")]
@@ -1440,7 +1519,13 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
     // A newer request (gen 2) re-enables the rebuild: one more attempt, one
     // more latch.
     super::os_fault::arm_fail(&flags, 2);
-    request_os_rebuild(&flags, OversampleFactor::X4);
+    flags
+        .requested_os_factor
+        .store(OversampleFactor::X4.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .fetch_add(1, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
     handle_oversample_rebuild(
         &flags,
         &sys,
@@ -1904,4 +1989,198 @@ fn oversample_rebuild_coupled_2x2_degrades_to_off_with_zero_latency() {
             "coupled 2x2 must not install an SRI bank"
         );
     }
+}
+
+#[test]
+fn oversample_full_queue_retries_are_bounded_per_generation() {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<OsEnginePair>>::new(1);
+    let mut failures = RebuildFailureTracker::default();
+
+    prod.push(Box::new(OsEnginePair::new(
+        0,
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+        Box::new(OversampleEngine::new(OversampleFactor::Off, 64).unwrap()),
+    )))
+    .unwrap();
+    flags
+        .requested_os_factor
+        .store(OversampleFactor::X2.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .fetch_add(1, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+
+    let mut attempts = 0u32;
+    while flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD) && attempts < 10 {
+        handle_oversample_rebuild(
+            &flags,
+            &sys,
+            &mut prod,
+            &mut failures,
+            MAX_RESAMP_BUF * 4,
+            None,
+            false,
+        );
+        attempts += 1;
+    }
+    assert_eq!(
+        attempts, 3,
+        "full-queue retry budget must be bounded (3 attempts)"
+    );
+    assert_eq!(failures.os_failed_generation, 1);
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD));
+
+    for _ in 0..4 {
+        handle_oversample_rebuild(
+            &flags,
+            &sys,
+            &mut prod,
+            &mut failures,
+            MAX_RESAMP_BUF * 4,
+            None,
+            false,
+        );
+    }
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD));
+
+    let _occupant = cons.pop().expect("saturated pair drained");
+    flags
+        .requested_os_factor
+        .store(OversampleFactor::X4.to_f32() as u32, Ordering::Relaxed);
+    flags
+        .requested_os_generation
+        .fetch_add(1, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+    handle_oversample_rebuild(
+        &flags,
+        &sys,
+        &mut prod,
+        &mut failures,
+        MAX_RESAMP_BUF * 4,
+        None,
+        false,
+    );
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD));
+    let pair = cons
+        .pop()
+        .expect("new generation delivered after space frees");
+    assert_eq!(pair.generation, 2);
+    assert_eq!(pair.l.factor(), OversampleFactor::X4);
+}
+
+#[test]
+fn slimmable_full_queue_retries_are_bounded_per_generation() {
+    let flags = RtStatusFlags::new();
+    let sys = SystemSnapshot::capture();
+    let full = load_slimmable_full_model().expect("fixture model");
+    let (mut prod, mut cons) = rtrb::RingBuffer::<Box<SlimModelPair>>::new(1);
+    prod.push(fake_pair(0, 8)).unwrap();
+    let mut failures = RebuildFailureTracker::default();
+    request_slimmable_rebuild(&flags, 4);
+
+    let mut attempts = 0u32;
+    while flags.check_flag(spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD) && attempts < 10 {
+        handle_slimmable_rebuild(
+            &flags,
+            Some(full.as_ref()),
+            Some(full.as_ref()),
+            true,
+            &sys,
+            &mut prod,
+            &mut failures,
+        );
+        attempts += 1;
+    }
+    assert_eq!(
+        attempts, 3,
+        "full-queue retry budget must be bounded (3 attempts)"
+    );
+    assert_eq!(failures.slimmable_failed_generation, 1);
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD));
+
+    for _ in 0..4 {
+        handle_slimmable_rebuild(
+            &flags,
+            Some(full.as_ref()),
+            Some(full.as_ref()),
+            true,
+            &sys,
+            &mut prod,
+            &mut failures,
+        );
+    }
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD));
+
+    let _occupant = cons.pop().expect("saturated pair drained");
+    request_slimmable_rebuild(&flags, 4);
+    handle_slimmable_rebuild(
+        &flags,
+        Some(full.as_ref()),
+        Some(full.as_ref()),
+        true,
+        &sys,
+        &mut prod,
+        &mut failures,
+    );
+    assert!(!flags.check_flag(spsc::RT_STATUS_NEEDS_SLIMMABLE_REBUILD));
+    let pair = cons
+        .pop()
+        .expect("new generation delivered after space frees");
+    assert_eq!(pair.generation, 2);
+    assert_eq!(pair.channels, 4);
+}
+
+#[test]
+fn rearm_window_forces_newer_generation_publication_after_relaxed_clear() {
+    let flags = RtStatusFlags::new();
+    flags.requested_os_generation.store(1, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+
+    super::faults::rearm_if_superseded_with(
+        &flags,
+        spsc::RT_STATUS_NEEDS_OS_REBUILD,
+        &flags.requested_os_generation,
+        1,
+        || {
+            // Simulate the producer completing N → N+1 publication exactly
+            // after the stale build cleared the flag.
+            flags.requested_os_generation.store(2, Ordering::Release);
+            flags.set_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD);
+        },
+    );
+
+    assert!(
+        flags.check_flag(spsc::RT_STATUS_NEEDS_OS_REBUILD),
+        "the Acquire fence + re-read must keep NEEDS armed for generation 2"
+    );
+    assert_eq!(flags.requested_os_generation.load(Ordering::Acquire), 2);
+}
+
+#[test]
+fn rearm_window_without_newer_generation_stays_cleared() {
+    let flags = RtStatusFlags::new();
+    flags
+        .requested_cabsim_generation
+        .store(5, Ordering::Release);
+    flags.set_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD);
+
+    super::faults::rearm_if_superseded_with(
+        &flags,
+        spsc::RT_STATUS_NEEDS_CABSIM_REBUILD,
+        &flags.requested_cabsim_generation,
+        5,
+        || {
+            assert!(
+                !flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD),
+                "clear must be visible in the window between clear and fence"
+            );
+        },
+    );
+
+    assert!(
+        !flags.check_flag(spsc::RT_STATUS_NEEDS_CABSIM_REBUILD),
+        "same generation must leave the request retired"
+    );
 }

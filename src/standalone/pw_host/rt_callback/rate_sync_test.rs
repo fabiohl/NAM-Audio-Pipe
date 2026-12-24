@@ -231,7 +231,7 @@ fn return_to_active_rate_invalidates_in_flight_and_unmutes() {
 }
 
 #[test]
-fn failed_build_rollback_and_retry_limit() {
+fn failed_build_fail_closed_and_retry_limit() {
     let rate = AtomicU32::new(0);
     let rs = make_resampler(48000, 48000);
     let flags = RtStatusFlags::new();
@@ -243,16 +243,23 @@ fn failed_build_rollback_and_retry_limit() {
     assert_eq!(flags.requested_rate_generation.load(Ordering::Relaxed), 1);
     assert!(flags.check_flag(RT_STATUS_RESAMP_SWAP_PENDING));
 
-    // Simulate main-thread build failure & fail-open rollback
-    flags.clear_flag(RT_STATUS_RESAMP_SWAP_PENDING);
+    // Simulate main-thread build failure: the request is consumed, the generation is never
+    // applied and the mute stays armed
     flags.clear_flag(RT_STATUS_NEEDS_RESAMPLER_REBUILD);
-    flags.applied_rate_generation.store(1, Ordering::Release);
+    flags
+        .resampler_failed_generation
+        .store(1, Ordering::Release);
     sync_state.record_failure();
 
     assert_eq!(sync_state.failed_rates, (192000, 48000));
     assert_eq!(sync_state.failed_retry_count, 1);
+    assert_eq!(flags.applied_rate_generation.load(Ordering::Relaxed), 0);
 
-    // Next 10 callbacks with same rate mismatch: must NOT issue new rebuild requests!
+    // Failure observed again on later muted quanta: must not count twice
+    sync_state.record_failure();
+    assert_eq!(sync_state.failed_retry_count, 1);
+
+    // Next 10 callbacks with same rate mismatch: must NOT issue new rebuild requests and stay muted
     for _ in 0..10 {
         sync_rate(&rate, &rs, 48000, &flags, &mut sync_state);
         assert!(
@@ -260,8 +267,8 @@ fn failed_build_rollback_and_retry_limit() {
             "must not re-arm rebuild for failed rate tuple"
         );
         assert!(
-            !flags.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
-            "must not mute audio for already failed rate tuple"
+            flags.check_flag(RT_STATUS_RESAMP_SWAP_PENDING),
+            "must stay muted while the active resampler does not match the failed tuple"
         );
         assert_eq!(
             flags.requested_rate_generation.load(Ordering::Relaxed),
@@ -270,18 +277,37 @@ fn failed_build_rollback_and_retry_limit() {
         );
     }
 
-    // New request for a different rate (96000): failure latch clears and rebuild proceeds!
+    // Host returns to the active resampler's rate: mute is released, the failed build is superseded
+    rate.store(48000, Ordering::Release);
+    sync_rate(&rate, &rs, 48000, &flags, &mut sync_state);
+    assert!(!flags.check_flag(RT_STATUS_RESAMP_SWAP_PENDING));
+    assert!(!flags.check_flag(RT_STATUS_NEEDS_RESAMPLER_REBUILD));
+    assert_eq!(
+        flags.resampler_failed_generation.load(Ordering::Relaxed),
+        0,
+        "failure latch must be released with the mute"
+    );
+    assert_eq!(
+        flags.requested_rate_generation.load(Ordering::Relaxed),
+        2,
+        "return to active must invalidate the failed generation"
+    );
+    assert_eq!(
+        flags.applied_rate_generation.load(Ordering::Relaxed),
+        2,
+        "active resampler is the accepted generation on unmute"
+    );
+
+    // New request for a different rate (96000): rebuild proceeds with a fresh generation
     rate.store(96000, Ordering::Release);
     sync_rate(&rate, &rs, 48000, &flags, &mut sync_state);
     assert_eq!(
         flags.requested_rate_generation.load(Ordering::Relaxed),
-        2,
-        "new valid rate must trigger generation 2"
+        3,
+        "new valid rate must trigger generation 3"
     );
     assert!(flags.check_flag(RT_STATUS_NEEDS_RESAMPLER_REBUILD));
     assert!(flags.check_flag(RT_STATUS_RESAMP_SWAP_PENDING));
-    assert_eq!(sync_state.failed_rates, (0, 0));
-    assert_eq!(sync_state.failed_retry_count, 0);
 }
 
 #[test]

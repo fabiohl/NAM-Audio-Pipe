@@ -21,6 +21,7 @@ pub(super) type StreamSet<'c> = (
     pw::stream::StreamListener<()>,
     u32,
     Arc<PlaybackTriggerSlot>,
+    playback::PlaybackLimiterControl,
 );
 
 #[expect(
@@ -72,7 +73,7 @@ pub(super) fn create_streams<'c>(
         Arc::clone(&playback_trigger),
     )?;
 
-    let (ps, pl) = playback::setup_playback_stream(
+    let (ps, pl, limiter_control) = playback::setup_playback_stream(
         core,
         bridge_ptr,
         buffer_size,
@@ -84,5 +85,13 @@ pub(super) fn create_streams<'c>(
         playback_owner_id,
     )?;
 
-    Ok((cs, cl, ps, pl, initial_latency_samples, playback_trigger))
+    Ok((
+        cs,
+        cl,
+        ps,
+        pl,
+        initial_latency_samples,
+        playback_trigger,
+        limiter_control,
+    ))
 }

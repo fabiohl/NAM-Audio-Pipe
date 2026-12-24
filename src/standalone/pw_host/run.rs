@@ -9,6 +9,7 @@ use super::capture::state::{CaptureState, RtHostChannels};
 use super::handlers;
 use super::observe_rt_panic;
 use super::output_pw::AppState;
+use super::playback;
 use super::reconnect::{ReconnectCycle, ReconnectPolicy};
 use super::run_lifecycle::{
     RetryDecision, finalize_host_shutdown, handle_attempt_error, reset_bridge_and_drain_gc,
@@ -244,7 +245,11 @@ pub fn run_pipewire_host_with_cabinet(
         .cloned();
 
     let mut reconnect = ReconnectCycle::new(reconnect_policy);
-    let mut backend_failure: Option<(&'static str, String)>;
+    let backend_failure: Option<(&'static str, String)>;
+    // Failure from an episode that was allowed to reconnect but whose recovery
+    // has not yet been confirmed by healthy streaming. Carried across the new
+    // instance and cleared only by `note_stream_stability` returning Restored.
+    let mut pending_failure: Option<(&'static str, String)> = None;
     let mut rebuild_failures = handlers::RebuildFailureTracker::default();
     let mut teardown_guard: Option<super::status::TeardownGuard<'_>> = None;
     let mut banner_emitted = false;
@@ -305,10 +310,11 @@ pub fn run_pipewire_host_with_cabinet(
                 &sys,
                 &mut reconnect,
                 &backend_status,
+                pending_failure.as_ref(),
             )? {
                 RetryDecision::Retry => continue 'host,
                 RetryDecision::BreakHost(failure) => {
-                    backend_failure = failure;
+                    backend_failure = Some(failure);
                     break 'host;
                 }
             },
@@ -321,6 +327,7 @@ pub fn run_pipewire_host_with_cabinet(
             playback_listener,
             initial_latency_samples,
             playback_trigger,
+            mut limiter_control,
         ) = match setup::create_streams(
             &core,
             bridge_ptr,
@@ -349,10 +356,11 @@ pub fn run_pipewire_host_with_cabinet(
                 &sys,
                 &mut reconnect,
                 &backend_status,
+                pending_failure.as_ref(),
             )? {
                 RetryDecision::Retry => continue 'host,
                 RetryDecision::BreakHost(failure) => {
-                    backend_failure = failure;
+                    backend_failure = Some(failure);
                     break 'host;
                 }
             },
@@ -380,8 +388,10 @@ pub fn run_pipewire_host_with_cabinet(
         thread_loop.start();
         thread_loop_pin.signal();
 
+        let initial_host_rate =
+            playback::resolve_playback_sample_rate(backend_status.stream_status());
         let mut latency_tracker =
-            latency::LatencyPublicationTracker::new(initial_latency_samples, 48_000);
+            latency::LatencyPublicationTracker::new(initial_latency_samples, initial_host_rate);
         let mut was_silent = false;
         let mut was_fading = false;
         let mut poll_state = rt_setup::PollState::with_cpu_receipt(Some(cpu_receipt.clone()));
@@ -409,7 +419,12 @@ pub fn run_pipewire_host_with_cabinet(
                 break;
             }
 
-            control::note_stream_stability(&backend_status, &mut reconnect);
+            if control::note_stream_stability(&backend_status, &mut reconnect) {
+                // Recovery is confirmed only after the reconnected streams
+                // streamed healthily; from here the previous episode failure
+                // is no longer pending.
+                pending_failure = None;
+            }
 
             run_control_housekeeping(
                 &rt_status,
@@ -425,6 +440,7 @@ pub fn run_pipewire_host_with_cabinet(
                 &backend_status,
                 buffer_size,
                 &mut latency_tracker,
+                &mut limiter_control,
                 &thread_loop,
                 &app_state,
                 full_wavenet_model_l.as_deref(),
@@ -449,6 +465,13 @@ pub fn run_pipewire_host_with_cabinet(
             wakeup.wait_timeout(Duration::from_millis(100));
         }
 
+        // A failure from a previous episode remains pending until healthy
+        // streaming confirms recovery. If SHUTDOWN ended the loop before that
+        // confirmation (or a new instance failure has its own cause), fold the
+        // pending cause in without masking the newest failure.
+        instance_failure =
+            teardown::merge_pending_failure(instance_failure, pending_failure.take());
+
         let mut panic_is_terminal =
             teardown::observe_late_panic(&rt_status, &mut instance_failure) || panic_is_terminal;
 
@@ -467,6 +490,11 @@ pub fn run_pipewire_host_with_cabinet(
         // clean exit.
         panic_is_terminal =
             teardown::observe_late_panic(&rt_status, &mut instance_failure) || panic_is_terminal;
+        // A genuine stream error can also be published synchronously by
+        // `pw_stream_destroy()` during stop; expected Unconnected/Paused events
+        // are filtered by the teardown latch, but a real Error must be
+        // reconciled into the diagnosis instead of remaining only in status.
+        teardown::observe_late_backend_failure(&backend_status, &mut instance_failure);
         reset_bridge_and_drain_gc(
             &backend_status,
             bridge_ptr,
@@ -483,10 +511,15 @@ pub fn run_pipewire_host_with_cabinet(
             &mut reconnect,
             &backend_status,
         );
-        backend_failure = failure;
         match after_teardown {
-            teardown::AfterTeardown::Exit => break 'host,
-            teardown::AfterTeardown::Reconnect => continue 'host,
+            teardown::AfterTeardown::Exit => {
+                backend_failure = failure;
+                break 'host;
+            }
+            teardown::AfterTeardown::Reconnect => {
+                pending_failure = failure;
+                continue 'host;
+            }
         }
     }
 

@@ -100,9 +100,9 @@ pub(in crate::standalone::pw_host) fn handle_resampler_rebuild(
         }
         (Err(e), _) => {
             log::error!(
-                "Failed to rebuild resampler for PW={} Hz and NAM={} Hz ({e}) — audio will \
-                 continue with the previous resampler; if the sample rate is incorrect, \
-                 restart NAM-Audio-Pipe.",
+                "Failed to rebuild resampler for PW={} Hz and NAM={} Hz ({e}) — output is muted \
+                 (fail-closed) until the host rate returns to the active resampler or a new \
+                 rate is negotiated; restart NAM-Audio-Pipe if the mute persists.",
                 target_host_rate,
                 target_nam_rate
             );
@@ -120,8 +120,9 @@ pub(in crate::standalone::pw_host) fn handle_resampler_rebuild(
         (_, Err(e)) => {
             log::error!(
                 "Failed to create streaming resample buffer for PW={} Hz and NAM={} Hz \
-                 ({e:?}) — audio will continue with the previous resampler; if the sample \
-                 rate is incorrect, restart NAM-Audio-Pipe.",
+                 ({e:?}) — output is muted (fail-closed) until the host rate returns to the \
+                 active resampler or a new rate is negotiated; restart NAM-Audio-Pipe if the \
+                 mute persists.",
                 target_host_rate,
                 target_nam_rate
             );

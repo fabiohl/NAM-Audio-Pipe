@@ -114,6 +114,10 @@ pub fn setup_capture_stream<'c>(
                     // and never uses a pointer carried over from a previous instance.
                     let state = unsafe { &mut *state_ptr };
                     let t_cap_start = rt_setup::rdtsc_nanos();
+                    // Capture the stream epoch at callback start: any block whose
+                    // processing began before a mute/unmute or active transition
+                    // carries the old epoch and is rejected at playback.
+                    let bridge_epoch = stream_status_for_process.bridge_epoch();
                     // SAFETY: channels_ptr points to the `Box<RtHostChannels>` owned
                     // by run_pipewire_host — same per-instance provenance and
                     // exclusive-access contract as state_ptr.
@@ -198,6 +202,7 @@ pub fn setup_capture_stream<'c>(
                         recording_sender,
                         recording_failed_ref,
                         t_cap_start,
+                        bridge_epoch,
                     );
 
                     trigger_playback_after_capture(&playback_trigger, &stream_status_for_process);

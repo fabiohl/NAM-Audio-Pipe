@@ -14,9 +14,6 @@ name: Long QA Suite
 # aarch64. Both legs run the identical phase list in parallel (fail-fast disabled).
 on:
   workflow_dispatch:
-  schedule:
-    # Weekly Miri UB/aliasing audit on the default branch (Mondays 06:00 UTC).
-    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -199,10 +196,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Weekly (and manual) Miri concurrency/aliasing audit (RecordingPool, DspBridge, aliasing_harness).
+  # Manual Miri concurrency/aliasing audit (RecordingPool, DspBridge, aliasing_harness).
   miri-audit:
     name: miri-audit (nightly)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:

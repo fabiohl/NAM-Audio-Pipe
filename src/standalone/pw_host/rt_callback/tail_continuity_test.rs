@@ -421,6 +421,7 @@ impl Harness {
             &mut self.state.dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
+            0,
         );
 
         let is_silent = self.rt_status.check_flag(RT_STATUS_IS_SILENT);

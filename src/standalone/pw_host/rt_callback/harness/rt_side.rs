@@ -287,6 +287,7 @@ impl SwapRtSide {
             dc_blocker,
             cab,
             crate::standalone::rt_setup::rdtsc_nanos(),
+            0,
         )
         .n_pw
     }

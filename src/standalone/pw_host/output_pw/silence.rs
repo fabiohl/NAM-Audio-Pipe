@@ -187,6 +187,9 @@ pub(super) enum SilenceReason {
     Starvation,
     /// No new generation because the callback fired ahead of schedule.
     Early,
+    /// A bridge block from an older stream epoch was acknowledged and rejected
+    /// after a mute/reopen or active-state transition.
+    StaleEpoch,
 }
 
 /// Records telemetry for one delivered analytical-silence block according to its cause.
@@ -197,6 +200,7 @@ pub(super) fn record_silence_reason(stream_status: &StreamStatusFlags, reason: S
         SilenceReason::IntentionalSilence => return,
         SilenceReason::Starvation => &stream_status.playback_bridge_starvation,
         SilenceReason::Early => &stream_status.playback_early_callbacks,
+        SilenceReason::StaleEpoch => &stream_status.playback_stale_epoch_blocks,
     };
     counter.fetch_add(1, Ordering::Relaxed);
 }

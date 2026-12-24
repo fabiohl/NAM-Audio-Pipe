@@ -175,13 +175,19 @@ pub fn record_failure(status: &SharedRecordingStatus, failed_flag: &AtomicBool, 
 
 /// Transitions the observable status to `Active` pointing at `path`.
 ///
-/// A newly opened segment starts with no low-space warning; the worker
-/// republishes it via [`publish_space_warning`] right after.
+/// The low-space warning of the previous segment is carried over: a rollover
+/// or metadata change is not evidence that the volume recovered. The worker
+/// replaces it through [`publish_space_warning`] only after a successful probe,
+/// so an unknown probe result never clears a warning already shown.
 pub fn mark_active(status: &SharedRecordingStatus, path: PathBuf) {
     if let Ok(mut guard) = status.lock() {
+        let space_warning = match &*guard {
+            RecordingStatus::Active { space_warning, .. } => space_warning.clone(),
+            _ => None,
+        };
         *guard = RecordingStatus::Active {
             path,
-            space_warning: None,
+            space_warning,
         };
     }
 }

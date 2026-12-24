@@ -184,6 +184,7 @@ pub fn process_dsp_buffer(
     recording_sender: &mut RecordingSender,
     recording_failed: Option<&AtomicBool>,
     t_cap_start: u64,
+    bridge_epoch: u64,
 ) {
     let RtDspParts {
         context,
@@ -380,6 +381,7 @@ pub fn process_dsp_buffer(
             dc_blocker,
             cab,
             t_cap_start,
+            bridge_epoch,
         );
         let n_pw = outcome.n_pw;
 

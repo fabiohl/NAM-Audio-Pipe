@@ -16,7 +16,8 @@ mod teardown;
 pub(super) use control::drain_control_gc;
 pub(super) use control::run_control_housekeeping;
 pub(super) use retry::{
-    RetryDecision, handle_attempt_error, interrupted_backoff_failure, sleep_interruptible,
+    RetryDecision, chain_failure_cause, handle_attempt_error, interrupted_backoff_failure,
+    sleep_interruptible,
 };
 pub(super) use status::snapshot_and_publish_initial_latencies;
 pub(super) use teardown::{finalize_host_shutdown, reset_bridge_and_drain_gc};

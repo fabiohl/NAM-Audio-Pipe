@@ -153,6 +153,14 @@ pub struct StreamStatusFlags {
     /// playback), so a briefly stale aggregate cannot fail open.
     pub format_contract_ok: AtomicU32,
 
+    /// Monotonic epoch of mute/unmute and stream-active transitions. Capture
+    /// stamps each published bridge block with the epoch read at callback start
+    /// and playback accepts only blocks matching the current epoch.
+    pub bridge_epoch: AtomicU64,
+
+    /// Count of stale-epoch bridge blocks rejected and acknowledged at playback.
+    pub playback_stale_epoch_blocks: AtomicU32,
+
     /// Algorithmic latency in samples of the resampler stage currently applied on the RT audio thread.
     /// Updated with `Ordering::Release` in `install_resampler` upon committing a swap.
     pub applied_resampler_latency: AtomicU32,
@@ -233,6 +241,8 @@ impl StreamStatusFlags {
             capture_active: AtomicU32::new(1),
             playback_active: AtomicU32::new(1),
             format_contract_ok: AtomicU32::new(1),
+            bridge_epoch: AtomicU64::new(0),
+            playback_stale_epoch_blocks: AtomicU32::new(0),
             applied_resampler_latency: AtomicU32::new(0),
             applied_cabsim_latency: AtomicU32::new(0),
             applied_oversample_latency: AtomicU32::new(0),
@@ -406,6 +416,20 @@ impl StreamStatusFlags {
         self.playback_trigger_errors.store(0, Ordering::Relaxed);
     }
 
+    /// Increments the observable stream epoch after a mute/unmute or active
+    /// state transition. Off-RT only (format/state listeners).
+    #[inline]
+    pub(crate) fn advance_bridge_epoch(&self) {
+        self.bridge_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Current stream epoch read by the capture producer at callback start and
+    /// by the playback consumer to select eligible bridge blocks.
+    #[inline(always)]
+    pub fn bridge_epoch(&self) -> u64 {
+        self.bridge_epoch.load(Ordering::Acquire)
+    }
+
     /// Re-arms the format-contract latches for a fresh stream instance.
     ///
     /// The latches live on the process-wide backend status, so a violation
@@ -415,9 +439,12 @@ impl StreamStatusFlags {
     /// when (and if) they negotiate a format.
     #[inline]
     pub fn reset_format_contract(&self) {
-        self.capture_format_ok.store(1, Ordering::Relaxed);
-        self.playback_format_ok.store(1, Ordering::Relaxed);
-        self.format_contract_ok.store(1, Ordering::Relaxed);
+        let capture_previous = self.capture_format_ok.swap(1, Ordering::AcqRel);
+        let playback_previous = self.playback_format_ok.swap(1, Ordering::AcqRel);
+        let aggregate_previous = self.format_contract_ok.swap(1, Ordering::AcqRel);
+        if capture_previous != 1 || playback_previous != 1 || aggregate_previous != 1 {
+            self.advance_bridge_epoch();
+        }
     }
 
     /// Whether audio is unmuted across both streams (capture and playback format contracts

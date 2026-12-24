@@ -7,8 +7,8 @@
 use crate::standalone::pw_host::capture::state::{CaptureState, RtHostChannels};
 use crate::standalone::rt_setup;
 use neural_amp_modeler_rs::common::spsc::{
-    GcItem, GcSink, RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_NEEDS_RESAMPLER_REBUILD,
-    RT_STATUS_RESAMP_SWAP_PENDING, RtStatusFlags, SwapBudget, flush_gc_parking_lot,
+    GcItem, GcSink, RT_STATUS_HOST_CONTRACT_VIOLATION, RT_STATUS_RESAMP_SWAP_PENDING,
+    RtStatusFlags, SwapBudget, flush_gc_parking_lot,
 };
 
 use super::{
@@ -108,7 +108,8 @@ impl PrologueOutcome {
 /// 4. **Rate Synchronization**: reads the target host rate ([`sync_rate`]) using `state.shared_target_rate`.
 /// 5. **Gain Multiplier Recomputation**: recomputes input/output gain multipliers when parameters changed.
 /// 6. **Rollback Guard**: inspects `RT_STATUS_RESAMP_SWAP_PENDING`; if a rebuild failed, performs the
-///    fail-open rollback to previous resampler generation; if a rebuild is in flight, returns [`PrologueOutcome::Skip`].
+///    fail-closed mute (returns [`PrologueOutcome::Skip`]) until the tuple returns to the active resampler or a new request
+///    supersedes the failed one; if a rebuild is in flight, also returns [`PrologueOutcome::Skip`].
 #[inline(always)]
 pub fn rt_quantum_prologue(
     state: &mut CaptureState,
@@ -283,7 +284,7 @@ pub fn rt_quantum_prologue(
         );
     }
 
-    // 6. Fail-open rollback guard.
+    // 6. Fail-closed rollback guard.
     if rt_status.check_flag(RT_STATUS_RESAMP_SWAP_PENDING) {
         let failed_gen = rt_status
             .resampler_failed_generation
@@ -292,22 +293,17 @@ pub fn rt_quantum_prologue(
 
         if failed_gen != 0 {
             if failed_gen == requested_gen {
-                // Fail-open rollback: the rebuild failed for requested_gen,
-                // so the callback resumes with the previous resampler in safe
-                // bypass/mute mode. Record the requested generation as
-                // resolved so the invariant
-                // `applied_rate_generation == requested_rate_generation`
-                // holds on unmute — the old resampler is the accepted
-                // fallback for this request, never a stale replacement.
-                rt_status
-                    .applied_rate_generation
-                    .store(requested_gen, Ordering::Release);
-                rt_status.clear_flag(RT_STATUS_RESAMP_SWAP_PENDING);
-                rt_status.clear_flag(RT_STATUS_NEEDS_RESAMPLER_REBUILD);
-                rt_status
-                    .resampler_failed_generation
-                    .store(0, Ordering::Release);
+                // Fail-closed: the rebuild for requested_gen failed, so the active
+                // resampler does not match the negotiated (host, model) tuple. The
+                // generation is never marked applied and the mute stays armed; it is
+                // released only when the tuple returns to the active resampler
+                // (`sync_rate` Case 1) or a new request supersedes this one.
                 state.rate_sync.record_failure();
+                return PrologueOutcome::Skip {
+                    current_host_rate,
+                    structural_applied: budget.used(),
+                    param_pops,
+                };
             } else if failed_gen < requested_gen {
                 // Stale failure from an obsolete request that was superseded:
                 // clear the stale marker and keep waiting for requested_gen.

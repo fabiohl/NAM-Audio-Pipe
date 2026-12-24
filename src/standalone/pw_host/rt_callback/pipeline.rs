@@ -162,8 +162,9 @@ fn run_closed_eco_gate(
     smoother_cal_out: &mut ParamSmoother,
     dc_blocker: &mut DcBlocker,
     capture_tsc: u64,
+    bridge_epoch: u64,
 ) -> PipelineResult {
-    use neural_amp_modeler_rs::dsp::pipeline::write_bridge_stamped;
+    use neural_amp_modeler_rs::dsp::pipeline::write_bridge_stamped_epoch;
 
     stream_resample.reset();
     bufs.os_in_l[..n].fill(0.0);
@@ -231,13 +232,14 @@ fn run_closed_eco_gate(
             ctx.adaptive,
             current_host_rate,
         );
-        write_bridge_stamped(
+        write_bridge_stamped_epoch(
             bufs.resamp_out_l,
             bufs.resamp_out_r,
             n,
             ctx.bridge_writer.as_ref(),
             tail_out_mono,
             capture_tsc,
+            bridge_epoch,
         );
         return PipelineResult {
             n_pw: n,
@@ -246,7 +248,7 @@ fn run_closed_eco_gate(
     }
     *cab.tail_draining = false;
     if let Some(ref writer) = ctx.bridge_writer {
-        writer.write_silence();
+        writer.write_silence_epoch(bridge_epoch);
     }
     // Intentional gate suppression: report the processed frame count so
     // recording can preserve temporal continuity with zero frames.
@@ -262,6 +264,10 @@ fn run_closed_eco_gate(
 /// the steady-state pipeline body stays compact in the instruction cache.
 #[cold]
 #[inline(never)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cold fault path threads pipeline scratch and epoch without allocating a context struct"
+)]
 fn capture_contract_violation(
     rt_status: &RtStatusFlags,
     bridge_writer: Option<&DspBridgeWriter>,
@@ -270,6 +276,7 @@ fn capture_contract_violation(
     resamp_out_r: &mut [f32],
     n: usize,
     tail_draining: &mut bool,
+    bridge_epoch: u64,
 ) {
     rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
     if gate_mode == NoiseGateMode::ModernMusical {
@@ -282,7 +289,7 @@ fn capture_contract_violation(
     }
     *tail_draining = false;
     if let Some(writer) = bridge_writer {
-        writer.write_silence();
+        writer.write_silence_epoch(bridge_epoch);
     }
 }
 
@@ -312,12 +319,13 @@ pub(crate) fn run_capture_dsp_pipeline(
     dc_blocker: &mut neural_amp_modeler_rs::dsp::dc_blocker::DcBlocker,
     mut cab: PipeCabRuntime<'_>,
     capture_tsc: u64,
+    bridge_epoch: u64,
 ) -> PipelineResult {
     use neural_amp_modeler_rs::dsp::gate::GateState;
     use neural_amp_modeler_rs::dsp::gate_flags::report_gate_flags;
     use neural_amp_modeler_rs::dsp::pipeline::{
         MAX_RESAMP_BUF, apply_input_stage, apply_input_stage_mono, run_inference_streaming,
-        write_bridge_stamped,
+        write_bridge_stamped_epoch,
     };
 
     let n = n_samples
@@ -333,13 +341,14 @@ pub(crate) fn run_capture_dsp_pipeline(
             bufs.resamp_out_r,
             n,
             cab.tail_draining,
+            bridge_epoch,
         );
         return PipelineResult::default();
     }
     if n == 0 {
         *cab.tail_draining = false;
         if let Some(ref writer) = ctx.bridge_writer {
-            writer.write_silence();
+            writer.write_silence_epoch(bridge_epoch);
         }
         return PipelineResult::default();
     }
@@ -421,6 +430,7 @@ pub(crate) fn run_capture_dsp_pipeline(
                 smoother_cal_out,
                 dc_blocker,
                 capture_tsc,
+                bridge_epoch,
             );
         }
     }
@@ -489,13 +499,14 @@ pub(crate) fn run_capture_dsp_pipeline(
     );
 
     // Stage 5: Deliver output to audio bridge.
-    write_bridge_stamped(
+    write_bridge_stamped_epoch(
         bufs.resamp_out_l,
         bufs.resamp_out_r,
         n_pw,
         ctx.bridge_writer.as_ref(),
         out_mono,
         capture_tsc,
+        bridge_epoch,
     );
 
     PipelineResult {

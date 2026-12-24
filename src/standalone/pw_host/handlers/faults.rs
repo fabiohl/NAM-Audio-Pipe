@@ -13,6 +13,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Clears `flag` and re-arms it if `gen_counter` advanced past `generation`
 /// while the build was in flight, so a newer request can never be erased by a
 /// stale build completion.
+///
+/// Ordering: the RT producer publishes a request with `gen_counter.fetch_add(Release)`
+/// followed by `set_flag_release(flag)`. The clear is `Relaxed`, so an `Acquire`
+/// fence after it is what makes the generation re-read observe the bump whenever
+/// the clear overwrote that producer's flag write (release → relaxed RMW → fence →
+/// load). Without the fence, the re-read could return the stale generation and the
+/// newer request would be lost.
 #[inline(always)]
 pub(super) fn rearm_if_superseded(
     rt_status: &RtStatusFlags,
@@ -20,7 +27,23 @@ pub(super) fn rearm_if_superseded(
     gen_counter: &AtomicU64,
     generation: u64,
 ) {
+    rearm_if_superseded_with(rt_status, flag, gen_counter, generation, || {});
+}
+
+/// Same protocol with an injection point strictly between the relaxed clear and
+/// the `Acquire` fence. Production passes a no-op closure (optimized out);
+/// tests use it to force the N → N+1 publication into that exact window.
+#[inline(always)]
+pub(super) fn rearm_if_superseded_with(
+    rt_status: &RtStatusFlags,
+    flag: u64,
+    gen_counter: &AtomicU64,
+    generation: u64,
+    after_clear: impl FnOnce(),
+) {
     rt_status.clear_flag_relaxed(flag);
+    after_clear();
+    std::sync::atomic::fence(Ordering::Acquire);
     if gen_counter.load(Ordering::Acquire) != generation {
         rt_status.set_flag(flag);
     }

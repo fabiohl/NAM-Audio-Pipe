@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
 use anyhow::Result;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::recording::buffer::{AlignedBlock, AudioMetadata, MAX_BLOCK_SIZE};
 use crate::recording::io::WriteAt;
@@ -105,21 +105,21 @@ impl<W: WriteAt> WavWriter for AsyncWavWriter<W> {
 
 /// Production [`WavSink`]: creates real `io_uring`-backed capture files under
 /// the configured output directory.
-pub(crate) struct TokioUringSink<'a> {
+pub(crate) struct TokioUringSink<F: FreeSpace> {
     /// Output directory for capture files.
-    pub(crate) base_dir: &'a Path,
+    pub(crate) base_dir: PathBuf,
     /// Injectable free-space probe used for the low-space pre-warning.
-    pub(crate) space: &'a dyn FreeSpace,
+    pub(crate) space: F,
 }
 
-impl WavSink for TokioUringSink<'_> {
+impl<F: FreeSpace> WavSink for TokioUringSink<F> {
     type Writer = AsyncWavWriter<tokio_uring::fs::File>;
 
     async fn create(&self, part: u32, metadata: AudioMetadata) -> Result<(Self::Writer, PathBuf)> {
-        AsyncWavWriter::create(self.base_dir, part, metadata).await
+        AsyncWavWriter::create(&self.base_dir, part, metadata).await
     }
 
     fn free_bytes(&self, _metadata: &AudioMetadata) -> Option<u64> {
-        self.space.available_bytes(self.base_dir).ok()
+        self.space.available_bytes(&self.base_dir).ok()
     }
 }

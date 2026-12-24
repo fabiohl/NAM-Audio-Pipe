@@ -281,19 +281,19 @@ pub(super) async fn open_new_part<S: WavSink>(
 }
 
 /// Publishes the low-space warning (and, when `with_estimate`, the writable-time
-/// estimate) for the current format on the shared status.
+/// estimate) for the current format on the shared status when the probe
+/// succeeds.
 fn publish_space_status<S: WavSink>(
     sink: &S,
     meta: &AudioMetadata,
     status: &SharedRecordingStatus,
     with_estimate: bool,
 ) {
+    // An unknown probe result (`None`) leaves the current warning untouched.
     if let Some(free) = sink.free_bytes(meta) {
         if with_estimate {
             log::info!("{}", estimate_message(free, meta));
         }
         publish_space_warning(status, low_space_warning(free, meta));
-    } else {
-        publish_space_warning(status, None);
     }
 }

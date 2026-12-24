@@ -33,8 +33,9 @@
 //!      resamplers cascade to GC. If smaller, the payload is discarded to GC as stale.
 //!    - On build failure: the main thread stores `generation` into `resampler_failed_generation`
 //!      with `Ordering::Release`. In step 6 of prologue, the RT callback loads it with `Acquire`.
-//!      If `failed_gen == requested_gen`, the fail-open rollback executes: unmuting to the
-//!      fallback resampler, recording `sync_state.record_failure()`, and preventing retry storms.
+//!      If `failed_gen == requested_gen`, the fail-closed guard keeps the callback muted (the
+//!      resampler does not match the negotiated tuple and the generation is never marked applied),
+//!      records `sync_state.record_failure()` once, and prevents retry storms.
 //!      If `failed_gen < requested_gen`, the stale failure from an obsolete request is discarded.
 //!
 //! 4. **Return to Active Rate:**
@@ -42,6 +43,8 @@
 //!    in flight, `sync_rate` bumps `requested_rate_generation` (invalidating the in-flight build)
 //!    and immediately clears `RT_STATUS_RESAMP_SWAP_PENDING` and `RT_STATUS_NEEDS_RESAMPLER_REBUILD`,
 //!    unmuting audio on the valid active resampler without waiting for an obsolete replacement.
+//!    This also releases a fail-closed mute left by a failed build, since the failure latch of
+//!    the superseded generation is cleared.
 
 use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
@@ -72,8 +75,12 @@ impl RateSyncState {
         }
     }
 
-    /// Records that the pending rebuild request failed.
+    /// Records that the pending rebuild request failed. Idempotent for the same request:
+    /// the fail-closed guard observes the failure on every muted quantum.
     pub fn record_failure(&mut self) {
+        if self.failed_retry_count > 0 && self.failed_rates == self.last_requested_rates {
+            return;
+        }
         self.failed_rates = self.last_requested_rates;
         self.failed_retry_count = self.failed_retry_count.saturating_add(1);
     }
@@ -113,14 +120,11 @@ pub fn sync_rate(
         if is_swap_pending
             && sync_state.last_requested_rates != (0, 0)
             && sync_state.last_requested_rates != active_tuple
-            && rt_status_for_process
-                .resampler_failed_generation
-                .load(Ordering::Relaxed)
-                == 0
         {
             // Return to active rate:
-            // A rebuild was in flight for a different rate (sync_state.last_requested_rates),
-            // but the host/model has now returned to the active resampler's rate.
+            // A rebuild was in flight (or the output is muted after a failed build) for a
+            // different rate (sync_state.last_requested_rates), but the host/model has now
+            // returned to the active resampler's rate.
             // Invalidate the in-flight rebuild so that when its envelope arrives,
             // it will be recognized as stale (generation < current) and discarded to GC.
             let new_gen = rt_status_for_process
@@ -130,6 +134,9 @@ pub fn sync_rate(
             rt_status_for_process
                 .applied_rate_generation
                 .store(new_gen, Ordering::Release);
+            rt_status_for_process
+                .resampler_failed_generation
+                .store(0, Ordering::Release);
             rt_status_for_process
                 .clear_flag(neural_amp_modeler_rs::common::spsc::RT_STATUS_RESAMP_SWAP_PENDING);
             rt_status_for_process
@@ -146,8 +153,12 @@ pub fn sync_rate(
     // Case 2: Desired rate differs from active resampler.
     // Check if this exact desired tuple has already failed and exhausted retries.
     if sync_state.failed_rates == desired_tuple && sync_state.failed_retry_count >= 1 {
-        // Limited failure: do not enter an infinite retry storm.
-        // Maintain fallback audio on the active resampler.
+        // Limited failure: do not enter an infinite retry storm. Fail-closed: the active
+        // resampler does not match the negotiated tuple, so the output stays muted until the
+        // tuple returns to the active rate or a different tuple is requested.
+        sync_state.last_requested_rates = desired_tuple;
+        rt_status_for_process
+            .set_flag(neural_amp_modeler_rs::common::spsc::RT_STATUS_RESAMP_SWAP_PENDING);
         return current_host_rate;
     }
 
