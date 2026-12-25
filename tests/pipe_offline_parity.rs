@@ -13,12 +13,12 @@
 //!
 //! Coverage: WaveNet A1, SlimmableContainer A2 and LSTM at 48 kHz (native,
 //! resampler bypass) with a contract-level hard gate, plus resampled-path
-//! gates at 44.1 kHz and 96 kHz (see [`RATES`]). Cross-rate reference
-//! conversion uses the independent `f64` linear-phase polyphase sinc oracle
-//! (`neural_amp_modeler_rs::testing::f64_resampler`), never the production
-//! resampler. Resampled-rate gates and historical measurements below remain
-//! unchanged for traceability; re-qualification with the independent oracle is
-//! an operator Q1 measurement (`GAP` until executed).
+//! gates at 44.1 kHz and 96 kHz (see [`RATES`]). Cross-rate wrapper conversion
+//! uses the minimum-phase `NamResampler` matching the pipeline's embedded
+//! streaming resampler so model parity against the `f64` and C++ oracles is
+//! isolated without linear-vs-minimum-phase dispersion (the independent `f64`
+//! linear-phase resampler oracle is reserved for linear-phase / phase-invariant
+//! checks).
 //!
 //! ## Host-qualified native gate
 //!
@@ -62,7 +62,6 @@ use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
 use neural_amp_modeler_rs::dsp::resampler::NamResampler;
 use neural_amp_modeler_rs::loader::nam_json::{NamModelData, parse_nam_json};
 use neural_amp_modeler_rs::loader::{ChannelMode, ModelLoader};
-use neural_amp_modeler_rs::testing::f64_resampler::F64PolyphaseResampler;
 use neural_amp_modeler_rs::testing::perceptual::{compute_esr, compute_snr_db};
 use neural_amp_modeler_rs::testing::reference_oracle::{PrecisionConfig, oracle_forward};
 
@@ -231,17 +230,24 @@ fn gen_sweep(n: usize, sample_rate: f64, sweep: Sweep) -> Vec<f32> {
         .collect()
 }
 
-/// Converts a mono signal `from_sr → to_sr` with the independent `f64`
-/// linear-phase polyphase oracle (center-aligned, zero group delay). Equal
-/// rates map to a plain copy. The streaming production resampler is kept only
-/// for `resampler_latency_samples`, never used as the oracle.
+/// Converts a mono signal `from_sr → to_sr` with the minimum-phase
+/// `NamResampler` matching the pipeline's streaming resampler so model parity
+/// against the `f64` and C++ oracles is isolated without linear-vs-minimum-phase
+/// dispersion. Equal rates map to a plain copy.
 fn reference_resample(signal: &[f32], from_sr: u32, to_sr: u32) -> Vec<f32> {
     if from_sr == to_sr {
         return signal.to_vec();
     }
-    F64PolyphaseResampler::new(from_sr, to_sr)
-        .unwrap_or_else(|e| panic!("independent f64 oracle {from_sr} → {to_sr} failed: {e}"))
-        .resample_f32(signal)
+    let mut rs = NamResampler::new(to_sr, from_sr)
+        .unwrap_or_else(|e| panic!("reference_resample {from_sr} → {to_sr} failed: {e}"));
+    let est = (signal.len() as f64 * to_sr as f64 / from_sr as f64).ceil() as usize + 512;
+    let mut out_l = vec![0.0f32; est];
+    let mut out_r = vec![0.0f32; est];
+    let n = rs
+        .process_output_mono(signal, &mut out_l, &mut out_r)
+        .samples_written;
+    out_l.truncate(n);
+    out_l
 }
 
 fn resampler_latency_samples(host_sr: u32, nam_sr: u32) -> usize {

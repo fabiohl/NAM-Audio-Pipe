@@ -69,6 +69,21 @@ pub(super) mod testing {
         slot: OnceLock<Mutex<Option<PersistentFault>>>,
     }
 
+    #[cfg(test)]
+    #[must_use = "armed fault clears when the guard drops"]
+    pub(crate) struct PersistentFaultGuard<'a> {
+        slot: &'a PersistentFaultSlot,
+        flags: usize,
+        generation: u64,
+    }
+
+    #[cfg(test)]
+    impl Drop for PersistentFaultGuard<'_> {
+        fn drop(&mut self) {
+            self.slot.clear_if_matches(self.flags, self.generation);
+        }
+    }
+
     impl PersistentFaultSlot {
         pub(super) const fn new() -> Self {
             Self {
@@ -77,12 +92,36 @@ pub(super) mod testing {
         }
 
         #[cfg(test)]
-        pub(super) fn arm_fail(&self, rt_status: &RtStatusFlags, generation: u64) {
+        pub(super) fn arm_fail(
+            &self,
+            rt_status: &RtStatusFlags,
+            generation: u64,
+        ) -> PersistentFaultGuard<'_> {
+            let flags = flags_id(rt_status);
             *self.slot.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(PersistentFault {
-                flags: flags_id(rt_status),
+                flags,
                 generation,
                 attempts: 0,
             });
+            PersistentFaultGuard {
+                slot: self,
+                flags,
+                generation,
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn clear_if_matches(&self, flags: usize, generation: u64) {
+            let Some(slot) = self.slot.get() else {
+                return;
+            };
+            let mut guard = slot.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|armed| armed.flags == flags && armed.generation == generation)
+            {
+                *guard = None;
+            }
         }
 
         #[cfg(test)]
@@ -141,6 +180,23 @@ pub(super) mod testing {
             });
         }
 
+        /// Clears an unconsumed fault armed for `(rt_status, generation)` so a
+        /// later test reusing the same stack address cannot trigger it.
+        #[cfg(test)]
+        pub(crate) fn clear_if_matches(rt_status: &RtStatusFlags, generation: u64) {
+            let Some(slot) = ARMED.get() else {
+                return;
+            };
+            let flags = flags_id(rt_status);
+            let mut guard = slot.lock().unwrap();
+            if guard
+                .as_ref()
+                .is_some_and(|armed| armed.flags == flags && armed.generation == generation)
+            {
+                *guard = None;
+            }
+        }
+
         /// Arms a one-shot failure for `generation` that pauses the handler at the
         /// injection point.
         #[cfg(test)]
@@ -188,8 +244,11 @@ pub(super) mod testing {
         static SLOT: PersistentFaultSlot = PersistentFaultSlot::new();
 
         #[cfg(test)]
-        pub(crate) fn arm_fail(rt_status: &RtStatusFlags, generation: u64) {
-            SLOT.arm_fail(rt_status, generation);
+        pub(crate) fn arm_fail(
+            rt_status: &RtStatusFlags,
+            generation: u64,
+        ) -> PersistentFaultGuard<'static> {
+            SLOT.arm_fail(rt_status, generation)
         }
 
         #[cfg(test)]
@@ -209,8 +268,11 @@ pub(super) mod testing {
         static SLOT: PersistentFaultSlot = PersistentFaultSlot::new();
 
         #[cfg(test)]
-        pub(crate) fn arm_fail(rt_status: &RtStatusFlags, generation: u64) {
-            SLOT.arm_fail(rt_status, generation);
+        pub(crate) fn arm_fail(
+            rt_status: &RtStatusFlags,
+            generation: u64,
+        ) -> PersistentFaultGuard<'static> {
+            SLOT.arm_fail(rt_status, generation)
         }
 
         #[cfg(test)]

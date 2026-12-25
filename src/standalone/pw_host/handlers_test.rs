@@ -24,6 +24,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(feature = "testing")]
 static RESAMPLER_FAULT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(feature = "testing")]
+struct ResamplerFaultGuard<'a> {
+    flags: &'a RtStatusFlags,
+    generation: u64,
+}
+
+#[cfg(feature = "testing")]
+impl Drop for ResamplerFaultGuard<'_> {
+    fn drop(&mut self) {
+        super::resampler_fault::clear_if_matches(self.flags, self.generation);
+    }
+}
+
 /// Serializes the oversample fault-injection tests (same global-arm constraint
 /// as the resampler hook).
 #[cfg(feature = "testing")]
@@ -1029,6 +1042,10 @@ fn resampler_failure_preserves_newer_generation() {
     // rebuilding it; the fault is armed for generation 1.
     request_rebuild(&flags, 44100, 48000);
     let (reached_rx, release_tx) = super::resampler_fault::arm_fail_and_pause(&flags, 1);
+    let _resampler_guard = ResamplerFaultGuard {
+        flags: &flags,
+        generation: 1,
+    };
 
     // Main-thread side: the handler captures generation 1, fails the build and
     // pauses at the injection point until the test releases it.
@@ -1119,6 +1136,10 @@ fn resampler_failure_without_newer_generation_still_clears() {
     // to fail deterministically.
     request_rebuild(&flags, 44100, 48000);
     super::resampler_fault::arm_fail_once(&flags, 1);
+    let _resampler_guard = ResamplerFaultGuard {
+        flags: &flags,
+        generation: 1,
+    };
 
     handle_resampler_rebuild(&flags, &sys, &mut prod);
 
@@ -1664,7 +1685,7 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
 
     // RT requests gen 1; the engine build for it fails persistently.
     request_os_rebuild(&flags, OversampleFactor::X2);
-    super::os_fault::arm_fail(&flags, 1);
+    let _fault_gen1 = super::os_fault::arm_fail(&flags, 1);
 
     // N control-loop ticks with the same generation: exactly one build attempt.
     for _ in 0..16 {
@@ -1717,7 +1738,7 @@ fn oversample_build_failure_stops_retry_storm_until_newer_generation() {
 
     // A newer request (gen 2) re-enables the rebuild: one more attempt, one
     // more latch.
-    super::os_fault::arm_fail(&flags, 2);
+    let _fault_gen2 = super::os_fault::arm_fail(&flags, 2);
     flags
         .requested_os_factor
         .store(OversampleFactor::X4.to_f32() as u32, Ordering::Relaxed);
@@ -1824,7 +1845,7 @@ fn slimmable_slice_failure_does_not_retry_every_control_loop_tick() {
 
     // RT requests gen 1 (ch 4); slicing it fails persistently.
     request_slimmable_rebuild(&flags, 4);
-    super::slimmable_fault::arm_fail(&flags, 1);
+    let _fault_gen1 = super::slimmable_fault::arm_fail(&flags, 1);
 
     // N control-loop ticks with the same generation: exactly one slice attempt.
     for _ in 0..16 {
@@ -1879,7 +1900,7 @@ fn slimmable_slice_failure_does_not_retry_every_control_loop_tick() {
 
     // A newer request (gen 2) re-enables the rebuild: one more attempt, one
     // more latch.
-    super::slimmable_fault::arm_fail(&flags, 2);
+    let _fault_gen2 = super::slimmable_fault::arm_fail(&flags, 2);
     request_slimmable_rebuild(&flags, 4);
     handle_slimmable_rebuild(
         &flags,

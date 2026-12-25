@@ -96,6 +96,49 @@ impl PlaybackLimiterControl {
     }
 }
 
+/// Holds a retired heap allocation on the RT thread without emitting drop glue
+/// on assignment.
+///
+/// `Option<ManuallyDrop<Box<T>>>` has `needs_drop == false`, so parking a value
+/// in an empty slot cannot compile to a `free` call inside the audio callback
+/// (unlike `Option<Box<T>>`, where rustc/LLVM can retain conditional drop glue
+/// across opaque SPSC ring operations). The inner allocation is freed strictly
+/// off-RT when this slot is dropped during stream teardown.
+struct OffRtBoxSlot<T>(Option<core::mem::ManuallyDrop<Box<T>>>);
+
+impl<T> OffRtBoxSlot<T> {
+    const fn empty() -> Self {
+        Self(None)
+    }
+
+    #[cfg(test)]
+    fn is_none(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn take(&mut self) -> Option<Box<T>> {
+        self.0.take().map(core::mem::ManuallyDrop::into_inner)
+    }
+
+    /// Parks `value` in an empty slot with zero drop glue on the caller path.
+    ///
+    /// Callers must guarantee the slot is empty; if misused while occupied, the
+    /// prior allocation is intentionally leaked off the RT thread rather than
+    /// freed on the audio thread.
+    fn store_assuming_empty(&mut self, value: Box<T>) {
+        debug_assert!(self.0.is_none(), "OffRtBoxSlot overwritten while occupied");
+        self.0 = Some(core::mem::ManuallyDrop::new(value));
+    }
+}
+
+impl<T> Drop for OffRtBoxSlot<T> {
+    fn drop(&mut self) {
+        if let Some(boxed) = self.0.take() {
+            drop(core::mem::ManuallyDrop::into_inner(boxed));
+        }
+    }
+}
+
 /// Installs a limiter prepared off-RT, retiring the previous one without
 /// dropping any heap allocation on the audio thread. Returns `true` when a new
 /// limiter became the active one.
@@ -104,13 +147,13 @@ fn try_install_prepared_limiter(
     current: &mut OutputLimiter,
     install: &mut rtrb::Consumer<Box<OutputLimiter>>,
     retired: &mut rtrb::Producer<Box<OutputLimiter>>,
-    pending_retire: &mut Option<Box<OutputLimiter>>,
+    pending_retire: &mut OffRtBoxSlot<OutputLimiter>,
 ) -> bool {
     if let Some(old) = pending_retire.take() {
         match retired.push(old) {
             Ok(()) => {}
             Err(rtrb::PushError::Full(old)) => {
-                *pending_retire = Some(old);
+                pending_retire.store_assuming_empty(old);
                 return false;
             }
         }
@@ -123,7 +166,7 @@ fn try_install_prepared_limiter(
     };
     core::mem::swap(current, incoming.as_mut());
     if let Err(rtrb::PushError::Full(old)) = retired.push(incoming) {
-        *pending_retire = Some(old);
+        pending_retire.store_assuming_empty(old);
     }
     true
 }
@@ -326,7 +369,7 @@ pub fn setup_playback_stream<'c>(
         output_limit,
     );
     let mut output_limiter = initial_limiter;
-    let mut pending_limiter_retire: Option<Box<OutputLimiter>> = None;
+    let mut pending_limiter_retire = OffRtBoxSlot::<OutputLimiter>::empty();
 
     let rt_status_for_params = rt_status_playback.clone();
     let backend_for_state = backend_status.clone();
@@ -582,7 +625,7 @@ mod tests {
             OutputLimitPolicy::TruePeak,
         );
         let mut current = OutputLimiter::with_policy(initial_rate, OutputLimitPolicy::TruePeak);
-        let mut pending_retire = None;
+        let mut pending_retire = OffRtBoxSlot::empty();
 
         control.sync_for_rate(initial_rate);
         assert!(
@@ -628,5 +671,77 @@ mod tests {
             .pop()
             .expect("48 kHz limiter retired off-RT");
         assert_eq!(retired_48.latency_samples(), expected_48);
+    }
+
+    #[test]
+    fn off_rt_box_slot_drops_inner_on_teardown_and_blocks_swap_when_retired_full() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        {
+            let mut slot = OffRtBoxSlot::empty();
+            assert!(!core::mem::needs_drop::<
+                Option<core::mem::ManuallyDrop<Box<OutputLimiter>>>,
+            >());
+            slot.store_assuming_empty(Box::new(DropFlag(Arc::clone(&dropped))));
+            assert!(!dropped.load(Ordering::Acquire));
+        }
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "OffRtBoxSlot must free its inner box on off-RT teardown"
+        );
+
+        let (mut install_prod, mut install_cons) = rtrb::RingBuffer::<Box<OutputLimiter>>::new(1);
+        let (mut retired_prod, mut retired_cons) = rtrb::RingBuffer::<Box<OutputLimiter>>::new(1);
+        let mut current = OutputLimiter::with_policy(44_100, OutputLimitPolicy::TruePeak);
+        let latency_44 = current.latency_samples();
+        let mut pending_retire = OffRtBoxSlot::empty();
+
+        // Fill retired ring and park one pending limiter: subsequent swaps must fail-closed.
+        retired_prod
+            .push(Box::new(OutputLimiter::with_policy(
+                48_000,
+                OutputLimitPolicy::TruePeak,
+            )))
+            .expect("retired ring accepts first element");
+        pending_retire.store_assuming_empty(Box::new(OutputLimiter::with_policy(
+            96_000,
+            OutputLimitPolicy::TruePeak,
+        )));
+        install_prod
+            .push(Box::new(OutputLimiter::with_policy(
+                48_000,
+                OutputLimitPolicy::TruePeak,
+            )))
+            .expect("install ring accepts candidate");
+
+        assert!(!try_install_prepared_limiter(
+            &mut current,
+            &mut install_cons,
+            &mut retired_prod,
+            &mut pending_retire,
+        ));
+        assert_eq!(current.latency_samples(), latency_44);
+        assert!(!pending_retire.is_none());
+
+        // Drain retired ring: pending limiter flushes first without overwriting current.
+        drop(retired_cons.pop().expect("pop pre-filled element"));
+        assert!(!try_install_prepared_limiter(
+            &mut current,
+            &mut install_cons,
+            &mut retired_prod,
+            &mut pending_retire,
+        ));
+        assert!(pending_retire.is_none());
+        let flushed = retired_cons.pop().expect("pending limiter flushed");
+        assert_eq!(flushed.sample_rate(), 96_000);
     }
 }
