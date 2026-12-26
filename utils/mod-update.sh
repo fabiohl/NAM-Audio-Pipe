@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
-# mod-update.sh — atualiza toolchain, dependências e lockfile. Classe D.
+# mod-update.sh — atualiza toolchain, dependências e lockfile (fail-fast). Classe D.
 # Uso: utils/mod-update.sh [-h|--help]
 # Orçamento: 40
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
@@ -12,15 +12,22 @@ case "${1:-}" in "") ;; -h|--help) help_exit "Uso: utils/mod-update.sh" ;; *) us
 lib_init
 trap 'trap_fail $?' ERR
 
-PHASE_NAME=rustup; phase rustup
-if command -v rustup >/dev/null 2>&1; then rustup update || FAILS+=(rustup)
-else gap "rustup-missing"; fi
+# Stop before subsequent mutating steps if a present tool fails; missing optional tools record GAPs.
+# Fail-fast does not roll back prior edits: inspect git diff manually after a partial failure.
+if command -v rustup >/dev/null 2>&1; then
+    run_step rustup rustup update
+else
+    phase rustup
+    warn "rustup not found. Skipping toolchain update."; gap "rustup-missing"
+fi
 
-PHASE_NAME=cargo-upgrade; phase cargo-upgrade
-if command -v cargo-upgrade >/dev/null 2>&1; then cargo upgrade --verbose || FAILS+=(cargo-upgrade)
-else gap "cargo-upgrade-missing"; fi
+if command -v cargo-upgrade >/dev/null 2>&1; then
+    run_step cargo-upgrade cargo upgrade --verbose
+else
+    phase cargo-upgrade
+    warn "cargo-edit (cargo upgrade) not found. Install with: cargo install cargo-edit"; gap "cargo-upgrade-missing"
+fi
 
-PHASE_NAME=cargo-update; phase cargo-update
-cargo update --verbose || FAILS+=(cargo-update)
+run_step cargo-update cargo update --verbose
 
 finish || exit 1
