@@ -3,7 +3,8 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # verify_no_rt_alloc.sh — varredura estática de alocações proibidas no hot-path RT (PipeWire). Classe D.
 # Uso: utils/verify_no_rt_alloc.sh
-# Orçamento: 50
+# Orçamento: 52
+set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -40,10 +41,11 @@ set +e
 matches=$(awk -f "$AWK_PROG" $SCAN_FILES 2>&1)
 rc=$?
 set -e
-printf '%s\n' "$matches" > "$LOG"
 if [ "$rc" -ne 0 ]; then
+    printf '%s\n' "$matches" > "$LOG"
     echo "RT-hostile allocation pattern found in RT-reachable sources (log=$LOG):" >&2
     printf '%s\n' "$matches" | sed 's/^/    /' >&2
     exit 1
 fi
-echo "RT allocation scan clean: no forbidden allocations in rt_callback/, output_pw/ and recording/pool.rs ($(printf '%s\n' "$SCAN_FILES" | wc -l) files)."
+SUMMARY="RT allocation scan clean: no forbidden allocations in rt_callback/, output_pw/ and recording/pool.rs ($(printf '%s\n' "$SCAN_FILES" | wc -l) files)."
+printf '%s\n' "$SUMMARY" | tee "$LOG"
