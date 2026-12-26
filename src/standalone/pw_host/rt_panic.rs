@@ -88,7 +88,15 @@ fn push_u32(dst: &mut [u8], pos: &mut usize, mut value: u32) {
 /// first panic is the diagnostically useful one; later contained panics are
 /// already suppressed by the RT latch).
 fn defer_payload(location: Option<&std::panic::Location<'_>>, payload: &str) -> bool {
-    if DEFERRED
+    defer_payload_into(&DEFERRED, location, payload)
+}
+
+fn defer_payload_into(
+    slot: &DeferredSlot,
+    location: Option<&std::panic::Location<'_>>,
+    payload: &str,
+) -> bool {
+    if slot
         .state
         .compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Relaxed)
         .is_err()
@@ -97,7 +105,7 @@ fn defer_payload(location: Option<&std::panic::Location<'_>>, payload: &str) -> 
     }
     // SAFETY: the `EMPTY -> WRITING` CAS above gives this call the unique writer
     // role; no consumer can enter `CONSUMING` until `READY` is published.
-    let dst = unsafe { &mut *DEFERRED.buf.get() };
+    let dst = unsafe { &mut *slot.buf.get() };
     let mut pos = 0usize;
     if let Some(loc) = location {
         push_bytes(dst, &mut pos, loc.file().as_bytes());
@@ -108,28 +116,32 @@ fn defer_payload(location: Option<&std::panic::Location<'_>>, payload: &str) -> 
         push_bytes(dst, &mut pos, b": ");
     }
     push_bytes(dst, &mut pos, payload.as_bytes());
-    DEFERRED.len.store(pos, Ordering::Relaxed);
-    DEFERRED.state.store(READY, Ordering::Release);
+    slot.len.store(pos, Ordering::Relaxed);
+    slot.state.store(READY, Ordering::Release);
     true
 }
 
 /// Takes and clears the deferred payload text. Off-RT only.
 pub(crate) fn take_deferred_panic_text() -> Option<String> {
-    if DEFERRED
+    take_deferred_panic_text_from(&DEFERRED)
+}
+
+fn take_deferred_panic_text_from(slot: &DeferredSlot) -> Option<String> {
+    if slot
         .state
         .compare_exchange(READY, CONSUMING, Ordering::AcqRel, Ordering::Acquire)
         .is_err()
     {
         return None;
     }
-    let n = DEFERRED.len.load(Ordering::Acquire).min(DEFERRED_CAP);
+    let n = slot.len.load(Ordering::Acquire).min(DEFERRED_CAP);
     // SAFETY: the `READY -> CONSUMING` CAS gives this call the unique reader
     // role; the producer cannot re-enter `WRITING` until `EMPTY` is published.
-    let bytes = unsafe { &*DEFERRED.buf.get() };
+    let bytes = unsafe { &*slot.buf.get() };
     let text = String::from_utf8_lossy(&bytes[..n]).into_owned();
     // Publish `EMPTY` only after the copy completed, so the producer can never
     // overwrite `buf` while it is being read.
-    DEFERRED.state.store(EMPTY, Ordering::Release);
+    slot.state.store(EMPTY, Ordering::Release);
     Some(text)
 }
 
@@ -413,14 +425,22 @@ mod tests {
 
     #[test]
     fn concurrent_defer_and_take_never_observe_a_torn_payload() {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        reset();
-        const ROUNDS: usize = 1_000;
+        // Use an isolated slot so concurrent tests calling
+        // `flush_deferred_panic()` on the global `DEFERRED` cannot steal a
+        // message and stall the consumer loop.
+        let slot = std::sync::Arc::new(DeferredSlot {
+            buf: UnsafeCell::new([0u8; DEFERRED_CAP]),
+            len: AtomicUsize::new(0),
+            state: AtomicU8::new(EMPTY),
+        });
+        let prod_slot = std::sync::Arc::clone(&slot);
+        let cons_slot = std::sync::Arc::clone(&slot);
+        let rounds: usize = if cfg!(miri) { 100 } else { 1_000 };
         let producer = std::thread::spawn(move || {
             let payload = "A".repeat(DEFERRED_CAP);
             let mut acked = 0usize;
-            while acked < ROUNDS {
-                if defer_payload(None, &payload) {
+            while acked < rounds {
+                if defer_payload_into(&prod_slot, None, &payload) {
                     acked += 1;
                 }
                 std::hint::spin_loop();
@@ -429,8 +449,8 @@ mod tests {
         });
         let consumer = std::thread::spawn(move || {
             let mut got = 0usize;
-            while got < ROUNDS {
-                if let Some(text) = take_deferred_panic_text() {
+            while got < rounds {
+                if let Some(text) = take_deferred_panic_text_from(&cons_slot) {
                     assert_eq!(text.len(), DEFERRED_CAP, "payload must not be torn");
                     assert!(
                         text.bytes().all(|byte| byte == b'A'),
@@ -442,8 +462,8 @@ mod tests {
             }
             got
         });
-        assert_eq!(producer.join().expect("producer"), ROUNDS);
-        assert_eq!(consumer.join().expect("consumer"), ROUNDS);
-        assert!(!deferred_panic_pending());
+        assert_eq!(producer.join().expect("producer"), rounds);
+        assert_eq!(consumer.join().expect("consumer"), rounds);
+        assert_eq!(slot.state.load(Ordering::Acquire), EMPTY);
     }
 }

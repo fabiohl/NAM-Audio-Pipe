@@ -51,7 +51,7 @@ pub(crate) use render::format_calls_for_test;
 #[cfg(test)]
 use std::ffi::{c_char, c_int};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "testing"))]
 pub(crate) use render::render_decoded_pipewire_log;
 #[cfg(all(test, feature = "heap-audit"))]
 use render::stack_msg_to_str;

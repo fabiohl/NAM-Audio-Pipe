@@ -504,7 +504,10 @@ NAM-Audio-Pipe maintains enterprise-grade reliability through an automated testi
 # 2. Quick discipline (all non-ignored targets, development profile):
 ./utils/tests-quick.sh
 
-# 3. Release chain (human operator only): build -> long audit -> certify.
+# 3. Optional dynamic safety audit (floating nightly: Miri, ASan, TSan, cargo-fuzz):
+./utils/dynamic-audit.sh --only miri
+
+# 4. Release chain (human operator only): build -> long audit -> certify.
 # The long suite covers accelerated soak, zero-alloc heap audit, RT deadline/jitter,
 # endurance, live PipeWire, io_uring and offline f64 parity.
 ./utils/build-release.sh --strict --package

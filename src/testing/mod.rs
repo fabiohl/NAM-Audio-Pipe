@@ -4,4 +4,5 @@
 //! Shared test and benchmark utilities enabled under `--features testing`.
 
 pub mod bench;
+pub mod fuzz_hooks;
 pub mod json;

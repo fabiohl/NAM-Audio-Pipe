@@ -876,3 +876,37 @@ fn render_help_is_aligned_and_complete() {
         );
     }
 }
+
+#[test]
+fn try_parse_args_from_returns_help_for_empty_and_help_flag() {
+    let empty = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe"]));
+    assert!(matches!(empty, Ok(CliOutcome::Help)));
+
+    let help = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "--help"]));
+    assert!(matches!(help, Ok(CliOutcome::Help)));
+
+    let short = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "-h"]));
+    assert!(matches!(short, Ok(CliOutcome::Help)));
+}
+
+#[test]
+fn try_parse_args_from_returns_run_and_typed_errors_without_exiting() {
+    let ok = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "--diagnose"]))
+        .expect("valid flag must parse");
+    let CliOutcome::Run(args) = ok else {
+        panic!("expected CliOutcome::Run");
+    };
+    assert!(args.diagnose);
+
+    let err_unknown =
+        try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "--nope"])).unwrap_err();
+    assert!(!err_unknown.0.is_empty());
+
+    let err_gain = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "-i", "999"]))
+        .unwrap_err();
+    assert!(err_gain.0.contains("out of range"));
+
+    let err_buf = try_parse_args_from(lexopt::Parser::from_iter(["nam-audio-pipe", "-b", "100"]))
+        .unwrap_err();
+    assert!(err_buf.0.contains("power of two"));
+}

@@ -160,8 +160,62 @@ pub fn parse_args() -> CliArgs {
     args
 }
 
-/// Helper parsing function that accepts any lexopt::Parser to facilitate testing.
-pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
+/// Result of parsing CLI arguments without terminating the process.
+#[derive(Debug, Clone)]
+pub enum CliOutcome {
+    /// Arguments parsed successfully; proceed with execution.
+    Run(Box<CliArgs>),
+    /// Help screen was requested (either explicitly via `-h`/`--help` or by an empty invocation).
+    Help,
+}
+
+/// Structured error returned by [`try_parse_args_from`] instead of exiting the process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliError(pub String);
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+impl From<String> for CliError {
+    fn from(msg: String) -> Self {
+        Self(msg)
+    }
+}
+
+impl From<&str> for CliError {
+    fn from(msg: &str) -> Self {
+        Self(msg.to_owned())
+    }
+}
+
+impl From<lexopt::Error> for CliError {
+    fn from(err: lexopt::Error) -> Self {
+        Self(err.to_string())
+    }
+}
+
+/// Helper parsing function that accepts any `lexopt::Parser` to facilitate testing.
+///
+/// Delegates to [`try_parse_args_from`] and preserves the CLI exit behavior for
+/// help/empty invocations (exit `0`) and invalid arguments (exit `Usage`).
+pub fn parse_args_from(parser: lexopt::Parser) -> CliArgs {
+    match try_parse_args_from(parser) {
+        Ok(CliOutcome::Run(args)) => *args,
+        Ok(CliOutcome::Help) => crate::standalone::launcher::handle_empty_invocation(),
+        Err(err) => exit_with_error(err),
+    }
+}
+
+/// Fallible CLI argument parser that never terminates the process.
+///
+/// Returns [`CliOutcome::Help`] for `-h`/`--help` or empty invocations, and
+/// [`CliError`] on malformed flags or out-of-domain values.
+pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, CliError> {
     let mut model_path = None;
     let mut cab_path = None;
     let mut cab_bypass = false;
@@ -194,12 +248,11 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
     let mut pause = false;
     let mut has_args = false;
 
-    while let Some(arg) = parser.next().unwrap_or_else(|e| exit_with_error(e)) {
+    while let Some(arg) = parser.next()? {
         has_args = true;
         match arg {
             Short('h') | Long("help") => {
-                print_help();
-                std::process::exit(0);
+                return Ok(CliOutcome::Help);
             }
             Long("diagnose") => {
                 diagnose = true;
@@ -214,15 +267,12 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
                 pause = true;
             }
             Long("record-dir") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
-                let p_str = val.into_string().unwrap_or_else(|_| {
-                    exit_with_error("Invalid recording directory path (UTF-8).")
-                });
+                let val = parser.value()?;
+                let p_str = val
+                    .into_string()
+                    .map_err(|_| CliError::from("Invalid recording directory path (UTF-8)."))?;
                 let home = std::env::var_os("HOME");
-                record_dir = Some(
-                    expand_user_path(&p_str, home.as_deref())
-                        .unwrap_or_else(|e| exit_with_error(e)),
-                );
+                record_dir = Some(expand_user_path(&p_str, home.as_deref())?);
             }
             Long("cab-bypass") => {
                 cab_bypass = true;
@@ -234,254 +284,252 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
                 fail_fast = true;
             }
             Long("reconnect-timeout") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
-                let val_str = val.into_string().unwrap_or_else(|_| {
-                    exit_with_error("Invalid reconnect timeout value (expected seconds).")
-                });
-                let secs = val_str.parse::<u64>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                let val = parser.value()?;
+                let val_str = val.into_string().map_err(|_| {
+                    CliError::from("Invalid reconnect timeout value (expected seconds).")
+                })?;
+                let secs = val_str.parse::<u64>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid reconnect timeout: '{}'. Must be a non-negative integer \
                          number of seconds.",
                         val_str
                     ))
-                });
+                })?;
                 reconnect_timeout = Some(Duration::from_secs(secs));
             }
             Long("gate") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid gate mode value."));
-                gate = parse_gate_mode(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid gate mode value."))?;
+                gate = parse_gate_mode(&val_str)?;
             }
             Long("gate-mode") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --gate-mode value."));
-                gate_mode = parse_gate_selector(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --gate-mode value."))?;
+                gate_mode = parse_gate_selector(&val_str)?;
             }
             Long("color") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid color mode value."));
+                    .map_err(|_| CliError::from("Invalid color mode value."))?;
                 color = match val_str.to_lowercase().as_str() {
                     "auto" => ColorFlag::Auto,
                     "always" => ColorFlag::Always,
                     "never" => ColorFlag::Never,
-                    other => exit_with_error(format!(
-                        "Invalid color mode: '{}'. Expected 'auto', 'always', or 'never'.",
-                        other
-                    )),
+                    other => {
+                        return Err(CliError::from(format!(
+                            "Invalid color mode: '{}'. Expected 'auto', 'always', or 'never'.",
+                            other
+                        )));
+                    }
                 };
                 // Applied immediately: any output produced after this point
                 // (including `--help`) uses the explicit policy.
                 crate::standalone::colors::apply_flag(color);
             }
             Long("cpu") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid CPU index value."));
-                let parsed_cpu = val_str.parse::<usize>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                    .map_err(|_| CliError::from("Invalid CPU index value."))?;
+                let parsed_cpu = val_str.parse::<usize>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid CPU index: '{}'. Must be a non-negative integer.",
                         val_str
                     ))
-                });
+                })?;
                 cpu = Some(parsed_cpu);
             }
             Long("slim") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid slim override value."));
+                    .map_err(|_| CliError::from("Invalid slim override value."))?;
                 slim_override = match val_str.to_lowercase().as_str() {
                     "auto" => SlimOverride::Auto,
                     "full" => SlimOverride::ForceFull,
                     "lite" => SlimOverride::ForceLite,
-                    other => exit_with_error(format!(
-                        "Invalid slim override: '{}'. Expected 'auto', 'full', or 'lite'.",
-                        other
-                    )),
+                    other => {
+                        return Err(CliError::from(format!(
+                            "Invalid slim override: '{}'. Expected 'auto', 'full', or 'lite'.",
+                            other
+                        )));
+                    }
                 };
             }
             Long("oversample") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid oversample value."));
+                    .map_err(|_| CliError::from("Invalid oversample value."))?;
                 oversample = match val_str.to_lowercase().as_str() {
                     "off" | "0" => OversampleFactor::Off,
                     "2x" | "2" => OversampleFactor::X2,
                     "4x" | "4" => OversampleFactor::X4,
-                    other => exit_with_error(format!(
-                        "Invalid oversample factor: '{}'. Expected 'off', '2x', or '4x'.",
-                        other
-                    )),
+                    other => {
+                        return Err(CliError::from(format!(
+                            "Invalid oversample factor: '{}'. Expected 'off', '2x', or '4x'.",
+                            other
+                        )));
+                    }
                 };
             }
             Long("activation") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid activation precision value."));
+                    .map_err(|_| CliError::from("Invalid activation precision value."))?;
                 activation = Some(match val_str.to_lowercase().as_str() {
                     "standard" | "std" => ActivationPrecision::Standard,
                     "fast" => ActivationPrecision::Fast,
-                    other => exit_with_error(format!(
-                        "Invalid activation precision: '{}'. Expected 'standard' or 'fast'.",
-                        other
-                    )),
+                    other => {
+                        return Err(CliError::from(format!(
+                            "Invalid activation precision: '{}'. Expected 'standard' or 'fast'.",
+                            other
+                        )));
+                    }
                 });
             }
             Short('m') | Long("model") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let p_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid model path (UTF-8)."));
+                    .map_err(|_| CliError::from("Invalid model path (UTF-8)."))?;
                 let home = std::env::var_os("HOME");
-                model_path = Some(
-                    expand_user_path(&p_str, home.as_deref())
-                        .unwrap_or_else(|e| exit_with_error(e)),
-                );
+                model_path = Some(expand_user_path(&p_str, home.as_deref())?);
             }
             Short('c') | Long("cab") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let p_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid cab IR path (UTF-8)."));
+                    .map_err(|_| CliError::from("Invalid cab IR path (UTF-8)."))?;
                 let home = std::env::var_os("HOME");
-                cab_path = Some(
-                    expand_user_path(&p_str, home.as_deref())
-                        .unwrap_or_else(|e| exit_with_error(e)),
-                );
+                cab_path = Some(expand_user_path(&p_str, home.as_deref())?);
             }
             Short('i') | Long("input-gain") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid input gain value."));
-                input_gain = val_str.parse::<f32>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                    .map_err(|_| CliError::from("Invalid input gain value."))?;
+                input_gain = val_str.parse::<f32>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid input gain: '{}'. Must be a number.",
                         val_str
                     ))
-                });
+                })?;
 
                 if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&input_gain) {
-                    exit_with_error(format!(
+                    return Err(CliError::from(format!(
                         "Input gain ({:.1} dB) out of range [{:.1}, {:.1}].",
                         input_gain, GAIN_MIN_DB, GAIN_MAX_DB
-                    ));
+                    )));
                 }
             }
             Short('o') | Long("output-gain") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid output gain value."));
-                output_gain = val_str.parse::<f32>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                    .map_err(|_| CliError::from("Invalid output gain value."))?;
+                output_gain = val_str.parse::<f32>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid output gain: '{}'. Must be a number.",
                         val_str
                     ))
-                });
+                })?;
 
                 if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&output_gain) {
-                    exit_with_error(format!(
+                    return Err(CliError::from(format!(
                         "Output gain ({:.1} dB) out of range [{:.1}, {:.1}].",
                         output_gain, GAIN_MIN_DB, GAIN_MAX_DB
-                    ));
+                    )));
                 }
             }
             Short('b') | Long("buffer-size") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid buffer size value."));
-                buffer_size = val_str.parse::<u32>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                    .map_err(|_| CliError::from("Invalid buffer size value."))?;
+                buffer_size = val_str.parse::<u32>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid buffer size: '{}'. Must be an integer.",
                         val_str
                     ))
-                });
-                validate_buffer_size(buffer_size).unwrap_or_else(|e| exit_with_error(e));
+                })?;
+                validate_buffer_size(buffer_size).map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("cabsim-partition") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid cabsim partition value."));
-                let parsed = val_str.parse::<u32>().unwrap_or_else(|_| {
-                    exit_with_error(format!(
+                    .map_err(|_| CliError::from("Invalid cabsim partition value."))?;
+                let parsed = val_str.parse::<u32>().map_err(|_| {
+                    CliError::from(format!(
                         "Invalid cabsim partition: '{}'. Must be an integer.",
                         val_str
                     ))
-                });
+                })?;
                 cabsim_partition =
-                    validate_cabsim_partition(parsed).unwrap_or_else(|e| exit_with_error(e));
+                    validate_cabsim_partition(parsed).map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("ir-level-policy") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --ir-level-policy value."));
-                ir_level_policy =
-                    parse_ir_level_policy(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --ir-level-policy value."))?;
+                ir_level_policy = parse_ir_level_policy(&val_str)?;
             }
             Long("dc-blocker") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --dc-blocker value."));
-                dc_blocker = parse_calibrate_input(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --dc-blocker value."))?;
+                dc_blocker = parse_calibrate_input(&val_str)?;
             }
             Long("calibrate-input") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --calibrate-input value."));
-                calibrate_input =
-                    parse_calibrate_input(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --calibrate-input value."))?;
+                calibrate_input = parse_calibrate_input(&val_str)?;
             }
             Long("input-calibration-level") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
-                let val_str = val.into_string().unwrap_or_else(|_| {
-                    exit_with_error("Invalid --input-calibration-level value.")
-                });
-                input_calibration_level_dbu =
-                    parse_input_calibration_level(&val_str).unwrap_or_else(|e| exit_with_error(e));
-            }
-            Long("output-mode") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --output-mode value."));
-                output_mode = parse_output_mode(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --input-calibration-level value."))?;
+                input_calibration_level_dbu = parse_input_calibration_level(&val_str)?;
+            }
+            Long("output-mode") => {
+                let val = parser.value()?;
+                let val_str = val
+                    .into_string()
+                    .map_err(|_| CliError::from("Invalid --output-mode value."))?;
+                output_mode = parse_output_mode(&val_str)?;
                 output_mode_explicit = true;
             }
             Long("strict-calibration") => {
                 strict_calibration = true;
             }
             Long("output-limit") => {
-                let val = parser.value().unwrap_or_else(|e| exit_with_error(e));
+                let val = parser.value()?;
                 let val_str = val
                     .into_string()
-                    .unwrap_or_else(|_| exit_with_error("Invalid --output-limit value."));
-                output_limit = parse_output_limit(&val_str).unwrap_or_else(|e| exit_with_error(e));
+                    .map_err(|_| CliError::from("Invalid --output-limit value."))?;
+                output_limit = parse_output_limit(&val_str)?;
             }
-            _ => exit_with_error(arg.unexpected()),
+            _ => return Err(CliError::from(arg.unexpected())),
         }
     }
 
     if !has_args {
-        // No arguments: print help and exit immediately (non-interactive CLI).
-        crate::standalone::launcher::handle_empty_invocation();
+        return Ok(CliOutcome::Help);
     }
 
-    CliArgs {
+    Ok(CliOutcome::Run(Box::new(CliArgs {
         model_path,
         cab_path,
         cab_bypass,
@@ -512,7 +560,7 @@ pub fn parse_args_from(mut parser: lexopt::Parser) -> CliArgs {
         gate_mode,
         color,
         pause,
-    }
+    })))
 }
 
 #[cfg(test)]

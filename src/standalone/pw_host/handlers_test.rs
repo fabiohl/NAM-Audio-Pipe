@@ -565,8 +565,8 @@ fn cabsim_retained_payload_is_discarded_when_request_is_superseded() {
         &mut failures,
     );
     assert!(failures.cabsim_retained.is_some());
-    let stale_ptr = match &failures.cabsim_retained {
-        Some(RetainedCab::Ir { payload, .. }) => &raw const **payload,
+    let stale_generation = match &failures.cabsim_retained {
+        Some(RetainedCab::Ir { payload, .. }) => payload.generation,
         _ => panic!("a full channel must retain the built payload"),
     };
 
@@ -590,7 +590,7 @@ fn cabsim_retained_payload_is_discarded_when_request_is_superseded() {
         delivered.generation,
         flags.requested_cabsim_generation.load(Ordering::Acquire)
     );
-    assert!(!std::ptr::eq(&*delivered, stale_ptr));
+    assert_ne!(delivered.generation, stale_generation);
     assert_eq!(delivered.pair.expect("pair").sample_rate, 44100);
 }
 

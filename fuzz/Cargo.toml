@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
+
+[package]
+name = "nam-audio-pipe-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+lexopt = "0.3.2"
+libfuzzer-sys = "0.4"
+nam-audio-pipe = { path = "..", features = ["testing"] }
+
+[patch.crates-io]
+NeuralAmpModeler-rs = { path = "../../NeuralAmpModeler-rs" }
+
+[[bin]]
+name = "fuzz_cli_args"
+path = "fuzz_targets/fuzz_cli_args.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_cab_asset"
+path = "fuzz_targets/fuzz_cab_asset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pw_log_and_metadata"
+path = "fuzz_targets/fuzz_pw_log_and_metadata.rs"
+test = false
+doc = false
+bench = false

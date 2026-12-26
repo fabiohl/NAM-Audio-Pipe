@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # utils/_lib.sh — execução, logs e carrier tipado de NAM-Audio-Pipe (fases, gates, RESULT). Classe D (biblioteca). Sem cor, sem cópia pinada.
 # Uso: chamar lib_init após o parsing de help; concluir com trap_fail + finish.
-# Orçamento: 185          # wc -l + 10: lib_init com marcador RUN: e fecho de help/uso inválido via finish sem carrier (D4); seleção única de ferramentas BOLT (T17)
+# Orçamento: 200          # wc -l + 10: lib_init RUN:, fecho sem carrier (D4), BOLT (T17) e require_nightly (dynamic-audit)
 LOG_DIR=target/logs
 NAM_RUN_ID="${NAM_RUN_ID:-}"
 PROJECT_DIR="$PWD"
@@ -172,4 +172,17 @@ select_bolt_toolchain() {
     return 0
   done < <(bolt_toolchain_candidates | sort -t$'\t' -k1,1nr -k2,2)
   return 1
+}
+
+# require_nightly [rust-src|<cargo-subcmd>...]: fail-closed nightly check (exit 2 on missing).
+require_nightly() {
+  local comp
+  command -v rustup >/dev/null 2>&1 || { echo "ERROR: rustup not found" >&2; return 2; }
+  rustup toolchain list 2>/dev/null | grep '^nightly' >/dev/null || { echo "ERROR: no nightly toolchain installed" >&2; return 2; }
+  for comp in "$@"; do
+    case "$comp" in
+      rust-src) rustup component list --installed --toolchain nightly 2>/dev/null | grep -x 'rust-src' >/dev/null || { echo "ERROR: rust-src component missing on nightly" >&2; return 2; } ;;
+      *) cargo +nightly "$comp" --version >/dev/null 2>&1 || { echo "ERROR: $comp missing on nightly" >&2; return 2; } ;;
+    esac
+  done
 }
