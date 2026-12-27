@@ -199,6 +199,26 @@ fn print_usage() {
     );
 }
 
+fn effective_limit_us(
+    base_us: f64,
+    latency_mult: f64,
+    latency_floor_us: f64,
+    batch_factor: u64,
+) -> f64 {
+    let effective_floor_us = latency_floor_us / (batch_factor.max(1) as f64);
+    (base_us * latency_mult).max(base_us + effective_floor_us)
+}
+
+fn baseline_dirty_reason(prov: &ContractProvenance) -> Option<&'static str> {
+    if prov.git_dirty {
+        Some("baseline_git_dirty")
+    } else if prov.engine_dirty == Some(true) {
+        Some("baseline_engine_dirty")
+    } else {
+        None
+    }
+}
+
 fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
     let contract = match load_and_validate_contract(contract_path) {
         Ok(c) => c,
@@ -208,11 +228,24 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         }
     };
 
+    if let Some(reason) = baseline_dirty_reason(&contract.provenance) {
+        eprintln!("CONTRACT: status=NOT_VERIFIED reason={reason}");
+        return 3;
+    }
+
     let expected_hw = effective_hardware_class(env_probe);
     if contract.provenance.hardware_class != expected_hw {
         eprintln!(
             "CONTRACT: status=NOT_VERIFIED reason=hardware_class_mismatch expected={} actual={}",
             contract.provenance.hardware_class, expected_hw
+        );
+        return 3;
+    }
+
+    if !contract.provenance.cpu_model.is_empty() && env_probe.cpu_model.is_empty() {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=cpu_model_missing expected={} actual=<empty>",
+            contract.provenance.cpu_model
         );
         return 3;
     }
@@ -238,14 +271,34 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         return 3;
     }
 
-    if let Some(expected_backend) = contract.provenance.engine_backend.as_deref()
-        && expected_backend != SIMD_MATH.name
-    {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=engine_backend_mismatch expected={} actual={}",
-            expected_backend, SIMD_MATH.name
-        );
-        return 3;
+    if let Some(expected_backend) = contract.provenance.engine_backend.as_deref() {
+        if expected_backend != SIMD_MATH.name {
+            eprintln!(
+                "CONTRACT: status=NOT_VERIFIED reason=engine_backend_mismatch expected={} actual={}",
+                expected_backend, SIMD_MATH.name
+            );
+            return 3;
+        }
+    } else {
+        eprintln!("CONTRACT: WARN engine_backend=missing_in_baseline");
+    }
+
+    let engine_id = resolve_engine_identity(Path::new("."));
+    let baseline_commit = contract
+        .provenance
+        .engine_commit
+        .as_deref()
+        .unwrap_or("missing");
+    let current_commit = engine_id.resolved_commit.as_deref().unwrap_or("unknown");
+    eprintln!(
+        "CONTRACT: engine_commit={} baseline_engine_commit={} engine_dirty={:?}",
+        current_commit, baseline_commit, engine_id.resolved_dirty
+    );
+    if contract.provenance.engine_commit.is_none() {
+        eprintln!("CONTRACT: WARN engine_commit=missing_in_baseline");
+    }
+    if engine_id.resolved_dirty == Some(true) {
+        eprintln!("CONTRACT: WARN engine_dirty=true (results reflect uncommitted engine changes)");
     }
 
     if env_probe.frequency_governor != "performance" {
@@ -271,8 +324,12 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         "Benchmark", "Base(us)", "Curr(us)", "Limit(us)", "Status"
     );
     for entry in &contract.benchmarks {
-        let limit_us = (entry.median_latency_us * contract.envelopes.latency_mult)
-            .max(entry.median_latency_us + contract.envelopes.latency_floor_us);
+        let limit_us = effective_limit_us(
+            entry.median_latency_us,
+            contract.envelopes.latency_mult,
+            contract.envelopes.latency_floor_us,
+            entry.batch_factor,
+        );
         let Some(&curr_ns) = measured.get(&entry.id) else {
             println!(
                 "{:<48} {:>10.4} {:>10} {:>10.4} {:>8}",
@@ -369,7 +426,7 @@ fn run_save(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
     let contract = PerfContract {
         schema_version: SCHEMA_VERSION,
         schema_notes: format!(
-            "All 13 rt_gate targets batch {MICRO_BATCH} iterations per Criterion sample (batch_factor={MICRO_BATCH}); persisted values are per-iteration median latencies in microseconds. Envelope: curr_us <= max(base_us * {DEFAULT_LATENCY_MULT}, base_us + {DEFAULT_LATENCY_FLOOR_US})."
+            "All 13 rt_gate targets batch {MICRO_BATCH} iterations per Criterion sample (batch_factor={MICRO_BATCH}); persisted values are per-iteration median latencies in microseconds. Envelope: curr_us <= max(base_us * {DEFAULT_LATENCY_MULT}, base_us + {DEFAULT_LATENCY_FLOOR_US} / batch_factor)."
         ),
         generated_at: timestamp(),
         bench_suite: BENCH_SUITE.to_string(),
@@ -642,42 +699,5 @@ fn walk_criterion_new_dirs(dir: &Path, out: &mut BTreeMap<String, f64>) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn effective_hardware_class_maps_avx512_server_without_feature_to_c8i_avx2() {
-        assert_eq!(
-            effective_hardware_class_for(HardwareClass::X86Avx512Server, false),
-            "x86_avx2_c8i"
-        );
-        assert_eq!(
-            effective_hardware_class_for(HardwareClass::X86Avx512Server, true),
-            "x86_avx512_server"
-        );
-        assert_eq!(
-            effective_hardware_class_for(HardwareClass::X86Zen3Laptop, false),
-            "x86_zen3_laptop"
-        );
-    }
-
-    #[test]
-    fn versioned_perf_contracts_validate_cleanly() {
-        let c8i = load_and_validate_contract(Path::new("docs/perf-contract_x86_avx2_c8i.json"))
-            .expect("c8i contract must load");
-        assert_eq!(c8i.provenance.hardware_class, "x86_avx2_c8i");
-        assert_eq!(c8i.provenance.avx512_feature_active, Some(false));
-        assert_eq!(c8i.envelopes.latency_floor_us, 0.05);
-
-        let zen3 = load_and_validate_contract(Path::new("docs/perf-contract_x86_zen3_laptop.json"))
-            .expect("zen3 contract must load");
-        assert_eq!(zen3.provenance.hardware_class, "x86_zen3_laptop");
-        assert!(!zen3.provenance.git_dirty);
-        assert!(
-            zen3.provenance.engine_commit.as_deref().is_some_and(|sha| {
-                sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
-            })
-        );
-        assert_eq!(zen3.provenance.engine_dirty, Some(false));
-    }
-}
+#[path = "pipe_perf_gate_contract_test.rs"]
+mod tests;

@@ -217,15 +217,15 @@ fn rebuild_requested_on_rate_mismatch() {
 
 #[test]
 fn rebuild_suppressed_while_pending_with_active_pair() {
-    // Invariante: enquanto um rebuild está em voo, um par ativo ainda
-    // divergente na taxa NÃO deve re-armar a requisição, independente do
-    // quantum atual. Re-armar a cada callback incrementa
-    // `requested_cabsim_generation`, de modo que o envelope produzido pelo
-    // rebuild em voo chega obsoleto e é descartado pelo swap RT, travando o
-    // par em livelock. (O quantum é irrelevante — só a taxa é comparada.)
+    // Invariant: while a rebuild is in flight, an active pair whose rate still
+    // diverges must NOT re-arm the request regardless of the current quantum.
+    // Re-arming on every callback bumps `requested_cabsim_generation`, causing
+    // the envelope produced by the in-flight rebuild to arrive stale and be
+    // dropped by the RT swap, trapping the pair in a livelock. (The quantum is
+    // irrelevant — only the sample rate is compared.)
     let pair = make_pair(64, 48000);
 
-    // Quantum divergente sozinho nunca rebuilda — com ou sem pendência.
+    // A diverging quantum alone never triggers a rebuild — pending or not.
     assert!(!cabsim_rebuild_needed(
         Some(&pair),
         true,
@@ -244,7 +244,7 @@ fn rebuild_suppressed_while_pending_with_active_pair() {
         None,
         true
     ));
-    // Taxa divergente isolada.
+    // Rate mismatch alone.
     assert!(!cabsim_rebuild_needed(
         Some(&pair),
         true,
@@ -263,7 +263,7 @@ fn rebuild_suppressed_while_pending_with_active_pair() {
         None,
         true
     ));
-    // Ambos divergentes (quantum + taxa).
+    // Both diverging (quantum + rate).
     assert!(!cabsim_rebuild_needed(
         Some(&pair),
         true,
@@ -273,7 +273,7 @@ fn rebuild_suppressed_while_pending_with_active_pair() {
         None,
         true
     ));
-    // Par correspondente com pendência segue no-op.
+    // Matching pair with a pending rebuild remains a no-op.
     assert!(!cabsim_rebuild_needed(
         Some(&pair),
         true,
@@ -284,7 +284,7 @@ fn rebuild_suppressed_while_pending_with_active_pair() {
         true
     ));
 
-    // Sem pendência, só a divergência de taxa requisita.
+    // Without a pending rebuild, only a rate mismatch requests one.
     assert!(!cabsim_rebuild_needed(
         Some(&pair),
         true,
@@ -307,12 +307,12 @@ fn rebuild_suppressed_while_pending_with_active_pair() {
 
 #[test]
 fn rebuild_first_install_gated_by_partition_domain() {
-    // O quantum só condiciona a primeira instalação (um quantum real prova que
-    // a taxa do host foi negociada) — fora do domínio
-    // [BUFFER_SIZE_MIN, MAX_RESAMP_BUF] o par ausente nunca requisita. A
-    // partição em si vem da política `--cabsim-partition`, nunca do quantum.
-    // Um par ativo saudável nunca rebuilda por quantum, mesmo anômalo: o
-    // driver agnóstico de bloco processa qualquer tamanho.
+    // The quantum only gates the initial install (a valid quantum proves the
+    // host rate has been negotiated) — outside [BUFFER_SIZE_MIN, MAX_RESAMP_BUF]
+    // a missing pair never requests installation. The partition size itself comes
+    // from `--cabsim-partition`, never from the quantum. A healthy active pair
+    // never rebuilds because of the quantum, even an anomalous one: the
+    // block-agnostic driver processes any block size.
     assert!(!cabsim_rebuild_needed(
         None,
         true,

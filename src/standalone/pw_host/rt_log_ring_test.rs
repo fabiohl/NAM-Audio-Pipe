@@ -524,7 +524,10 @@ fn playback_role_without_claim_keeps_synchronous_path() {
 
 #[test]
 fn discard_if_marked_without_seat_counts_and_returns_true() {
-    if std::env::var_os("NAM_PW_DISCARD_NO_SEAT_CHILD").is_some() {
+    if std::env::var("NAM_PW_DISCARD_NO_SEAT_CHILD").is_ok_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true")
+    }) {
         discard_without_seat_child_body();
         return;
     }

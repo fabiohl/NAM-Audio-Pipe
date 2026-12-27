@@ -338,7 +338,7 @@ wireplumber.profiles = {
 /// Inside the child process (`NAM_PRIVATE_PW_CHILD` set before `main`), `f()` runs directly so
 /// in-process `libpipewire` clients connect to the private daemon without calling `std::env::set_var`.
 pub fn run_in_private_pw<F: FnOnce()>(test_name: &str, gap_marker: &str, f: F) {
-    if std::env::var_os("NAM_PRIVATE_PW_CHILD").is_some() {
+    if std::env::var_os("NAM_PRIVATE_PW_CHILD").is_some_and(|v| !v.is_empty()) {
         f();
         return;
     }
