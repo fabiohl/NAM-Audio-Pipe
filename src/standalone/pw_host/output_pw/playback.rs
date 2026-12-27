@@ -144,6 +144,19 @@ pub fn playback_dsp_cycle(
             );
             return;
         }
+        Some(_) => {
+            stream_status
+                .playback_last_capture_tsc
+                .store(0, Ordering::Relaxed);
+            rt_status.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
+            deliver_silence_into(
+                buf.datas_mut(),
+                rt_status,
+                stream_status,
+                SilenceReason::Muted,
+            );
+            return;
+        }
         None => None,
     };
 

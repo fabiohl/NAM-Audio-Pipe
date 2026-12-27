@@ -1328,7 +1328,7 @@ fn read_block_for_epoch_value(
     use neural_amp_modeler_rs::dsp::pipeline::BridgeRead;
     match reader.read_block_for_epoch(last_gen, epoch, |l, _| l[0]) {
         Some(BridgeRead::Fresh { value, .. }) => Some(value),
-        Some(BridgeRead::StaleEpoch { .. }) | None => None,
+        _ => None,
     }
 }
 
