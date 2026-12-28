@@ -10,10 +10,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.3.0] - 2026-12-28
 
-### Added [Unreleased]
+### Added [1.3.0]
 
+- **Dynamic audit & fuzzing suite (`utils/dynamic-audit.sh`, `fuzz/`):** replaced `miri-audit.sh` with `utils/dynamic-audit.sh` covering strict-provenance Miri, ASan (`-Zbuild-std`), TSan (7 targets including `tsan-rt-concurrency`), and 3 `cargo-fuzz` targets (`fuzz_cli_args`, `fuzz_cab_asset`, `fuzz_pw_log_and_metadata` via `src/testing/fuzz_hooks.rs`, curated seeds and dictionaries), alongside the 4-leg `dynamic-audit` job in `.github/workflows/long.yml`.
+- **Release engine provenance & trigger/fault hardening:** added `pipe_long_receipt engine-check [--strict]` to `utils/build-release.sh --strict`, explicit dirty-tree refusal reasons in `pipe_perf_gate contract --save`, `ArmedTrigger` RAII loop teardown guard (`PlaybackTriggerSlot`, #3), `PersistentFaultGuard` / `OffRtBoxSlot`, and `PlaybackLimiterControl` rate/effective-limit tracking.
 - **Production-default chain oracle:** `tests/pipe_chain_absolute_latency.rs` adds a 48 kHz native zero-shift case with `GateConfig::default_on` + Musical gate (open window), 5 Hz DC blocker, 20 Hz input/output gain-smoothing ramp, mono WAV cabinet IR latency (128 samples), and distinct DualMono L/R channels against the f64 oracle (measured ESR `3.343e-12` L / `1.070e-10` R, gate `1e-6`). `RtSwapHarness::new_production_defaults` keeps the production stages opt-in for tests while legacy harness constructors stay unchanged.
 - **Concurrent-instance isolation acceptance:** `test_two_concurrent_instances_isolated_teardown` now snapshots input/playback identity, owner PID, volume and mute before/during/after; covers a failing third instance and a frozen (`SIGSTOP`) target window; and `test_pw_owned_node_rejects_ambiguous_and_missing_identity` proves ambiguous node identity is rejected.
 - **Long QA on Linux aarch64:** `long.yml` runs the hosted long suite on `ubuntu-26.04-arm` in parallel with x86-64-v3, using the identical phase list and an independent PipeWire graph per leg.
@@ -22,11 +24,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Stereo WAV cabinet IRs:** left/right channels are resampled and level-policy-calibrated independently.
 - **`--strict-calibration`:** missing requested metadata fails with exit code 3; the default is now a warning plus unity fallback so missing metadata never blocks audio.
 
-### Changed [Unreleased]
+### Changed [1.3.0]
 
+- **Core engine upgrade to `NeuralAmpModeler-rs` v5.0.0 (`crates.io`):** moved root `Cargo.toml` off the local `[patch.crates-io]` override to consume `NeuralAmpModeler-rs` `5.0.0` from `crates.io` (`variables.env` retains `ENGINE_TAG="v5.0.0"` and `ENGINE_COMMIT` for CI sibling checkouts), and removed the obsolete `dual-mono` Cargo feature in favor of runtime `ChannelMode` selection.
+- **Complete Rustdoc & docs-as-code alignment:** added missing `///` documentation across all public library items (`0` `missing_docs` warnings and `0` unresolved doc links) and synchronized `README.md`, `docs/architecture.md`, `docs/testing.md`, and `.github/PULL_REQUEST_TEMPLATE.md`.
 - **Module layout refactor (no API/behavior change):** extracted focused submodules from the recent monolithic modules: `pw_host/rt_log_ring.rs` (`RtLogRecord` in `rt_log_ring/record.rs`), `standalone/setup.rs` (`setup/{cabsim,model}.rs`, including `load_initial_cabsim`/`load_initial_cabinet` and model load/hint resolution), `standalone/cli_domain.rs` (`cli_domain/{gate,help,output,paths,policies,validators}.rs`), `recording/pool.rs` (`pool/{producer,consumer}.rs`), `recording/writer.rs` (`writer/{sink,wav}.rs`), `receipt/ab_opt.rs` (`ab_opt/{decision,metrics,provenance}.rs`), `receipt/release.rs` (`release/{audit,certify,model}.rs`), `pw_host/rt_callback/harness.rs` (`harness/{producer,rt_side}.rs`), `bin/pgo_workload.rs` (`pgo_workload/{cli,models,receipt,runner}.rs`), and `bin/pipe_long_receipt.rs` (`pipe_long_receipt/build_receipt.rs`). Public module-root re-exports and test entry points are unchanged.
 - **Capture and playback hot path split:** `process_dsp_buffer` drops `#[inline(always)]` (`#[inline]`), which halves its emitted instructions (68 → 38 in the unstripped release A/B). `run_capture_dsp_pipeline` keeps `#[inline(always)]`: the relaxed variant grew the capture closure (7288 → 7796 instructions), so the inline attribute stays as measured. The capture contract-violation fallback is an out-of-line `#[cold]` function. Input-gain and calibration smoothing use the engine's block kernels, and the post-cabinet output/calibration gains take a block-constant path when both smoothers are settled (bit-identical to the per-sample product; the ramp stays per-sample). Measured capture path (`capture_dsp_pipeline` + `process_dsp_buffer`): 7288 → 6906 instructions; spills 778 → 804 (not reduced).
-- **CI governance harmonized with NAM-Plug:** shared setup moved into composite actions (`.github/actions/{load-env,engine-checkout,record-provenance}`); the lint and quick matrices keep their historical check names. `lints.sh` gains the `cross_target_check` phase (x86_64 ↔ aarch64, declared GAP when the target sysroot is absent) and the `rt_alloc_scan` phase (`utils/verify_no_rt_alloc.sh` + `utils/rt_alloc_scan.awk`, scanning `rt_callback/`, `output_pw/`, `recording/pool/` + `recording/pool.rs`, `stream_status/` + `stream_status.rs`, and `rt_log_ring/record.rs`). `dynamic-audit.sh` runs Miri with `-Zmiri-strict-provenance`.
+- **CI governance harmonized with NAM-Plug:** shared setup moved into composite actions (`.github/actions/{load-env,engine-checkout,record-provenance}`); the lint and quick matrices keep their historical check names. `lints.sh` gains the `cross_target_check` phase (x86_64 ↔ aarch64, declared GAP when the target sysroot is absent) and the `rt_alloc_scan` phase (`utils/verify_no_rt_alloc.sh` + `utils/rt_alloc_scan.awk`, scanning `rt_callback/`, `output_pw/`, `recording/pool/` + `recording/pool.rs`, `stream_status/` + `stream_status.rs`, and `rt_log_ring/record.rs`).
 - **Build profiling signal:** `utils/build-release.sh` drives the BOLT profile with a 1 kHz sine at −18 dBFS instead of digital silence, so the DSP path is exercised rather than short-circuited.
 - **Polyphase (SRI) oversampling bank adoption documented:** `docs/architecture.md` §6.2.1 describes the off-RT bank construction and SPSC delivery, the lock-free swap and the retired bank handing over to the three-tier GC cascade as `GcItem::SriBankPair` (no `drop()` on the RT thread), the Zero-Touch `Off` path, coupled `(1,2)` support and `(2,1)`/`(2,2)`/`Linear` fallback (D1), the fail-closed behavior on allocation failure (D4) with the measured `memory_bytes()` footprint logged on success, and the latency publication through `SPA_PARAM_ProcessLatency`.
 - **`x4` phase-plane transposition is now a full 4x4 SIMD transpose:** the engine's `deinterleave_x4` / `reinterleave_x4` kernels consume 16 interleaved samples per iteration and write each phase plane with contiguous 128-bit stores instead of the previous broadcast-plus-scalar-store scheme. The transposition is a pure permutation, so the audio output is bit-identical to the scalar reference for every block length. Measured on an isolated core of the reference host: deinterleave −34.0%, reinterleave −20.6%. The `Off` path and the legacy rate-shifting path are untouched.
@@ -37,8 +41,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **True-peak latency is published:** `OutputLimiter::latency_samples()` is added to SPA latency/PDC only for `--output-limit true-peak`.
 - **Help text and README** document the new policies, defaults and exit-code behavior.
 
-### Fixed [Unreleased]
+### Fixed [1.3.0]
 
+- **Playback DSP read-block fix:** `playback_dsp_cycle` adjusts read-block sizing and silence delivery cleanly under bridge read variations.
 - **Fail-closed resampler rebuild:** when a host-rate rebuild fails, the output stays muted until the host rate returns to the active resampler or a different rate is negotiated, instead of running the previous resampler at the wrong rate. A failed rate is not retried automatically, and the diagnostic now states the mute. Covered by `tests/resampler_rate_transitions.rs` at 44.1, 48 and 96 kHz (frame accounting and a DC oracle for the active model).
 - **Playback mute releases stale audio:** a bridge block published before a mute is discarded on the first unmuted quantum, so it can no longer reappear after the output is reopened.
 - **Oversampling rebuild rearm:** a rejected scratch-size request is retired with the lost-wakeup guard, and the guard reads the generation after an Acquire fence, so a newer request published during the clear is not lost.
@@ -174,7 +179,6 @@ Version 1.1.0 integrates the `NeuralAmpModeler-rs` v2.0.0 engine core, implement
   - Scoped low-latency audio permissions (`--filesystem=xdg-run/pipewire-0`, `--socket=pulseaudio`, `--share=ipc`, `--device=all`, `--filesystem=home:ro`, `--filesystem=xdg-music`).
   - XDG desktop integration and complete hicolor icon theme hierarchy (SVG + 64x64 to 512x512 PNGs).
 
-[Unreleased]: https://github.com/fabiohl/NAM-Audio-Pipe/compare/v1.2.0...HEAD
 [1.2.0]: https://github.com/fabiohl/NAM-Audio-Pipe/compare/v1.1.0...v1.2.0
 
 [1.1.0]: https://github.com/fabiohl/NAM-Audio-Pipe/compare/v1.0.0...v1.1.0

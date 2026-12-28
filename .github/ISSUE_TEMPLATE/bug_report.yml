@@ -34,7 +34,7 @@ body:
       label: Linux Environment & Audio Stack
       description: Provide details about your Linux distribution, kernel, PipeWire version, and CPU.
       placeholder: |
-        - NAM-Audio-Pipe version / commit: 1.2.0 (or commit hash)
+        - NAM-Audio-Pipe version / commit: 1.3.0 (or commit hash)
         - Linux Distribution: Ubuntu 26.04 / Arch Linux / Fedora
         - Kernel Version: `uname -r` (e.g. 6.14.0-lowlatency / 6.14-arch1)
         - PipeWire Version: `pipewire --version` (e.g. 1.6.x)
