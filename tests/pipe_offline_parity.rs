@@ -116,13 +116,18 @@ const SWEEP_R: Sweep = Sweep {
 /// Gates derive from the engine quality contract's *safety* envelope
 /// (`max(baseline × 10, 1e-12)`) applied to the production-vs-f64 baseline
 /// (`esr_f64`) recorded in `NeuralAmpModeler-rs/docs/quality-contract_x86_zen3_laptop.json`:
-///   wavenet-a1-standard 1.05e-13, slim-a2-example 1.82e-14, lstm-official 2.71e-12.
+///   wavenet-a1-standard 1.05e-13, slim-a2-example 7.18e-14 (native oracle), lstm-official 2.71e-12.
+/// For `lstm.nam`, the asymmetric `SWEEP_R` (330→1320 Hz, amplitude 0.2) measures
+/// `2.589e-11` (105.87 dB) through the full pipeline vs `1.154e-11` (109.38 dB) on
+/// `SWEEP_L`, so `5.5e-11` retains a ~2.1x safety margin over the observed floor.
 /// aarch64 keeps these values except for the native-rate LSTM case; see
 /// [`AARCH64_LSTM_NATIVE_ESR_GATE`].
+// Measured: A1@48000[f64]=1.109e-13 (129.55 dB), A2@48000[f64]=7.310e-14 (131.36 dB),
+//           LSTM@48000[f64/L]=1.154e-11 (109.38 dB), [f64/R]=2.589e-11 (105.87 dB).
 const FIXTURES: [(&str, &str, f64); 3] = [
     ("A1", "wavenet_a1_standard.nam", 1.05e-12),
     ("A2", "a2_example.nam", 1.0e-12),
-    ("LSTM", "lstm.nam", 2.71e-11),
+    ("LSTM", "lstm.nam", 5.5e-11),
 ];
 
 /// aarch64 override for the native-rate LSTM case.

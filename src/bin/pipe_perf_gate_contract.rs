@@ -19,13 +19,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use nam_audio_pipe::receipt::build::resolve_engine_identity;
+use nam_audio_pipe::receipt::build::{extract_engine_provenance, resolve_engine_identity};
 use neural_amp_modeler_rs::common::diagnostics::format::timestamp;
 use neural_amp_modeler_rs::math::common::SIMD_MATH;
 use neural_amp_modeler_rs::rt_hardening::pin_current_thread;
 use neural_amp_modeler_rs::testing::qa::criterion::parse_criterion_median_ns;
 use neural_amp_modeler_rs::testing::qa::env::{EnvProbe, HardwareClass};
 use neural_amp_modeler_rs::testing::qa::pick_core::resolve_bench_core;
+use neural_amp_modeler_rs::testing::qa::verify::{
+    RustcCompatibility, check_rustc_compatibility, isa_family_incompatible,
+};
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u32 = 1;
@@ -283,7 +286,47 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         eprintln!("CONTRACT: WARN engine_backend=missing_in_baseline");
     }
 
+    let active_isa = detect_active_isa(env_probe);
+    let contract_isa = if contract.provenance.effective_isa.trim().is_empty() {
+        "unknown"
+    } else {
+        contract.provenance.effective_isa.as_str()
+    };
+    if isa_family_incompatible(contract_isa, &active_isa) {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=effective_isa_mismatch expected={} actual={}",
+            contract_isa, active_isa
+        );
+        return 3;
+    }
+
+    if !contract.provenance.cargo_profile.trim().is_empty()
+        && contract.provenance.cargo_profile.trim() != "bench"
+    {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=cargo_profile_mismatch expected={} actual=bench",
+            contract.provenance.cargo_profile
+        );
+        return 3;
+    }
+
+    match check_rustc_compatibility(&contract.provenance.rustc, Some(&env_probe.rustc_version)) {
+        RustcCompatibility::Match => {}
+        RustcCompatibility::Drift { contract, report } => {
+            eprintln!("CONTRACT: WARN rustc_drift expected=\"{contract}\" actual=\"{report}\"");
+        }
+        RustcCompatibility::MissingReport => {
+            eprintln!(
+                "CONTRACT: status=NOT_VERIFIED reason=rustc_missing expected=\"{}\" actual=\"{}\"",
+                contract.provenance.rustc, env_probe.rustc_version
+            );
+            return 3;
+        }
+    }
+
     let engine_id = resolve_engine_identity(Path::new("."));
+    let engine_prov =
+        extract_engine_provenance(Path::new("Cargo.lock")).with_identity(engine_id.clone());
     let baseline_commit = contract
         .provenance
         .engine_commit
@@ -296,9 +339,19 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
     );
     if contract.provenance.engine_commit.is_none() {
         eprintln!("CONTRACT: WARN engine_commit=missing_in_baseline");
+    } else if baseline_commit != current_commit {
+        eprintln!(
+            "CONTRACT: WARN engine_commit_drift expected=\"{baseline_commit}\" actual=\"{current_commit}\""
+        );
     }
     if engine_id.resolved_dirty == Some(true) {
         eprintln!("CONTRACT: WARN engine_dirty=true (results reflect uncommitted engine changes)");
+    }
+    if !engine_prov.is_pinned() {
+        eprintln!(
+            "CONTRACT: WARN engine_unpinned dependency_type={} pinned={:?} resolved={:?}",
+            engine_prov.dependency_type, engine_prov.pinned_commit, engine_prov.resolved_commit
+        );
     }
 
     if env_probe.frequency_governor != "performance" {
@@ -394,6 +447,14 @@ fn run_save(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
             "CONTRACT: REFUSED engine_dirty=true; commit or stash NeuralAmpModeler-rs before --save (no contract written)"
         );
         return 2;
+    }
+    let engine_prov =
+        extract_engine_provenance(Path::new("Cargo.lock")).with_identity(engine_id.clone());
+    if !engine_prov.is_pinned() {
+        eprintln!(
+            "CONTRACT: WARN engine_unpinned dependency_type={} pinned={:?} resolved={:?}",
+            engine_prov.dependency_type, engine_prov.pinned_commit, engine_prov.resolved_commit
+        );
     }
     if env_probe.frequency_governor != "performance" {
         eprintln!(

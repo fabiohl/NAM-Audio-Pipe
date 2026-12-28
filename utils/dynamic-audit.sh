@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # dynamic-audit.sh — Out-of-band Miri, ASan, TSan and Fuzz dynamic audit. Classe D.
 # Uso: utils/dynamic-audit.sh [--only <fase[,…]>] [--fuzz-seconds <n>]
-# Orçamento: 235  # +30: assert_miri_many_seeds + llvm-symbolizer
+# Orçamento: 245  # +40: assert_miri_many_seeds, llvm-symbolizer, ignored rt_metrics concurrency targets
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -eEuo pipefail
 cd "$(dirname "$0")/.."
@@ -138,7 +138,7 @@ phase_asan() {
   require_nightly rust-src || fail_closed $? "asan-preflight" "missing nightly/rust-src"
   local host_triple asan_flags asan_opts
   host_triple="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-  asan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=address -Copt-level=1 -Cdebuginfo=1 -Cforce-frame-pointers=yes"
+  asan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=address -Copt-level=1 -Cdebug-assertions=on -Cdebuginfo=1 -Cforce-frame-pointers=yes"
   asan_opts="detect_leaks=0:detect_stack_use_after_return=1:strict_string_checks=1:halt_on_error=1:abort_on_error=1"
   export CARGO_TARGET_DIR="$PWD/target/dynamic-audit/asan"
   run_asan_target() {
@@ -165,7 +165,7 @@ phase_tsan() {
   require_nightly rust-src || fail_closed $? "tsan-preflight" "missing nightly/rust-src"
   local host_triple tsan_flags tsan_opts
   host_triple="$(rustc +nightly -vV | sed -n 's/^host: //p')"
-  tsan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=thread -Copt-level=1 -Cdebuginfo=1 -Cforce-frame-pointers=yes"
+  tsan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=thread -Copt-level=1 -Cdebug-assertions=on -Cdebuginfo=1 -Cforce-frame-pointers=yes"
   tsan_opts="halt_on_error=1:second_deadlock_stack=1:history_size=7"
   [ -f "$PWD/utils/tsan-suppressions.txt" ] && tsan_opts="${tsan_opts}:suppressions=$PWD/utils/tsan-suppressions.txt"
   export CARGO_TARGET_DIR="$PWD/target/dynamic-audit/tsan"
@@ -183,6 +183,7 @@ phase_tsan() {
   run_tsan_target "tsan-service-resilience" 4   --test service_resilience
   run_tsan_target "tsan-recording-faults"   3   --test recording_fault_injection
   run_tsan_target "tsan-aliasing"           4   --test aliasing_harness
+  run_tsan_target "tsan-rt-concurrency"     2   --test rt_metrics concurrent_ -- --include-ignored --test-threads=1
 }
 
 assert_fuzz_ran() {
@@ -195,6 +196,7 @@ phase_fuzz() {
   PHASE_NAME="fuzz-preflight"
   require_nightly fuzz rust-src || fail_closed $? "fuzz-preflight" "missing nightly/fuzz/rust-src"
   [ -f "fuzz/Cargo.toml" ] || fail_closed 2 "fuzz-preflight" "missing fuzz/Cargo.toml"
+  unset CARGO_TARGET_DIR
   local spec t dict_file seed_dir log pst rc trc
   for spec in fuzz_cli_args:cli_args.dict fuzz_cab_asset:cab_asset.dict fuzz_pw_log_and_metadata:pw_log_meta.dict; do
     t="${spec%%:*}"; dict_file="${spec#*:}"

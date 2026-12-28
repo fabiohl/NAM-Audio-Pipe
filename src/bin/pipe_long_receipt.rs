@@ -40,7 +40,7 @@ use neural_amp_modeler_rs::testing::receipt::{
 #[path = "pipe_long_receipt/build_receipt.rs"]
 mod build_receipt;
 
-use build_receipt::{cmd_build_receipt, cmd_build_status};
+use build_receipt::{cmd_build_receipt, cmd_build_status, cmd_engine_check};
 
 const DEFAULT_OUT: &str = "target/logs/long-audit-receipt.jsonl";
 
@@ -59,6 +59,7 @@ fn main() {
         "bolt-proof" => cmd_ceremony_proof(&args[1..]),
         "build-receipt" => cmd_build_receipt(&args[1..]),
         "build-status" => cmd_build_status(&args[1..]),
+        "engine-check" => cmd_engine_check(&args[1..]),
         "certify" => cmd_certify(&args[1..]),
         "verify-artifact" => cmd_verify_artifact(&args[1..]),
         "verify-release" => cmd_verify_release(&args[1..]),
@@ -95,6 +96,7 @@ fn print_help() {
         "  pipe_long_receipt build-receipt --artifact <path> [--out <file>] [--strict] [options...]"
     );
     println!("  pipe_long_receipt build-status --receipt <file> [--run-id <id>]");
+    println!("  pipe_long_receipt engine-check [--cargo-lock <path>] [--strict]");
     println!(
         "  pipe_long_receipt certify [--artifact <path>] [--build-receipt <path>] [--long-receipt <path>] [--text-receipt <path>] [--out <file>] [--strict]"
     );

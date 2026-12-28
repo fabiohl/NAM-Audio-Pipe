@@ -276,10 +276,13 @@ if ! cargo build --locked --features testing --bin pipe_long_receipt >/dev/null 
     die "cannot build the typed receipt tool (pipe_long_receipt)"
 fi
 RECEIPT_BIN=target/debug/pipe_long_receipt
-# --strict is the operator release path: the A/B ceremony receipt is an input,
-# not something this script can synthesize. Fail during env_verify instead of
-# after the PGO/BOLT work when the proof is absent or invalid.
 if [ "$DO_STRICT" = 1 ]; then
+    if ! "$RECEIPT_BIN" engine-check --strict >> "$ENV_LOG" 2>&1; then
+        echo "ERROR: --strict rejected unpinned or dirty engine provenance (see $ENV_LOG)" >&2
+        fail_phase env_verify 1 "$ENV_LOG"
+        finish || true
+        exit 1
+    fi
     CEREMONY_PREFLIGHT_LOG="$LOG_DIR/build-release-ceremony_preflight.log"
     if [ -f "$CEREMONY_RECEIPT" ]; then
         if ! CEREMONY_PREFLIGHT_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" 2>"$CEREMONY_PREFLIGHT_LOG"); then
@@ -878,7 +881,7 @@ if [ ${#GAPS[@]} -gt 0 ]; then RCPT_ARGS+=(--gaps "$(IFS=,; echo "${GAPS[*]}")")
 if [ "$DO_STRICT" = 1 ]; then RCPT_ARGS+=(--strict); fi
 if ! "$RECEIPT_BIN" build-receipt "${RCPT_ARGS[@]}" 2>&1 | tee "$RECEIPT_LOG"; then
     rc=${PIPESTATUS[0]}
-    rm -f "$BUILD_RECEIPT"
+    rm -f "$BUILD_RECEIPT" "$DIST_BIN" "${TARBALL_PATH:-}" "${FLATPAK_PATH:-}"
     fail_phase build_receipt "$rc" "$RECEIPT_LOG"
     finish
     exit 1
@@ -889,7 +892,7 @@ ok "build receipt: $BUILD_RECEIPT"
 printf '%s\n' "$NAM_RUN_ID" > "$LOG_DIR/build-run-id"
 if [ -f "$BUILD_RECEIPT" ]; then
     if ! status_output=$("$RECEIPT_BIN" build-status --receipt "$BUILD_RECEIPT" --run-id "$NAM_RUN_ID" 2>>"$RECEIPT_LOG"); then
-        rm -f "$BUILD_RECEIPT"
+        rm -f "$BUILD_RECEIPT" "$DIST_BIN" "${TARBALL_PATH:-}" "${FLATPAK_PATH:-}"
         fail_phase build_receipt 1 "$RECEIPT_LOG"
         finish
         exit 1

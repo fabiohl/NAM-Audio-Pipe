@@ -173,7 +173,7 @@ pub(super) fn resolve_workload_models() -> Vec<WorkloadModel> {
             }
             let topology = classify_model_file(&path);
             eprintln!(
-                "pgo_workload: fallback model found: {} (topology={})",
+                "pgo_workload: additional model found: {} (topology={})",
                 path.display(),
                 topology.label()
             );

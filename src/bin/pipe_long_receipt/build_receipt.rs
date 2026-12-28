@@ -232,6 +232,41 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
     exit(0);
 }
 
+pub(super) fn cmd_engine_check(args: &[String]) {
+    let flags = match parse_flags(args) {
+        Ok(f) => f,
+        Err(e) => die_usage("engine-check", &e),
+    };
+    let cargo_lock = flags
+        .get("cargo-lock")
+        .cloned()
+        .unwrap_or_else(|| "Cargo.lock".to_string());
+    let strict = flags.contains_key("strict");
+    let cargo_lock_path = Path::new(&cargo_lock);
+    let project_root = cargo_lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let ep = extract_engine_provenance(cargo_lock_path)
+        .with_identity(resolve_engine_identity(project_root));
+    if ep.is_pinned() {
+        println!(
+            "ENGINE_PINNED: dependency_type={} commit={}",
+            ep.dependency_type,
+            ep.resolved_commit.as_deref().unwrap_or(&ep.version)
+        );
+        exit(0);
+    }
+    eprintln!(
+        "ENGINE_UNPINNED: dependency_type={} pinned={:?} resolved={:?} dirty={:?}",
+        ep.dependency_type, ep.pinned_commit, ep.resolved_commit, ep.resolved_dirty
+    );
+    if strict {
+        exit(1);
+    }
+    exit(0);
+}
+
 pub(super) fn cmd_build_status(args: &[String]) {
     let flags = match parse_flags(args) {
         Ok(f) => f,
