@@ -47,7 +47,7 @@ use std::sync::atomic::Ordering;
 /// the SPA buffer) for the duration of the call. `silence_bytes` must be a
 /// multiple of `sizeof(f32)`, not exceed either channel's `maxsize` nor
 /// `MAX_BRIDGE_BUF × sizeof(f32)`. The kernel validates the regions via
-/// [`handle_spa_pair_fail_closed`] and only dereferences the chunk pointers
+/// `handle_spa_pair_fail_closed` and only dereferences the chunk pointers
 /// after proving them non-null, but the safety contract of the raw pointer
 /// arguments is the caller's.
 #[inline(always)]
@@ -67,10 +67,8 @@ pub unsafe fn deliver_silence_pair_fail_closed(
     stream_status: &StreamStatusFlags,
 ) -> Option<usize> {
     // SAFETY: the caller contract of this `unsafe fn` is forwarded verbatim to
-    // the untracked kernel: both channels were proven writable/aligned/
-    // disjoint and the chunks are valid for the callback duration.
-    // SAFETY: `handle_spa_pair_fail_closed` validated the same raw descriptors
-    // above; the pointers/chunks remain those of the live dequeued SPA buffer.
+    // the untracked kernel, which validates the raw descriptors via
+    // `handle_spa_pair_fail_closed` before writing either buffer or chunk.
     let delivered = unsafe {
         deliver_silence_pair_fail_closed_untracked(
             ptr_l,
@@ -329,10 +327,8 @@ pub(super) fn deliver_silence_into(
     // the kernel itself rejects null/aligned-overlapping descriptors fail-closed
     // before dereferencing any of them.
     // SAFETY: the caller contract of this `unsafe fn` is forwarded verbatim to
-    // the untracked kernel: both channels were proven writable/aligned/
-    // disjoint and the chunks are valid for the callback duration.
-    // SAFETY: `handle_spa_pair_fail_closed` validated the same raw descriptors
-    // above; the pointers/chunks remain those of the live dequeued SPA buffer.
+    // the untracked kernel, which validates the raw descriptors via
+    // `handle_spa_pair_fail_closed` before writing either buffer or chunk.
     let delivered = unsafe {
         deliver_silence_pair_fail_closed_untracked(
             ptr_l,

@@ -9,9 +9,13 @@ use std::time::{Duration, Instant};
 
 /// Read-only view of the engine latency-histogram surface.
 pub trait LatencyHistogramView {
+    /// Returns the upper bucket bound (ns) for percentile `p` in `0.0..=1.0`.
     fn percentile(&self, p: f32) -> u64;
+    /// Returns the mean recorded latency (ns).
     fn mean(&self) -> u64;
+    /// Returns the exact minimum recorded latency (ns).
     fn exact_min(&self) -> u64;
+    /// Returns the exact maximum recorded latency (ns).
     fn exact_max(&self) -> u64;
 }
 
@@ -202,8 +206,11 @@ pub struct TelemetryLatches {
 /// to make the function testable and re-entrant.
 #[derive(Debug, Clone, Default)]
 pub struct PollState {
+    /// Whether the THP/hugepage state has already been synchronized to logs.
     pub hugepage_synced: bool,
+    /// Poll counter used to throttle periodic telemetry summary emission.
     pub telemetry_throttle: u32,
+    /// CPU selection receipt attached to telemetry output for honest reporting.
     pub cpu_receipt: Option<CpuSelectionReceipt>,
     /// Per-signal episode latches.
     pub latches: TelemetryLatches,

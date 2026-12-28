@@ -15,17 +15,16 @@
 //!
 //! # Contracts
 //!
-//! - *Single producer*: in production the only live marked thread is the
-//!   current instance's PW data thread. This exclusivity is structural, not
-//!   enforced by the mark itself: there is a single arming call-site (the
-//!   first `process()` quantum, `capture/setup.rs`), the TLS mark dies with
-//!   its thread, and the bounded-reconnect cycle joins the previous
-//!   instance's data thread (`thread_loop.stop()` in `pw_host::run`) before
-//!   the next one arms — see `rt_log_mark`. The producer seat is `Sync`
-//!   under that documented invariant. Note: arming is unconditional and
-//!   re-asserting (no refusal of a second mark exists in code); concurrent
-//!   writers are prevented by the thread lifecycle above, and test threads
-//!   exercising the seat are serialized by a test-only lock.
+//! - *Single producer per seat*: two exclusive RT roles exist (capture and
+//!   playback, see `rt_log_mark`), each owning its own SPSC ring and drainer.
+//!   The capture seat is armed on the first `process()` quantum
+//!   (`capture/setup.rs`); its TLS mark dies with the data thread and the
+//!   bounded-reconnect cycle joins the previous instance's data thread
+//!   (`thread_loop.stop()` in `pw_host::run`) before the next instance arms.
+//!   The playback seat is claimed atomically by at most one live non-capture
+//!   playback thread via `rt_mark_playback_thread` and released off-RT during
+//!   teardown. Each producer seat is `Sync` under those invariants; tests
+//!   exercising the seats are serialized by a test-only lock.
 //! - *Overflow policy*: with the ring full the event is DISCARDED and the
 //!   count of lost events is kept in `pw_log_dropped()`, surfaced by the
 //!   telemetry poll. The RT thread never blocks and never falls back to the
@@ -69,7 +68,7 @@ use record::{FILE_CAP, MSG_CAP, TOPIC_CAP};
 /// Switching a running ring off at runtime is `restore`, not this variable.
 pub const SYNC_ROLLBACK_ENV: &str = "NAM_PW_LOG_SYNC";
 
-/// Ring capacity in records (~352 B each → ~344 KiB pre-allocated at install).
+/// Ring capacity in records (1024 × 352 B = 352 KiB pre-allocated per seat).
 const RT_RING_CAPACITY: usize = 1024;
 
 /// Marker prefixed by the drainer to a record queued unformatted from the RT
@@ -351,9 +350,9 @@ pub fn install() {
         );
         return;
     }
-    if !RT_RING_INSTALLED
+    if RT_RING_INSTALLED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
+        .is_err()
     {
         // Re-init cycle: ring/drainer already exist (restore only flipped
         // the routing mode off); re-arm and return.
@@ -365,18 +364,15 @@ pub fn install() {
     let drainer = std::thread::Builder::new()
         .name("nam-pw-log-drain".to_owned())
         .spawn(move || drain_loop(consumer));
-    match drainer {
-        Err(error) => {
-            // Fail closed: no consumer → keep today's synchronous behavior.
-            RT_RING_INSTALLED.store(false, Ordering::Release);
-            RING_MODE.store(false, Ordering::Release);
-            log::error!(
-                "[PW log] ring install failed to spawn drainer ({error}) — synchronous path kept"
-            );
-            return;
-        }
-        Ok(handle) => handle,
-    };
+    if let Err(error) = drainer {
+        // Fail closed: no consumer → keep today's synchronous behavior.
+        RT_RING_INSTALLED.store(false, Ordering::Release);
+        RING_MODE.store(false, Ordering::Release);
+        log::error!(
+            "[PW log] ring install failed to spawn drainer ({error}) — synchronous path kept"
+        );
+        return;
+    }
     if RT_PRODUCER
         .set(RtProducer(std::cell::UnsafeCell::new(producer)))
         .is_err()
@@ -434,7 +430,6 @@ fn drain_loop(mut consumer: rtrb::Consumer<RtLogRecord>) {
     }
 }
 
-/// Formats a queued ring record into its target log level and message shape.
 /// Message body the drainer dispatches for a record. Unformatted records are
 /// prefixed off-RT so the dropped variadic arguments are visible.
 fn dispatch_message(record: &RtLogRecord) -> std::borrow::Cow<'_, str> {

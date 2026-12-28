@@ -11,11 +11,17 @@ use std::fmt;
 /// Typed JSON node used by benchmark and PGO workload receipt writers.
 #[derive(Debug, Clone)]
 pub enum JsonValue {
+    /// JSON boolean literal.
     Bool(bool),
+    /// Unsigned integer JSON number.
     Int(u64),
+    /// Floating-point JSON number.
     Num(f64),
+    /// UTF-8 JSON string (escaped during rendering).
     Str(String),
+    /// Ordered JSON array.
     Arr(Vec<JsonValue>),
+    /// Deterministic key-sorted JSON object.
     Obj(BTreeMap<String, JsonValue>),
 }
 

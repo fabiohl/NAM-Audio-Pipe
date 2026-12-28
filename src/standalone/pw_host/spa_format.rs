@@ -147,7 +147,12 @@ pub enum ContractViolation {
     /// The negotiated channel count is not exactly 2 (stereo FL/FR).
     NotStereo(u32),
     /// The negotiated channel layout does not match FL at channel 0 and FR at channel 1.
-    InvalidChannelPositions { ch0: u32, ch1: u32 },
+    InvalidChannelPositions {
+        /// Negotiated SPA channel position identifier at index 0.
+        ch0: u32,
+        /// Negotiated SPA channel position identifier at index 1.
+        ch1: u32,
+    },
 }
 
 impl core::fmt::Display for ContractViolation {

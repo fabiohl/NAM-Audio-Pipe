@@ -23,8 +23,11 @@ pub const MARGIN_EPSILON: f64 = 1e-9;
 /// Per-run latency and frame count metrics extracted from a variant receipt.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunMetrics {
+    /// 99th-percentile cycle count per processed block.
     pub p99: f64,
+    /// Maximum observed cycle count per processed block.
     pub max: f64,
+    /// Total frames processed during the measured run.
     pub samples: u64,
 }
 

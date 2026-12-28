@@ -781,7 +781,7 @@ fn bridge_starvation_emits_analytical_silence_and_recycles_buffers() {
         !rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION),
         "a clean starvation quantum must not raise the host-contract flag"
     );
-    // "sem stalls": the soak is a pure kernel, so this ceiling is generous —
+    // No stalls: the soak is a pure kernel, so this ceiling is generous —
     // it proves the bounded execution (no runaway/leak across 2000 quantums).
     assert!(
         elapsed < Duration::from_secs(5),

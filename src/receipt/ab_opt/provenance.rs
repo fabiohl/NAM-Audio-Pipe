@@ -9,18 +9,31 @@ use serde_json::{Value, json};
 /// Environment, git, toolchain, and CPU provenance captured for an A/B ceremony.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeremonyProvenance {
+    /// Git commit SHA at ceremony execution time.
     pub git_sha: String,
+    /// Whether the working tree had uncommitted changes.
     pub git_dirty: bool,
+    /// SHA-256 digest of `Cargo.lock`.
     pub cargo_lock_sha256: String,
+    /// SHA-256 digest of `rustc -vV` output.
     pub rustc_vv_sha256: String,
+    /// Pinned `ENGINE_COMMIT` value from the environment.
     pub engine_commit: String,
+    /// Unique identifier tying ceremony logs and receipts together.
     pub run_id: String,
+    /// Benchmark binary evaluated by the ceremony (e.g. `ab_opt_bench`).
     pub proof_subject: String,
+    /// UTC ISO-8601 timestamp when provenance was recorded.
     pub ts: String,
+    /// CPU core index selected for pinned benchmark runs.
     pub cpu_bench: String,
+    /// Snapshot of `/sys/devices/system/cpu/isolated` during the run.
     pub isolated: String,
+    /// Active CPU frequency scaling governor during measurement.
     pub governor: String,
+    /// Value of `kernel.perf_event_paranoid` observed before the ceremony.
     pub perf_event_paranoid_before: i32,
+    /// Value of `kernel.perf_event_paranoid` restored after the ceremony.
     pub perf_event_paranoid_after: i32,
 }
 
@@ -67,8 +80,11 @@ impl CeremonyProvenance {
 /// Hardware LBR profile evidence recorded when BOLT optimization was applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CeremonyBoltLbr {
+    /// Number of hardware branch or instrumentation samples collected.
     pub samples: u64,
+    /// SHA-256 digest of the merged BOLT `.fdata` profile.
     pub fdata_sha256: String,
+    /// Profiling mode used to collect BOLT data (e.g. LBR or instrumentation).
     pub mode: String,
 }
 

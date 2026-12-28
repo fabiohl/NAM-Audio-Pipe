@@ -117,9 +117,10 @@ pub(crate) fn parse_gate_selector(value: &str) -> Result<GateMode, String> {
 ///   informative off-RT [`log::info!`] (the logger is initialized before
 ///   parsing in `main`), then validated against `[-96.0, 0.0] dBFS`.
 ///
-/// Returns the exact fatal message [`exit_with_error`] would print for an
-/// invalid value, so the caller owns the exit decision (making the mapping
-/// unit-testable without terminating the test process).
+/// Returns the exact fatal message
+/// [`exit_with_error`](crate::standalone::cli_domain::output::exit_with_error)
+/// would print for an invalid value, so the caller owns the exit decision
+/// (making the mapping unit-testable without terminating the test process).
 pub(crate) fn parse_gate_mode(value: &str) -> Result<GateConfig, String> {
     let trimmed = value.trim();
     let lower = trimmed.to_lowercase();

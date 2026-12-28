@@ -16,7 +16,7 @@
 //! the caller's `SwapBudget`); pairs in the coalescing window collapse to the
 //! latest one (intermediate pairs discarded to GC) and the excess stays queued
 //! / parked in the drain's deferred slot for the next callback. Tuning
-//! preserved: [`STRUCTURAL_POPS_PER_CALLBACK`] pops per callback.
+//! preserved: [`super::STRUCTURAL_POPS_PER_CALLBACK`] pops per callback.
 
 use crate::standalone::pw_host::StreamStatusFlags;
 use neural_amp_modeler_rs::common::spsc::{

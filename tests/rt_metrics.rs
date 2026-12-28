@@ -448,6 +448,12 @@ fn rt_deadline_gate_10k_quantums() {
                  uncalibrated host"
             );
         }
+        if !env.cpu_isolated {
+            eprintln!(
+                "TEST_RESULT[rt_deadline]=GAP:cpu_not_isolated max_ns={max_ns} budget_ns={budget_ns} margin_pct={margin_pct:.1} {env_str}"
+            );
+            return;
+        }
         eprintln!(
             "TEST_RESULT[rt_deadline]=PASS max_ns={max_ns} budget_ns={budget_ns} margin_pct={margin_pct:.1} {env_str}"
         );
@@ -808,6 +814,12 @@ fn rt_deadline_full() {
                  current environment is not calibrated — refusing a silent pass on an \
                  uncalibrated host"
             );
+        }
+        if !env.cpu_isolated {
+            eprintln!(
+                "TEST_RESULT[rt_deadline_full]=GAP:cpu_not_isolated max_ns={max_total_ns} budget_ns={budget_ns} margin_pct={margin_pct:.1} {env_str}"
+            );
+            return;
         }
         eprintln!(
             "TEST_RESULT[rt_deadline_full]=PASS max_ns={max_total_ns} budget_ns={budget_ns} margin_pct={margin_pct:.1} {env_str}"
@@ -1400,6 +1412,8 @@ fn concurrent_state_interleaving_stress_16_threads() {
     let violation = Arc::new(AtomicBool::new(false));
     let violation_msg: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let swaps_requested = Arc::new(AtomicU64::new(0));
+    let rt_callbacks_done = Arc::new(AtomicU64::new(0));
+    const MIN_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
 
     // Watcher: samples coherent status snapshots and asserts the machine
     // invariants under the 16-writer storm. Sleeps between samples so the
@@ -1438,9 +1452,15 @@ fn concurrent_state_interleaving_stress_16_threads() {
     for w in 0..4 {
         let harness = Arc::clone(&harness);
         let stop = Arc::clone(&stop);
+        let rt_callbacks_done = Arc::clone(&rt_callbacks_done);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
+            // Let the RT driver complete its first callback before contending
+            // on the harness mutex (avoids startup starvation under TSan).
+            while rt_callbacks_done.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_micros(WORKER_YIELD_US));
+            }
             let mut iter = 0u64;
             while iter < 600 && !stop.load(Ordering::Acquire) {
                 match (w + iter as usize) % 4 {
@@ -1562,9 +1582,13 @@ fn concurrent_state_interleaving_stress_16_threads() {
         let rt_status = Arc::clone(&rt_status_flags);
         let stop = Arc::clone(&stop);
         let swaps_requested = Arc::clone(&swaps_requested);
+        let rt_callbacks_done = Arc::clone(&rt_callbacks_done);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
+            while rt_callbacks_done.load(Ordering::Acquire) == 0 && !stop.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_micros(WORKER_YIELD_US));
+            }
             let start = Instant::now();
             let mut next_publish = start + Duration::from_millis(6 * w as u64);
             let mut publish_step = 0usize;
@@ -1666,6 +1690,7 @@ fn concurrent_state_interleaving_stress_16_threads() {
     {
         let harness = Arc::clone(&harness);
         let stop = Arc::clone(&stop);
+        let rt_callbacks_done = Arc::clone(&rt_callbacks_done);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
@@ -1685,6 +1710,7 @@ fn concurrent_state_interleaving_stress_16_threads() {
                         h.consume_gc();
                     }
                 }
+                rt_callbacks_done.fetch_add(1, Ordering::Release);
                 iter += 1;
                 if iter.is_multiple_of(64) {
                     std::thread::yield_now();
@@ -1697,6 +1723,15 @@ fn concurrent_state_interleaving_stress_16_threads() {
 
     barrier.wait();
     std::thread::sleep(STRESS_WINDOW);
+    // Ensure slow instrumented runs (e.g. TSan) observe at least one RT
+    // callback and one resampler swap before requesting cooperative stop.
+    let progress_deadline = Instant::now() + MIN_PROGRESS_TIMEOUT;
+    while (rt_callbacks_done.load(Ordering::Acquire) == 0
+        || swaps_requested.load(Ordering::Acquire) == 0)
+        && Instant::now() < progress_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     stop.store(true, Ordering::Release);
     for th in handles {
         th.join().expect("model-check thread panicked");

@@ -172,49 +172,22 @@ pub fn run_pipewire_host_with_cabinet(
     // no stream (and therefore no RT Writer/Reader) exists yet.
     unsafe { &mut *bridge_ptr.as_ptr() }.prime_silence(buffer_size.max(1) as usize);
 
-    let mut rt_state = Box::new(CaptureState::init(&sys, oversample, gate_config));
-    rt_state.dc_blocker.set_enabled(dc_blocker);
-    rt_state.configure_gate_mode(gate_mode);
-    log::info!(
-        "Gate topology: {} (threshold open: {}).",
-        gate_mode.as_str(),
-        match gate_config {
-            crate::standalone::cli::GateConfig::Off => "OFF".to_string(),
-            crate::standalone::cli::GateConfig::Threshold {
-                threshold_open_db, ..
-            } => format!("{threshold_open_db:.1} dB"),
-        }
+    let (mut rt_state, mut cab_nam_producer, nam_cab_source, os_scratch_len) = init_capture_state(
+        &sys,
+        oversample,
+        gate_config,
+        gate_mode,
+        activation,
+        dc_blocker,
+        cabsim_partition,
+        &ir_raw_samples,
+        ir_source_rate,
+        &mut cabinet,
+        resampler_consumer,
+        cabsim_consumer,
+        slimmable_consumer,
+        os_consumer,
     );
-    rt_state.activation = activation;
-    rt_state.ir_raw_samples = ir_raw_samples.clone();
-    rt_state.ir_source_rate = ir_source_rate;
-    let (mut cab_nam_producer, cab_nam_consumer) = match cabinet.cab_nam_channels.take() {
-        Some((p, c)) => (Some(p), Some(c)),
-        None => (None, None),
-    };
-    let nam_cab_source = match cabinet.initial_nam_cab.take() {
-        Some(crate::standalone::cabinet::InitialCabSetup::Nam {
-            raw_bytes,
-            kind,
-            display_name,
-            ..
-        }) => {
-            rt_state.has_nam_cab = true;
-            Some((raw_bytes, kind, display_name))
-        }
-        _ => None,
-    };
-    rt_state.cab_nam_consumer = cab_nam_consumer;
-    rt_state
-        .cab_bypass
-        .store(cabinet.cab_bypass, Ordering::Release);
-    rt_state.cab_bypass_state = crate::standalone::cabinet::CabBypassState::new(cabinet.cab_bypass);
-    rt_state.cabsim_partition_policy = cabsim_partition as usize;
-    rt_state.resampler_drain = Some(super::rt_callback::resampler_swap_drain(resampler_consumer));
-    rt_state.cabsim_drain = Some(super::rt_callback::cabsim_swap_drain(cabsim_consumer));
-    rt_state.slimmable_drain = Some(super::rt_callback::slimmable_swap_drain(slimmable_consumer));
-    rt_state.os_drain = Some(super::rt_callback::os_swap_drain(os_consumer));
-    let os_scratch_len = rt_state.os_in_l.len();
 
     let mut rt_channels = Box::new(RtHostChannels {
         param_consumer: consumer,
@@ -580,4 +553,77 @@ pub fn run_pipewire_host_with_cabinet(
         banner_emitted,
         &banner,
     )
+}
+
+type NamCabSource = (Vec<u8>, crate::standalone::cabinet::CabAssetKind, String);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Bundles initial off-RT CaptureState wiring before handing raw pointers to the host loop"
+)]
+fn init_capture_state(
+    sys: &neural_amp_modeler_rs::common::diagnostics::SystemSnapshot,
+    oversample: neural_amp_modeler_rs::dsp::oversample::OversampleFactor,
+    gate_config: crate::standalone::cli::GateConfig,
+    gate_mode: crate::standalone::cli::GateMode,
+    activation: neural_amp_modeler_rs::math::activations::ActivationPrecision,
+    dc_blocker: bool,
+    cabsim_partition: u32,
+    ir_raw_samples: &Option<Vec<f32>>,
+    ir_source_rate: u32,
+    cabinet: &mut HostCabinetOptions,
+    resampler_consumer: Consumer<Box<ResamplerSwapPayload>>,
+    cabsim_consumer: Consumer<Box<neural_amp_modeler_rs::common::spsc::CabSimSwapPayload>>,
+    slimmable_consumer: Consumer<Box<SlimModelPair>>,
+    os_consumer: Consumer<Box<neural_amp_modeler_rs::dsp::oversample::OsEnginePair>>,
+) -> (
+    Box<CaptureState>,
+    Option<rtrb::Producer<crate::standalone::cabinet::PipeCabNamPayload>>,
+    Option<NamCabSource>,
+    usize,
+) {
+    let mut rt_state = Box::new(CaptureState::init(sys, oversample, gate_config));
+    rt_state.dc_blocker.set_enabled(dc_blocker);
+    rt_state.configure_gate_mode(gate_mode);
+    log::info!(
+        "Gate topology: {} (threshold open: {}).",
+        gate_mode.as_str(),
+        match gate_config {
+            crate::standalone::cli::GateConfig::Off => "OFF".to_string(),
+            crate::standalone::cli::GateConfig::Threshold {
+                threshold_open_db, ..
+            } => format!("{threshold_open_db:.1} dB"),
+        }
+    );
+    rt_state.activation = activation;
+    rt_state.ir_raw_samples = ir_raw_samples.clone();
+    rt_state.ir_source_rate = ir_source_rate;
+    let (cab_nam_producer, cab_nam_consumer) = match cabinet.cab_nam_channels.take() {
+        Some((p, c)) => (Some(p), Some(c)),
+        None => (None, None),
+    };
+    let nam_cab_source = match cabinet.initial_nam_cab.take() {
+        Some(crate::standalone::cabinet::InitialCabSetup::Nam {
+            raw_bytes,
+            kind,
+            display_name,
+            ..
+        }) => {
+            rt_state.has_nam_cab = true;
+            Some((raw_bytes, kind, display_name))
+        }
+        _ => None,
+    };
+    rt_state.cab_nam_consumer = cab_nam_consumer;
+    rt_state
+        .cab_bypass
+        .store(cabinet.cab_bypass, Ordering::Release);
+    rt_state.cab_bypass_state = crate::standalone::cabinet::CabBypassState::new(cabinet.cab_bypass);
+    rt_state.cabsim_partition_policy = cabsim_partition as usize;
+    rt_state.resampler_drain = Some(super::rt_callback::resampler_swap_drain(resampler_consumer));
+    rt_state.cabsim_drain = Some(super::rt_callback::cabsim_swap_drain(cabsim_consumer));
+    rt_state.slimmable_drain = Some(super::rt_callback::slimmable_swap_drain(slimmable_consumer));
+    rt_state.os_drain = Some(super::rt_callback::os_swap_drain(os_consumer));
+    let os_scratch_len = rt_state.os_in_l.len();
+    (rt_state, cab_nam_producer, nam_cab_source, os_scratch_len)
 }

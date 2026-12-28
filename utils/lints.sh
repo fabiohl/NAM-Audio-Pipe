@@ -57,7 +57,7 @@ run_step doc phase_doc
 
 phase_spdx() {
   local files=() missing=() f rc listing
-  listing=$(git ls-files '*.rs' '*.sh' '*.py' 'build.rs' 'Cargo.toml') \
+  listing=$(git ls-files --cached --others --exclude-standard '*.rs' '*.sh' '*.py' 'build.rs' 'Cargo.toml') \
     || { echo "SPDX scan failed: git ls-files failed" >&2; return 1; }
   [ -n "$listing" ] || { echo "SPDX scan failed: git ls-files returned no files" >&2; return 1; }
   mapfile -t files <<< "$listing"
@@ -75,7 +75,7 @@ run_step spdx phase_spdx
 # in test_logger (a direct set_max_level races with parallel tests).
 phase_policies() {
   local bad
-  bad=$(git ls-files '*.rs' | xargs awk '
+  bad=$(git ls-files --cached --others --exclude-standard '*.rs' | xargs awk '
     FNR == 1 { in_attr = 0; attr_start = 0; attr_buf = ""; has_reason = 0 }
     in_attr {
       attr_buf = attr_buf " " $0
@@ -108,12 +108,12 @@ phase_policies() {
     echo "Unauthorized log::set_max_level (use test_logger::with_logger_level):" >&2
     echo "$bad" >&2; return 1
   fi
-  bad=$(git ls-files ':!:utils/lints.sh' | xargs grep -nE '(\.agents/|xerj)' 2>/dev/null || true)
+  bad=$(git ls-files --cached --others --exclude-standard ':!:utils/lints.sh' | xargs grep -nE '(\.agents/|xerj)' 2>/dev/null || true)
   if [ -n "$bad" ]; then
     echo "Forbidden private governance reference (.agents/ or xerj) in public files:" >&2
     echo "$bad" >&2; return 1
   fi
-  bad=$(git ls-files ':!:CHANGELOG.md' ':!:utils/lints.sh' | xargs grep -nE '\bSprint [0-9]+\b' 2>/dev/null || true)
+  bad=$(git ls-files --cached --others --exclude-standard ':!:CHANGELOG.md' ':!:utils/lints.sh' | xargs grep -nE '\bSprint [0-9]+\b' 2>/dev/null || true)
   if [ -n "$bad" ]; then
     echo "Forbidden internal sprint reference (Sprint N) outside CHANGELOG.md:" >&2
     echo "$bad" >&2; return 1

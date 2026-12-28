@@ -16,8 +16,8 @@ esac
 
 AWK_PROG="utils/rt_alloc_scan.awk"
 LOG="target/logs/verify_no_rt_alloc.log"
-RT_DIRS=(src/standalone/pw_host/rt_callback src/standalone/pw_host/output_pw)
-RT_FILES=(src/recording/pool.rs)
+RT_DIRS=(src/standalone/pw_host/rt_callback src/standalone/pw_host/output_pw src/recording/pool src/standalone/pw_host/stream_status)
+RT_FILES=(src/recording/pool.rs src/standalone/pw_host/stream_status.rs src/standalone/pw_host/rt_log_ring/record.rs)
 
 [ -f "$AWK_PROG" ] || { echo "ERROR: missing scanner: $AWK_PROG (fail-closed)" >&2; exit 1; }
 for d in "${RT_DIRS[@]}"; do
@@ -47,5 +47,5 @@ if [ "$rc" -ne 0 ]; then
     printf '%s\n' "$matches" | sed 's/^/    /' >&2
     exit 1
 fi
-SUMMARY="RT allocation scan clean: no forbidden allocations in rt_callback/, output_pw/ and recording/pool.rs ($(printf '%s\n' "$SCAN_FILES" | wc -l) files)."
+SUMMARY="RT allocation scan clean: no forbidden allocations in rt_callback/, output_pw/, recording/pool/, stream_status/ and rt_log_ring/record.rs ($(printf '%s\n' "$SCAN_FILES" | wc -l) files)."
 printf '%s\n' "$SUMMARY" | tee "$LOG"

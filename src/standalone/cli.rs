@@ -267,12 +267,10 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 pause = true;
             }
             Long("record-dir") => {
-                let val = parser.value()?;
-                let p_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid recording directory path (UTF-8)."))?;
-                let home = std::env::var_os("HOME");
-                record_dir = Some(expand_user_path(&p_str, home.as_deref())?);
+                record_dir = Some(parse_path_arg(
+                    &mut parser,
+                    "Invalid recording directory path (UTF-8).",
+                )?);
             }
             Long("cab-bypass") => {
                 cab_bypass = true;
@@ -284,10 +282,10 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 fail_fast = true;
             }
             Long("reconnect-timeout") => {
-                let val = parser.value()?;
-                let val_str = val.into_string().map_err(|_| {
-                    CliError::from("Invalid reconnect timeout value (expected seconds).")
-                })?;
+                let val_str = next_string(
+                    &mut parser,
+                    "Invalid reconnect timeout value (expected seconds).",
+                )?;
                 let secs = val_str.parse::<u64>().map_err(|_| {
                     CliError::from(format!(
                         "Invalid reconnect timeout: '{}'. Must be a non-negative integer \
@@ -298,24 +296,15 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 reconnect_timeout = Some(Duration::from_secs(secs));
             }
             Long("gate") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid gate mode value."))?;
+                let val_str = next_string(&mut parser, "Invalid gate mode value.")?;
                 gate = parse_gate_mode(&val_str)?;
             }
             Long("gate-mode") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --gate-mode value."))?;
+                let val_str = next_string(&mut parser, "Invalid --gate-mode value.")?;
                 gate_mode = parse_gate_selector(&val_str)?;
             }
             Long("color") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid color mode value."))?;
+                let val_str = next_string(&mut parser, "Invalid color mode value.")?;
                 color = match val_str.to_lowercase().as_str() {
                     "auto" => ColorFlag::Auto,
                     "always" => ColorFlag::Always,
@@ -332,10 +321,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 crate::standalone::colors::apply_flag(color);
             }
             Long("cpu") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid CPU index value."))?;
+                let val_str = next_string(&mut parser, "Invalid CPU index value.")?;
                 let parsed_cpu = val_str.parse::<usize>().map_err(|_| {
                     CliError::from(format!(
                         "Invalid CPU index: '{}'. Must be a non-negative integer.",
@@ -345,10 +331,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 cpu = Some(parsed_cpu);
             }
             Long("slim") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid slim override value."))?;
+                let val_str = next_string(&mut parser, "Invalid slim override value.")?;
                 slim_override = match val_str.to_lowercase().as_str() {
                     "auto" => SlimOverride::Auto,
                     "full" => SlimOverride::ForceFull,
@@ -362,10 +345,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 };
             }
             Long("oversample") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid oversample value."))?;
+                let val_str = next_string(&mut parser, "Invalid oversample value.")?;
                 oversample = match val_str.to_lowercase().as_str() {
                     "off" | "0" => OversampleFactor::Off,
                     "2x" | "2" => OversampleFactor::X2,
@@ -379,10 +359,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 };
             }
             Long("activation") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid activation precision value."))?;
+                let val_str = next_string(&mut parser, "Invalid activation precision value.")?;
                 activation = Some(match val_str.to_lowercase().as_str() {
                     "standard" | "std" => ActivationPrecision::Standard,
                     "fast" => ActivationPrecision::Fast,
@@ -395,64 +372,19 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 });
             }
             Short('m') | Long("model") => {
-                let val = parser.value()?;
-                let p_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid model path (UTF-8)."))?;
-                let home = std::env::var_os("HOME");
-                model_path = Some(expand_user_path(&p_str, home.as_deref())?);
+                model_path = Some(parse_path_arg(&mut parser, "Invalid model path (UTF-8).")?);
             }
             Short('c') | Long("cab") => {
-                let val = parser.value()?;
-                let p_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid cab IR path (UTF-8)."))?;
-                let home = std::env::var_os("HOME");
-                cab_path = Some(expand_user_path(&p_str, home.as_deref())?);
+                cab_path = Some(parse_path_arg(&mut parser, "Invalid cab IR path (UTF-8).")?);
             }
             Short('i') | Long("input-gain") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid input gain value."))?;
-                input_gain = val_str.parse::<f32>().map_err(|_| {
-                    CliError::from(format!(
-                        "Invalid input gain: '{}'. Must be a number.",
-                        val_str
-                    ))
-                })?;
-
-                if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&input_gain) {
-                    return Err(CliError::from(format!(
-                        "Input gain ({:.1} dB) out of range [{:.1}, {:.1}].",
-                        input_gain, GAIN_MIN_DB, GAIN_MAX_DB
-                    )));
-                }
+                input_gain = parse_gain_db_arg(&mut parser, "input", "Input")?;
             }
             Short('o') | Long("output-gain") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid output gain value."))?;
-                output_gain = val_str.parse::<f32>().map_err(|_| {
-                    CliError::from(format!(
-                        "Invalid output gain: '{}'. Must be a number.",
-                        val_str
-                    ))
-                })?;
-
-                if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&output_gain) {
-                    return Err(CliError::from(format!(
-                        "Output gain ({:.1} dB) out of range [{:.1}, {:.1}].",
-                        output_gain, GAIN_MIN_DB, GAIN_MAX_DB
-                    )));
-                }
+                output_gain = parse_gain_db_arg(&mut parser, "output", "Output")?;
             }
             Short('b') | Long("buffer-size") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid buffer size value."))?;
+                let val_str = next_string(&mut parser, "Invalid buffer size value.")?;
                 buffer_size = val_str.parse::<u32>().map_err(|_| {
                     CliError::from(format!(
                         "Invalid buffer size: '{}'. Must be an integer.",
@@ -462,10 +394,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 validate_buffer_size(buffer_size).map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("cabsim-partition") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid cabsim partition value."))?;
+                let val_str = next_string(&mut parser, "Invalid cabsim partition value.")?;
                 let parsed = val_str.parse::<u32>().map_err(|_| {
                     CliError::from(format!(
                         "Invalid cabsim partition: '{}'. Must be an integer.",
@@ -476,38 +405,23 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                     validate_cabsim_partition(parsed).map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("ir-level-policy") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --ir-level-policy value."))?;
+                let val_str = next_string(&mut parser, "Invalid --ir-level-policy value.")?;
                 ir_level_policy = parse_ir_level_policy(&val_str)?;
             }
             Long("dc-blocker") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --dc-blocker value."))?;
+                let val_str = next_string(&mut parser, "Invalid --dc-blocker value.")?;
                 dc_blocker = parse_calibrate_input(&val_str)?;
             }
             Long("calibrate-input") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --calibrate-input value."))?;
+                let val_str = next_string(&mut parser, "Invalid --calibrate-input value.")?;
                 calibrate_input = parse_calibrate_input(&val_str)?;
             }
             Long("input-calibration-level") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --input-calibration-level value."))?;
+                let val_str = next_string(&mut parser, "Invalid --input-calibration-level value.")?;
                 input_calibration_level_dbu = parse_input_calibration_level(&val_str)?;
             }
             Long("output-mode") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --output-mode value."))?;
+                let val_str = next_string(&mut parser, "Invalid --output-mode value.")?;
                 output_mode = parse_output_mode(&val_str)?;
                 output_mode_explicit = true;
             }
@@ -515,10 +429,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                 strict_calibration = true;
             }
             Long("output-limit") => {
-                let val = parser.value()?;
-                let val_str = val
-                    .into_string()
-                    .map_err(|_| CliError::from("Invalid --output-limit value."))?;
+                let val_str = next_string(&mut parser, "Invalid --output-limit value.")?;
                 output_limit = parse_output_limit(&val_str)?;
             }
             _ => return Err(CliError::from(arg.unexpected())),
@@ -561,6 +472,41 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
         color,
         pause,
     })))
+}
+
+fn next_string(parser: &mut lexopt::Parser, err_msg: &'static str) -> Result<String, CliError> {
+    parser
+        .value()?
+        .into_string()
+        .map_err(|_| CliError::from(err_msg))
+}
+
+fn parse_path_arg(parser: &mut lexopt::Parser, err_msg: &'static str) -> Result<PathBuf, CliError> {
+    let p_str = next_string(parser, err_msg)?;
+    let home = std::env::var_os("HOME");
+    expand_user_path(&p_str, home.as_deref()).map_err(CliError::from)
+}
+
+fn parse_gain_db_arg(
+    parser: &mut lexopt::Parser,
+    err_label: &'static str,
+    range_label: &'static str,
+) -> Result<f32, CliError> {
+    let val_str = parser
+        .value()?
+        .into_string()
+        .map_err(|_| CliError::from(format!("Invalid {err_label} gain value.")))?;
+    let gain = val_str.parse::<f32>().map_err(|_| {
+        CliError::from(format!(
+            "Invalid {err_label} gain: '{val_str}'. Must be a number."
+        ))
+    })?;
+    if !(GAIN_MIN_DB..=GAIN_MAX_DB).contains(&gain) {
+        return Err(CliError::from(format!(
+            "{range_label} gain ({gain:.1} dB) out of range [{GAIN_MIN_DB:.1}, {GAIN_MAX_DB:.1}]."
+        )));
+    }
+    Ok(gain)
 }
 
 #[cfg(test)]

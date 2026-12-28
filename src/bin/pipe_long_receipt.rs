@@ -165,6 +165,124 @@ fn split_list(value: Option<&String>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn resolve_append_from_log(
+    flags: &std::collections::HashMap<String, String>,
+    log: &str,
+    gaps: &mut Vec<String>,
+) -> AppendResolution {
+    let rc: i32 = match flags.get("rc") {
+        Some(v) => match v.parse() {
+            Ok(n) => n,
+            Err(_) => die_usage("append", "--rc must be an integer"),
+        },
+        None => 0,
+    };
+    let requirements: Vec<Requirement> = split_list(flags.get("require"))
+        .iter()
+        .map(|spec| Requirement::parse(spec).unwrap_or_else(|e| die_usage("append", &e)))
+        .collect();
+    let targets = split_list(flags.get("require-target"));
+    let verdict = match phase_log::derive(Path::new(log), rc, &requirements, &targets) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("append: {e}");
+            exit(1);
+        }
+    };
+    for gap in verdict.gaps {
+        if !gaps.contains(&gap) {
+            gaps.push(gap);
+        }
+    }
+    let status = match verdict.verdict {
+        Verdict::Passed => LongPhaseStatus::Passed,
+        Verdict::Skipped => LongPhaseStatus::Skipped,
+        Verdict::Failed => LongPhaseStatus::Failed,
+    };
+    (
+        status,
+        verdict.tests_executed,
+        Some(verdict.cargo_tests),
+        Some(verdict.matrix_cells),
+        verdict.fail_reason,
+        verdict.oracle_sha256,
+        verdict.fixture_sha256,
+    )
+}
+
+fn parse_optional_u64(
+    flags: &std::collections::HashMap<String, String>,
+    name: &str,
+) -> Option<u64> {
+    flags.get(name).map(|v| {
+        v.parse::<u64>().unwrap_or_else(|_| {
+            die_usage(
+                "append",
+                &format!("--{name} must be a non-negative integer"),
+            )
+        })
+    })
+}
+
+fn resolve_append_from_status(
+    flags: &std::collections::HashMap<String, String>,
+    gaps: &mut Vec<String>,
+) -> AppendResolution {
+    let status = match required(flags, "status")
+        .and_then(|s| LongPhaseStatus::from_str(s).map_err(|e| e.to_string()))
+    {
+        Ok(s) => s,
+        Err(e) => die_usage("append", &e),
+    };
+    let log_path = flags.get("log").map(PathBuf::from);
+    let tests_executed = parse_optional_u64(flags, "tests-executed").unwrap_or_else(|| {
+        log_path
+            .as_deref()
+            .map(count_tests_executed_from_log)
+            .unwrap_or(0)
+    });
+    let cargo_tests = parse_optional_u64(flags, "cargo-tests").or_else(|| {
+        log_path.as_deref().and_then(|path| {
+            let text = fs::read_to_string(path).ok()?;
+            text.lines()
+                .any(|line| line.trim_start().starts_with("test result:"))
+                .then(|| count_tests_executed_from_log(path))
+        })
+    });
+    let matrix_cells = parse_optional_u64(flags, "matrix-cells");
+    if gaps.is_empty()
+        && let Some(id) = status.gap_id()
+    {
+        gaps.push(id.to_string());
+    }
+    if let Some(path) = log_path.as_deref() {
+        for marker in detect_gap_markers(path) {
+            if !gaps.contains(&marker) {
+                gaps.push(marker);
+            }
+        }
+    }
+    (
+        status,
+        tests_executed,
+        cargo_tests,
+        matrix_cells,
+        flags.get("fail-reason").cloned(),
+        None,
+        None,
+    )
+}
+
+type AppendResolution = (
+    LongPhaseStatus,
+    u64,
+    Option<u64>,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 fn cmd_append(args: &[String]) {
     let flags = match parse_flags(args) {
         Ok(f) => f,
@@ -209,107 +327,8 @@ fn cmd_append(args: &[String]) {
         log_oracle_sha,
         log_fixture_sha,
     ) = match flags.get("from-log") {
-        Some(log) => {
-            let rc: i32 = match flags.get("rc") {
-                Some(v) => match v.parse() {
-                    Ok(n) => n,
-                    Err(_) => die_usage("append", "--rc must be an integer"),
-                },
-                None => 0,
-            };
-            let requirements: Vec<Requirement> = split_list(flags.get("require"))
-                .iter()
-                .map(|spec| Requirement::parse(spec).unwrap_or_else(|e| die_usage("append", &e)))
-                .collect();
-            let targets = split_list(flags.get("require-target"));
-            let verdict = match phase_log::derive(Path::new(log), rc, &requirements, &targets) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("append: {e}");
-                    exit(1);
-                }
-            };
-            for gap in verdict.gaps {
-                if !gaps.contains(&gap) {
-                    gaps.push(gap);
-                }
-            }
-            let status = match verdict.verdict {
-                Verdict::Passed => LongPhaseStatus::Passed,
-                Verdict::Skipped => LongPhaseStatus::Skipped,
-                Verdict::Failed => LongPhaseStatus::Failed,
-            };
-            (
-                status,
-                verdict.tests_executed,
-                Some(verdict.cargo_tests),
-                Some(verdict.matrix_cells),
-                verdict.fail_reason,
-                verdict.oracle_sha256,
-                verdict.fixture_sha256,
-            )
-        }
-        None => {
-            let status = match required(&flags, "status")
-                .and_then(|s| LongPhaseStatus::from_str(s).map_err(|e| e.to_string()))
-            {
-                Ok(s) => s,
-                Err(e) => die_usage("append", &e),
-            };
-            let log_path = flags.get("log").map(PathBuf::from);
-            let tests_executed = match flags.get("tests-executed") {
-                Some(v) => match v.parse::<u64>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        die_usage("append", "--tests-executed must be a non-negative integer")
-                    }
-                },
-                None => log_path
-                    .as_deref()
-                    .map(count_tests_executed_from_log)
-                    .unwrap_or(0),
-            };
-            let cargo_tests = match flags.get("cargo-tests") {
-                Some(v) => match v.parse::<u64>() {
-                    Ok(n) => Some(n),
-                    Err(_) => die_usage("append", "--cargo-tests must be a non-negative integer"),
-                },
-                None => log_path.as_deref().and_then(|path| {
-                    let text = fs::read_to_string(path).ok()?;
-                    text.lines()
-                        .any(|line| line.trim_start().starts_with("test result:"))
-                        .then(|| count_tests_executed_from_log(path))
-                }),
-            };
-            let matrix_cells = match flags.get("matrix-cells") {
-                Some(v) => match v.parse::<u64>() {
-                    Ok(n) => Some(n),
-                    Err(_) => die_usage("append", "--matrix-cells must be a non-negative integer"),
-                },
-                None => None,
-            };
-            if gaps.is_empty()
-                && let Some(id) = status.gap_id()
-            {
-                gaps.push(id.to_string());
-            }
-            if let Some(path) = log_path.as_deref() {
-                for marker in detect_gap_markers(path) {
-                    if !gaps.contains(&marker) {
-                        gaps.push(marker);
-                    }
-                }
-            }
-            (
-                status,
-                tests_executed,
-                cargo_tests,
-                matrix_cells,
-                flags.get("fail-reason").cloned(),
-                None,
-                None,
-            )
-        }
+        Some(log) => resolve_append_from_log(&flags, log, &mut gaps),
+        None => resolve_append_from_status(&flags, &mut gaps),
     };
 
     let run_id = flags
@@ -388,29 +407,7 @@ fn cmd_summary(args: &[String]) {
         exit(1);
     }
     audit.push_summary();
-    // Propagate the artifact declared by every phase into the derived overall
-    // line so release certification can bind the whole campaign to one SHA.
-    let mut declared: Option<String> = None;
-    let mut complete = true;
-    for phase in &audit.phases {
-        if phase.phase_id == "overall" {
-            continue;
-        }
-        match (&declared, &phase.artifact_sha256) {
-            (None, Some(sha)) => declared = Some(sha.clone()),
-            (Some(expected), Some(sha)) if expected != sha => exit(1),
-            (Some(_), None) => {
-                complete = false;
-            }
-            _ => {}
-        }
-    }
-    if complete
-        && let Some(sha) = declared
-        && let Some(overall) = audit.phases.last_mut()
-    {
-        overall.artifact_sha256 = Some(sha);
-    }
+    propagate_overall_artifact_sha(&mut audit);
     let overall = audit
         .phases
         .last()
@@ -428,6 +425,41 @@ fn cmd_summary(args: &[String]) {
     );
     println!("OVERALL: {}", overall.status.as_str());
     exit(0);
+}
+
+fn propagate_overall_artifact_sha(audit: &mut LongAuditReceipt) {
+    // Propagate the artifact and run_id declared by every phase into the
+    // derived overall line so release certification can bind the whole
+    // campaign to one SHA and run identifier.
+    let mut declared_sha: Option<String> = None;
+    let mut sha_complete = true;
+    let mut declared_run: Option<String> = None;
+    let mut run_complete = true;
+    for phase in &audit.phases {
+        if phase.phase_id == "overall" {
+            continue;
+        }
+        match (&declared_sha, &phase.artifact_sha256) {
+            (None, Some(sha)) => declared_sha = Some(sha.clone()),
+            (Some(expected), Some(sha)) if expected != sha => exit(1),
+            (Some(_), None) => sha_complete = false,
+            _ => {}
+        }
+        match (&declared_run, phase.run_id.as_deref()) {
+            (None, Some(id)) if !id.is_empty() => declared_run = Some(id.to_string()),
+            (Some(expected), Some(id)) if expected != id => run_complete = false,
+            (Some(_), None) | (Some(_), Some("")) => run_complete = false,
+            _ => {}
+        }
+    }
+    if let Some(overall) = audit.phases.last_mut() {
+        if sha_complete && let Some(sha) = declared_sha {
+            overall.artifact_sha256 = Some(sha);
+        }
+        if run_complete && let Some(run_id) = declared_run {
+            overall.run_id = Some(run_id);
+        }
+    }
 }
 
 fn cmd_validate(args: &[String]) {

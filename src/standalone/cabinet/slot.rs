@@ -29,11 +29,17 @@ pub fn active_cabinet_latency(wav: Option<&CabSimPair>, nam: Option<&CabNamSlot>
 
 /// Active neural cabinet runtime slot owned by the RT audio callback.
 pub struct CabNamSlot {
+    /// Format kind of the loaded neural cabinet model.
     pub kind: CabAssetKind,
+    /// Host sample rate (Hz) for which this slot and resampler were built.
     pub host_rate: u32,
+    /// Native sample rate (Hz) of the loaded cabinet model.
     pub source_rate: u32,
+    /// Preallocated streaming resampler bridging host rate and `source_rate`.
     pub resampler: Box<StreamingResampleBuffer>,
+    /// Primary (left or coupled `1 -> 2`) cabinet model instance.
     pub model_l: Box<StaticModel>,
+    /// Optional right-channel model instance for dual-mono `1 -> 1` cabinets.
     pub model_r: Option<Box<StaticModel>>,
     /// Maximum tail drain budget in host-rate samples after input gate closure.
     pub tail_budget: usize,
@@ -288,12 +294,19 @@ pub fn build_cab_nam_slot(
 
 /// Unboxed SPSC payload carrying a newly built neural cabinet slot (or clear) off-RT -> RT.
 pub struct PipeCabNamPayload {
+    /// Monotonic rebuild generation used for latest-wins staleness checks.
     pub generation: u64,
+    /// Host sample rate (Hz) this payload was built for.
     pub host_rate: u32,
+    /// Format kind of the neural cabinet model.
     pub kind: CabAssetKind,
+    /// Native sample rate (Hz) of the neural cabinet model.
     pub source_rate: u32,
+    /// Preallocated streaming resampler, or `None` on clear/failure payloads.
     pub resampler: Option<Box<StreamingResampleBuffer>>,
+    /// Primary (left or coupled `1 -> 2`) cabinet model, or `None` on clear/failure payloads.
     pub model_l: Option<Box<StaticModel>>,
+    /// Optional right-channel cabinet model for dual-mono `1 -> 1` slots.
     pub model_r: Option<Box<StaticModel>>,
     /// Precomputed host-rate tail budget for gate-closed draining.
     pub tail_budget: usize,

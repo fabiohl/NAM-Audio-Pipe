@@ -19,18 +19,29 @@ use std::path::Path;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BuildReceipt {
+    /// Receipt schema version identifier.
     pub schema_version: String,
+    /// UTC ISO-8601 timestamp when the receipt was emitted.
     pub timestamp_utc: String,
+    /// Overall build discipline outcome (`PASS`, `PASS_WITH_GAPS`, or `FAIL`).
     pub status: String,
+    /// Whether the build ran under `--strict` fail-closed mode.
     pub strict_mode: bool,
+    /// Typed gap identifiers recorded during the build.
     #[serde(default)]
     pub gaps: Vec<String>,
+    /// Package name and version from `Cargo.toml`.
     pub package: PackageInfo,
+    /// Repository, lockfile, toolchain, and run provenance.
     pub provenance: BuildProvenance,
+    /// Resolved `neural-amp-modeler-rs` engine dependency provenance.
     pub engine_provenance: EngineProvenance,
+    /// PGO, BOLT, and hot-path codegen verification summary.
     pub optimizations: BuildOptimizations,
+    /// Optional PGO workload coverage summary when PGO ran.
     #[serde(default)]
     pub pgo_workload: Option<PgoWorkloadInfo>,
+    /// Built binary and optional package artifact paths with SHA-256 digests.
     pub artifacts: BuildArtifacts,
 }
 
@@ -38,7 +49,9 @@ pub struct BuildReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageInfo {
+    /// Crate/package name.
     pub name: String,
+    /// Semantic version string.
     pub version: String,
 }
 
@@ -46,12 +59,19 @@ pub struct PackageInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BuildProvenance {
+    /// Git commit SHA built.
     pub git_commit: String,
+    /// Git branch name active at build time.
     pub git_branch: String,
+    /// Whether the repository had uncommitted modifications.
     pub git_dirty: bool,
+    /// SHA-256 digest of `Cargo.lock`.
     pub cargo_lock_sha256: String,
+    /// `rustc --version` output string.
     pub rustc_version: String,
+    /// Effective compiler flags used for the build.
     pub rustflags: String,
+    /// Run identifier linking build, long-audit, and certification steps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
 }
@@ -60,14 +80,20 @@ pub struct BuildProvenance {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EngineProvenance {
+    /// Dependency source kind (e.g. `crates.io`, `git`, `path`, or `missing_lockfile`).
     pub dependency_type: String,
+    /// Resolved crate version string.
     pub version: String,
+    /// Registry checksum from `Cargo.lock`, when available.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checksum: Option<String>,
+    /// Resolved commit SHA of a local or git engine checkout, when inspected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_commit: Option<String>,
+    /// Whether the resolved engine checkout had uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resolved_dirty: Option<bool>,
+    /// Expected `ENGINE_COMMIT` pinned in `variables.env`, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_commit: Option<String>,
 }
@@ -76,13 +102,19 @@ pub struct EngineProvenance {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BuildOptimizations {
+    /// Whether Profile-Guided Optimization was applied to the final binary.
     pub pgo_applied: bool,
+    /// Whether LLVM BOLT layout optimization was applied to the final binary.
     pub bolt_applied: bool,
+    /// Promotion proof outcome (`proven`, `fallback_pgo_only`, `fallback_plain`, etc.).
     pub bolt_proof: String,
+    /// SHA-256 digest of the BOLT profile data, when BOLT ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bolt_profile_sha256: Option<String>,
+    /// Version string reported by `llvm-bolt`, when used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bolt_version: Option<String>,
+    /// Result of the static hot-path disassembly gate (`dsp-hotpath-filter.py`).
     pub codegen_status: String,
 }
 
@@ -90,11 +122,15 @@ pub struct BuildOptimizations {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PgoWorkloadInfo {
+    /// PGO workload validation status string.
     pub status: String,
+    /// Excitation signal gain recorded in the workload receipt, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub excitation_gain: Option<f64>,
+    /// Total matrix scenarios exercised during PGO profiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_scenarios: Option<u64>,
+    /// Total callbacks processed during PGO profiling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_callbacks: Option<u64>,
 }
@@ -103,18 +139,26 @@ pub struct PgoWorkloadInfo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct BuildArtifacts {
+    /// Path to the canonical built executable (`target/dist/nam-audio-pipe`).
     pub artifact_path: String,
+    /// SHA-256 digest of `artifact_path`.
     pub artifact_sha256: String,
+    /// Optional path to the generated `.tar.zst` archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tarball_path: Option<String>,
+    /// SHA-256 digest of `tarball_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tarball_sha256: Option<String>,
+    /// Optional path to the generated `.flatpak` bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatpak_path: Option<String>,
+    /// SHA-256 digest of `flatpak_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatpak_sha256: Option<String>,
+    /// Optional destination path where the binary was installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
+    /// SHA-256 digest of `installed_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sha256: Option<String>,
 }
@@ -147,14 +191,33 @@ pub fn hash_file<P: AsRef<Path>>(path: P) -> Result<String, std::io::Error> {
 /// Reason an A/B optimization ceremony receipt failed validation for BOLT promotion.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CeremonyProofRejection {
+    /// Ceremony receipt file does not exist.
     MissingReceipt,
+    /// Ceremony receipt could not be parsed as valid JSON.
     InvalidJson(String),
+    /// Ceremony receipt schema version does not match the supported version.
     SchemaMismatch,
+    /// Ceremony receipt evaluated a different tool/benchmark binary.
     ToolMismatch,
-    CeremonyStaleCommit { expected: String, actual: String },
+    /// Ceremony receipt was recorded for a different git commit.
+    CeremonyStaleCommit {
+        /// Expected commit SHA of the current build.
+        expected: String,
+        /// Commit SHA recorded in the ceremony receipt.
+        actual: String,
+    },
+    /// Ceremony receipt was produced from a dirty working tree.
     CeremonyDirtyTree,
-    CeremonyLockMismatch { expected: String, actual: String },
+    /// Ceremony receipt `Cargo.lock` digest does not match the current lockfile.
+    CeremonyLockMismatch {
+        /// Expected `Cargo.lock` SHA-256 digest.
+        expected: String,
+        /// `Cargo.lock` SHA-256 digest recorded in the ceremony receipt.
+        actual: String,
+    },
+    /// Ceremony verdict did not authorize an optimized tier.
     VerdictNotOptimized(String),
+    /// BOLT execution or validation failed during the ceremony.
     CeremonyBoltFailed(String),
 }
 
@@ -483,8 +546,11 @@ pub fn extract_engine_provenance(cargo_lock_path: &Path) -> EngineProvenance {
 /// Identity of the engine source actually consumed by a path dependency.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EngineSourceIdentity {
+    /// Resolved git commit SHA of the sibling engine checkout, if detected.
     pub resolved_commit: Option<String>,
+    /// Whether the sibling engine checkout has uncommitted changes.
     pub resolved_dirty: Option<bool>,
+    /// Expected `ENGINE_COMMIT` pinned in `variables.env`, if declared.
     pub pinned_commit: Option<String>,
 }
 

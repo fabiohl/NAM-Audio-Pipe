@@ -152,9 +152,9 @@ pub struct CaptureState {
     /// ring (contract adoption — the unboxed ring has no `RtSwapDrain`).
     ///
     /// Parks at most one `LoadModel` whose per-callback structural budget
-    /// ([`STRUCTURAL_SWAPS_PER_CALLBACK`], shared across all swap drains) was
-    /// exhausted. The parked command is resolved at the start of the next
-    /// callback — applied if still current, superseded by a newer same-kind
+    /// ([`crate::standalone::pw_host::rt_callback::STRUCTURAL_SWAPS_PER_CALLBACK`],
+    /// shared across all swap drains) was exhausted. The parked command is
+    /// resolved at the start of the next callback — applied if still current, superseded by a newer same-kind
     /// command already queued (latest-wins coalescing), or re-parked if the
     /// budget is still exhausted. Touched only by the RT callback; never
     /// allocates.

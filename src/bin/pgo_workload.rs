@@ -64,29 +64,13 @@
 //! PCM. The fixture manifest and freshness checks pin the committed file; the
 //! formula above lets the fixture be re-derived and verified against them.
 
-use neural_amp_modeler_rs::common::params::AdaptiveComputeMode;
-use neural_amp_modeler_rs::common::spsc::RtStatusFlags;
-use neural_amp_modeler_rs::dsp::adaptive::AdaptiveCompute;
-use neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy;
-use neural_amp_modeler_rs::dsp::cabsim::adapter::CabSimPair;
-use neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr;
-use neural_amp_modeler_rs::dsp::gate::{DynamicHysteresis, GateParams};
-use neural_amp_modeler_rs::dsp::oversample::{OversampleEngine, OversampleFactor};
-use neural_amp_modeler_rs::dsp::pipeline::{
-    DspBridge, DspBridgeReader, DspBridgeWriter, DspPipelineContext, MAX_RESAMP_BUF,
-    StreamingDspBuffers, capture_dsp_pipeline_streaming,
-};
-use neural_amp_modeler_rs::dsp::resampler::NamResampler;
-use neural_amp_modeler_rs::dsp::resampling::StreamingResampleBuffer;
 use neural_amp_modeler_rs::loader::dispatcher::build_model;
 use neural_amp_modeler_rs::loader::nam_json::parse_nam_json;
 use neural_amp_modeler_rs::models::{NamModel, StaticModel};
 use neural_amp_modeler_rs::testing::stress::generate_stress_signal_v2_default;
 
-use nam_audio_pipe::recording::transport::{RecordingReceiver, RecordingSender};
 use nam_audio_pipe::testing::bench::effective_model_sample_rate;
 
-use std::path::Path;
 use std::process;
 
 #[path = "pgo_workload/cli.rs"]
@@ -95,9 +79,12 @@ mod cli;
 mod models;
 #[path = "pgo_workload/receipt.rs"]
 mod receipt;
+#[path = "pgo_workload/runner.rs"]
+mod runner;
 
+use cli::{GateArg, RecordArg, parse_cli};
 use models::{
-    TOPOLOGY_LSTM, TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, resolve_ir_path,
+    TOPOLOGY_LSTM, TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, WorkloadModel, resolve_ir_path,
     resolve_workload_models,
 };
 use receipt::{
@@ -106,8 +93,7 @@ use receipt::{
     QUANTUM_WEIGHTS, QUANTUMS, RATE_WEIGHTS, RATES_HZ, REC_NO, REC_YES, RECORDING_NO_WEIGHT,
     RECORDING_YES_WEIGHT, WorkloadReceipt, write_receipt,
 };
-
-use cli::{GateArg, RecordArg, parse_cli};
+use runner::{CellConfig, CellProgress, run_cell};
 
 /// Default total simulation budget (seconds of model audio) per matrix half.
 /// Distributed across every cell by weight.
@@ -116,367 +102,295 @@ const DEFAULT_TOTAL_SECONDS: f64 = 10.0;
 /// this many blocks so its hot-path instructions are provably in the profile.
 const DEFAULT_MIN_BLOCKS_PER_CELL: u64 = 4;
 
-// ── Recording helper (production transport) ───────────────────────────────────
-
-/// The `--record` halves of the matrix push every processed block through the
-/// production recording transport. The consumer side is drained synchronously
-/// on the same thread so the pool never exhausts (no artificial overruns) and
-/// both the producer (`try_acquire`/`fill_planar`/`publish`) and consumer
-/// (`try_pop`/`release`) instruction streams appear in the profile.
-struct RecordingPipe {
-    sender: RecordingSender,
-    receiver: RecordingReceiver,
-    accepted: u64,
-    overruns: u64,
-    frames: u64,
-}
-
-impl RecordingPipe {
-    fn new() -> Self {
-        let (sender, receiver) = nam_audio_pipe::recording::transport::create_recording_transport();
-        Self {
-            sender,
-            receiver,
-            accepted: 0,
-            overruns: 0,
-            frames: 0,
-        }
-    }
-
-    /// Pushes the post-pipeline output frames (the exact buffers the production
-    /// `send_recording_audio` records — `resamp_out_l/r[..n_pw]`), then drains
-    /// one block synchronously.
-    fn push(&mut self, out_l: &[f32], out_r: &[f32], n_pw: usize) {
-        if n_pw == 0 {
-            return;
-        }
-        if self.sender.try_push_audio(&out_l[..n_pw], &out_r[..n_pw]) {
-            self.accepted += 1;
-            self.frames += n_pw as u64;
-        } else {
-            self.overruns += 1;
-        }
-        self.drain_one();
-    }
-
-    /// Drains exactly one published block (or control barrier) so the pool
-    /// stays available. The worker's exactly-once release path is exercised.
-    fn drain_one(&mut self) {
-        if let Some(in_flight) = self.receiver.pool_consumer_mut().try_pop() {
-            let _ = in_flight.release();
-        }
-    }
-
-    fn finish(&mut self) {
-        // Push the terminal token, then drop the producer half so the
-        // abandoned+drained terminal condition arms (production semantics).
-        // The pool channels can then be drained integrally.
-        let _ = self.sender.try_push_stream_stop();
-        self.sender = RecordingSender::none();
-        loop {
-            if self.receiver.control_consumer_mut().pop().is_ok() {
-                continue;
-            }
-            if let Some(in_flight) = self.receiver.pool_consumer_mut().try_pop() {
-                let _ = in_flight.release();
-                continue;
-            }
-            if self.receiver.is_fully_drained() {
-                break;
-            }
-            std::hint::spin_loop();
-        }
-    }
-}
-
-// ── Per-cell DSP runner ───────────────────────────────────────────────────────
-
-/// One cell of the coverage matrix.
-#[derive(Debug, Clone, Copy)]
-struct CellConfig {
-    rate: u32,
-    quantum: usize,
-    os_mode: &'static str,
-    cabsim_ir: bool,
-    recording: bool,
-    gate: bool,
-    blocks: u64,
-}
-
-/// Progress advanced through each DSP group during one cell.
-#[derive(Debug, Clone, Copy, Default)]
-struct CellProgress {
-    blocks: u64,
-    /// Pipeline output frames (`n_pw`) summed over all blocks (post-resampler).
-    frames: u64,
-    /// Input frames advanced through the resampler (`blocks × quantum`).
-    resampler_frames: u64,
-    /// Frames advanced through the oversample engine (2×/4× cells only).
-    oversample_frames: u64,
-    /// Frames advanced through the CabSim convolution (IR cells only).
-    cabsim_frames: u64,
-    /// Frames actually published to and consumed from the `DspBridge` by a
-    /// fresh-generation read (the playback-side contract), not produced frames.
-    bridge_frames: u64,
-    /// Blocks whose bridge read returned no fresh generation (skipped or empty).
-    bridge_undelivered: u64,
-    /// Blocks whose delivered frame count differed from the DSP output count.
-    bridge_mismatch: u64,
-    /// Frames advanced through the recording transport (recording cells only).
-    recording_frames: u64,
-    recording_accepted: u64,
-    recording_overruns: u64,
-}
-
-impl CellProgress {
-    fn samples(&self) -> u64 {
-        self.frames.saturating_mul(2)
-    }
-}
-
-/// Builds the mandatory stereo-decoupled CabSim pair (fail-closed).
-fn build_cabsim_pair(ir_path: &Path, target_rate: u32, block_size: usize) -> Box<CabSimPair> {
-    let ir =
-        match CabSimLoadedIr::load_from_path(ir_path, target_rate, IrLevelPolicy::PeakNormalized) {
-            Ok(ir) => ir,
-            Err(e) => {
-                eprintln!("pgo_workload: FATAL: IR load failed: {e}");
-                process::exit(1);
-            }
-        };
-    match CabSimPair::from_loaded_ir(&ir, block_size) {
-        Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("pgo_workload: FATAL: CabSimPair init failed: {e}");
-            process::exit(1);
-        }
-    }
-}
-
-/// Converts a dBFS threshold to the squared linear amplitude expected by
-/// [`DspPipelineContext`], whose gate thresholds are compared against the
-/// block mean-square energy.
-fn gate_thresholds_sq(open_db: f32, close_db: f32) -> (f32, f32) {
-    let open = 10.0_f32.powf(open_db / 20.0);
-    let close = 10.0_f32.powf(close_db / 20.0);
-    (open * open, close * close)
-}
-
-/// Runs one matrix cell: `cfg.blocks` blocks through the full DSP pipeline at
-/// the cell's host rate / quantum / oversampling / CabSim / recording
-/// configuration. Fail-closed: any construction failure aborts the process.
-///
-/// The neural models (the expensive construction) are built once per model by
-/// the caller and reused across every cell of that model; only the per-cell
-/// machinery (resampler, oversample engines, CabSim, buffers) is rebuilt.
-fn run_cell(
-    model_l: &mut Option<Box<StaticModel>>,
-    model_r: &mut Option<Box<StaticModel>>,
-    model_sr: u32,
-    stress_signal: &[f32],
-    stereo_offset: usize,
-    cfg: &CellConfig,
-    ir_path: &Path,
-) -> CellProgress {
-    let quantum = cfg.quantum;
-    let blocks = cfg.blocks;
-
-    let mut resampler = match NamResampler::new(cfg.rate, model_sr) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!(
-                "pgo_workload: FATAL: failed to create resampler {}→{}: {e}",
-                cfg.rate, model_sr
-            );
-            process::exit(1);
-        }
-    };
-    // Production streaming adapter, sized exactly like `CaptureState::init`
-    // (`StreamingResampleBuffer::new(host_rate, model_rate, MAX_RESAMP_BUF)`).
-    let mut stream_resample = match StreamingResampleBuffer::new(cfg.rate, model_sr, MAX_RESAMP_BUF)
+fn init_progress_report(models: &[WorkloadModel]) -> ProgressReport {
+    // Per-topology provisional accumulators. `min_blocks`/`min_frames` start at
+    // u64::MAX and are tightened per cell (every topology runs cells). Group
+    // minima start at 0 and are tightened only by cells that exercised the
+    // group (`if > 0` guard in `record_cell_progress`) — an unexercised group
+    // stays 0 and fails the fail-closed gate when mandatory for the invocation.
+    let mut progress = ProgressReport::default();
+    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM]
+        .into_iter()
+        .chain(models.iter().map(|m| m.topology.label()))
     {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "pgo_workload: FATAL: streaming resampler {}→{model_sr} failed: {e}",
-                cfg.rate
-            );
-            process::exit(1);
-        }
-    };
-
-    let target_rate = model_sr.max(cfg.rate);
-    let mut conv = if cfg.cabsim_ir {
-        Some(build_cabsim_pair(ir_path, target_rate, quantum))
-    } else {
-        None
-    };
-
-    let gate_params = GateParams::default();
-    let mut silence_hysteresis = DynamicHysteresis::new();
-    let mut mono_hysteresis = DynamicHysteresis::new();
-    let mut process_mono = false;
-    let rt_status = RtStatusFlags::default();
-    let mut adaptive = AdaptiveCompute::new(AdaptiveComputeMode::Off);
-
-    let mut bridge = DspBridge::new_boxed();
-    // SAFETY: `bridge` is exclusively owned by this thread and outlives the reader; the
-    // reader accesses only the front-buffer while each writer call targets the back-buffer.
-    let bridge_reader = unsafe { DspBridgeReader::new(&raw mut *bridge) };
-    let mut last_bridge_gen: u64 = 0;
-
-    let mut resamp_out_l = vec![0.0; MAX_RESAMP_BUF];
-    let mut resamp_out_r = vec![0.0; MAX_RESAMP_BUF];
-
-    let (threshold_open_sq, threshold_close_sq) = if cfg.gate {
-        gate_thresholds_sq(
-            gate_params.threshold_open_db,
-            gate_params.threshold_close_db,
-        )
-    } else {
-        (0.0f32, 0.0f32)
-    };
-
-    let mut signal_offset: usize = 0;
-
-    let opt_model_l = model_l;
-    let opt_model_r = model_r;
-
-    let os_factor = match cfg.os_mode {
-        MODE_OFF => OversampleFactor::Off,
-        MODE_2X => OversampleFactor::X2,
-        MODE_4X => OversampleFactor::X4,
-        other => {
-            eprintln!("pgo_workload: FATAL: unknown oversampling mode {other:?}");
-            process::exit(1);
-        }
-    };
-    let mut os_l = new_os_engine(os_factor, "L");
-    let mut os_r = new_os_engine(os_factor, "R");
-
-    let os_scratch_len = OversampleEngine::required_scratch_len(os_factor, MAX_RESAMP_BUF);
-    let mut os_in_l = vec![0.0f32; os_scratch_len];
-    let mut os_in_r = vec![0.0f32; os_scratch_len];
-    let mut os_model_l = vec![0.0f32; os_scratch_len];
-    let mut os_model_r = vec![0.0f32; os_scratch_len];
-    let mut xfd_l = vec![0.0f32; MAX_RESAMP_BUF];
-    let mut xfd_r = vec![0.0f32; MAX_RESAMP_BUF];
-    let mut samples_l = vec![0.0f32; quantum];
-    let mut samples_r = vec![0.0f32; quantum];
-
-    let mut recording = cfg.recording.then(RecordingPipe::new);
-    let mut progress = CellProgress {
-        blocks,
-        resampler_frames: blocks.saturating_mul(quantum as u64),
-        ..CellProgress::default()
-    };
-
-    for _ in 0..blocks {
-        for j in 0..quantum {
-            let idx = (signal_offset + j) % stress_signal.len();
-            samples_l[j] = stress_signal[idx];
-            samples_r[j] = stress_signal[(idx + stereo_offset) % stress_signal.len()];
-        }
-        signal_offset = (signal_offset + quantum) % stress_signal.len();
-        // SAFETY: `bridge` is exclusively owned by this benchmarking thread; `bridge_writer`
-        // narrows writes strictly to the inactive back-buffer without concurrent reader conflicts.
-        let bridge_writer = unsafe { Some(DspBridgeWriter::new(&raw mut *bridge)) };
-
-        let ctx = DspPipelineContext {
-            channel_mode: neural_amp_modeler_rs::loader::ChannelMode::DualMono,
-            resampler: &mut resampler,
-            os_l: &mut os_l,
-            os_r: &mut os_r,
-            active_model_l: opt_model_l,
-            active_model_r: opt_model_r,
-            input_gain_mult: 1.0,
-            output_gain_mult: 1.0,
-            gate_params: &gate_params,
-            silence_hysteresis: &mut silence_hysteresis,
-            mono_hysteresis: &mut mono_hysteresis,
-            threshold_open_sq,
-            threshold_close_sq,
-            process_mono: &mut process_mono,
-            rt_status: &rt_status,
-            adaptive: &mut adaptive,
-            bridge_writer,
-            conv: None,
-            conv_pair: conv.as_deref_mut(),
-            sri_l: None,
-            sri_r: None,
-        };
-
-        let bufs = StreamingDspBuffers {
-            resamp_out_l: &mut resamp_out_l,
-            resamp_out_r: &mut resamp_out_r,
-            os_in_l: &mut os_in_l,
-            os_in_r: &mut os_in_r,
-            os_model_l: &mut os_model_l,
-            os_model_r: &mut os_model_r,
-            crossfade_scratch_l: &mut xfd_l,
-            crossfade_scratch_r: &mut xfd_r,
-        };
-
-        let n_pw = capture_dsp_pipeline_streaming(
-            &mut samples_l,
-            &mut samples_r,
-            quantum,
-            ctx,
-            &mut stream_resample,
-            bufs,
-            model_sr,
-        );
-        progress.frames += n_pw as u64;
-        match bridge_reader.read_block(&mut last_bridge_gen, |src_l, _| src_l.len()) {
-            Some(delivered) => {
-                progress.bridge_frames += delivered as u64;
-                if delivered != n_pw {
-                    progress.bridge_mismatch += 1;
-                }
-            }
-            None => progress.bridge_undelivered += 1,
-        }
-        if cfg.os_mode != MODE_OFF {
-            progress.oversample_frames += n_pw as u64;
-        }
-        if cfg.cabsim_ir {
-            progress.cabsim_frames += n_pw as u64;
-        }
-        if let Some(rec) = recording.as_mut() {
-            rec.push(&resamp_out_l, &resamp_out_r, n_pw);
+        progress.min_blocks_per_topology.insert(topology, u64::MAX);
+        progress.min_frames_per_topology.insert(topology, u64::MAX);
+        for group in [
+            "resampler",
+            "inference",
+            "oversample",
+            "cabsim",
+            "bridge",
+            "recording",
+        ] {
+            progress
+                .groups
+                .entry(group)
+                .or_default()
+                .min_frames_per_topology
+                .insert(topology, 0);
         }
     }
-
-    if progress.bridge_undelivered > 0 || progress.bridge_mismatch > 0 {
-        eprintln!(
-            "pgo_workload: FATAL: DspBridge delivery failed for {} blocks ({} frame-count mismatches)",
-            progress.bridge_undelivered, progress.bridge_mismatch
-        );
-        process::exit(1);
-    }
-
-    if let Some(mut rec) = recording {
-        rec.finish();
-        progress.recording_frames = rec.frames;
-        progress.recording_accepted = rec.accepted;
-        progress.recording_overruns = rec.overruns;
-    }
-
-    drop(conv);
-    drop(resampler);
-    drop(bridge);
-
     progress
 }
 
-fn new_os_engine(factor: OversampleFactor, label: &str) -> OversampleEngine {
-    match OversampleEngine::new(factor, MAX_RESAMP_BUF) {
-        Ok(e) => e,
+fn load_model_pair(
+    model: &WorkloadModel,
+) -> (Option<Box<StaticModel>>, Option<Box<StaticModel>>, u32) {
+    let json_data = match std::fs::read_to_string(&model.path) {
+        Ok(d) => d,
         Err(e) => {
-            eprintln!("pgo_workload: FATAL: OversampleEngine({label}) init failed: {e}");
+            eprintln!(
+                "pgo_workload: FATAL: failed to read model file {}: {e}",
+                model.path.display()
+            );
             process::exit(1);
         }
+    };
+    let model_data = match parse_nam_json(&json_data) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!(
+                "pgo_workload: FATAL: failed to parse model JSON {}: {e}",
+                model.path.display()
+            );
+            process::exit(1);
+        }
+    };
+
+    let build_prewarmed = |channel: &str| -> Box<StaticModel> {
+        match build_model(&model_data) {
+            Ok(mut m) => {
+                m.prewarm(2048);
+                m
+            }
+            Err(e) => {
+                eprintln!(
+                    "pgo_workload: FATAL: failed to build model {channel} for {}: {e}",
+                    model.path.display()
+                );
+                process::exit(1);
+            }
+        }
+    };
+    let opt_model_l = Some(build_prewarmed("L"));
+    let opt_model_r = Some(build_prewarmed("R"));
+    let model_sr = effective_model_sample_rate(
+        opt_model_l.as_deref().expect("model L is built above"),
+        model_data.sample_rate,
+    );
+    (opt_model_l, opt_model_r, model_sr)
+}
+
+fn record_cell_progress(
+    receipt: &mut WorkloadReceipt,
+    progress: &mut ProgressReport,
+    topo_label: &'static str,
+    cfg: &CellConfig,
+    rec_label: &'static str,
+    gate_label: &'static str,
+    cell: CellProgress,
+) {
+    Coverage::bump(
+        &mut receipt.coverage.rates,
+        &cfg.rate.to_string(),
+        cell.blocks,
+    );
+    Coverage::bump(
+        &mut receipt.coverage.quantums,
+        &cfg.quantum.to_string(),
+        cell.blocks,
+    );
+    Coverage::bump(&mut receipt.coverage.topologies, topo_label, cell.blocks);
+    Coverage::bump(&mut receipt.coverage.oversampling, cfg.os_mode, cell.blocks);
+    Coverage::bump(
+        &mut receipt.coverage.cabsim,
+        if cfg.cabsim_ir { "ir" } else { "bypass" },
+        cell.blocks,
+    );
+    Coverage::bump(&mut receipt.coverage.recording, rec_label, cell.blocks);
+    Coverage::bump(&mut receipt.coverage.gate, gate_label, cell.blocks);
+
+    let tighten_min = |slot: &mut u64, v: u64| {
+        *slot = (*slot).min(v);
+    };
+    let tighten_group = |slot: &mut u64, v: u64| {
+        if *slot == 0 || v < *slot {
+            *slot = v;
+        }
+    };
+    tighten_min(
+        progress
+            .min_blocks_per_topology
+            .get_mut(topo_label)
+            .expect("min blocks bucket"),
+        cell.blocks,
+    );
+    tighten_min(
+        progress
+            .min_frames_per_topology
+            .get_mut(topo_label)
+            .expect("min frames bucket"),
+        cell.frames,
+    );
+    tighten_group(
+        progress
+            .groups
+            .get_mut("resampler")
+            .expect("resampler")
+            .min_frames_per_topology
+            .get_mut(topo_label)
+            .expect("resampler bucket"),
+        cell.resampler_frames,
+    );
+    tighten_group(
+        progress
+            .groups
+            .get_mut("inference")
+            .expect("inference")
+            .min_frames_per_topology
+            .get_mut(topo_label)
+            .expect("inference bucket"),
+        cell.frames,
+    );
+    tighten_group(
+        progress
+            .groups
+            .get_mut("bridge")
+            .expect("bridge")
+            .min_frames_per_topology
+            .get_mut(topo_label)
+            .expect("bridge bucket"),
+        cell.bridge_frames,
+    );
+    for (group, frames) in [
+        ("oversample", cell.oversample_frames),
+        ("cabsim", cell.cabsim_frames),
+        ("recording", cell.recording_frames),
+    ] {
+        if frames > 0 {
+            tighten_group(
+                progress
+                    .groups
+                    .get_mut(group)
+                    .expect(group)
+                    .min_frames_per_topology
+                    .get_mut(topo_label)
+                    .expect("group bucket"),
+                frames,
+            );
+        }
     }
+
+    receipt.cells.push(CellRecord {
+        rate: cfg.rate,
+        quantum: cfg.quantum,
+        topology: topo_label,
+        os_mode: cfg.os_mode,
+        cabsim_ir: cfg.cabsim_ir,
+        recording: cfg.recording,
+        gate: cfg.gate,
+        progress: cell,
+    });
+}
+
+fn validate_global_gates(
+    receipt: &WorkloadReceipt,
+    record_arg: RecordArg,
+    gate_arg: GateArg,
+) -> Vec<String> {
+    let mut failures: Vec<String> = Vec::new();
+    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM] {
+        let blocks = receipt
+            .coverage
+            .topologies
+            .get(topology)
+            .copied()
+            .unwrap_or(0);
+        if blocks == 0 {
+            failures.push(format!("topology '{topology}' was not profiled"));
+        }
+        if receipt
+            .progress
+            .min_frames_per_topology
+            .get(topology)
+            .copied()
+            .unwrap_or(0)
+            == 0
+        {
+            failures.push(format!("topology '{topology}' advanced 0 frames"));
+        }
+        for group in ["resampler", "inference", "oversample", "cabsim", "bridge"] {
+            let min = receipt
+                .progress
+                .groups
+                .get(group)
+                .and_then(|g| g.min_frames_per_topology.get(topology))
+                .copied()
+                .unwrap_or(0);
+            if min == 0 {
+                failures.push(format!(
+                    "DSP group '{group}' advanced 0 frames for topology '{topology}'"
+                ));
+            }
+        }
+        // The recording group only applies when recording cells ran in this
+        // invocation (`--record` or the default both halves).
+        if record_arg != RecordArg::No {
+            let min = receipt
+                .progress
+                .groups
+                .get("recording")
+                .and_then(|g| g.min_frames_per_topology.get(topology))
+                .copied()
+                .unwrap_or(0);
+            if min == 0 {
+                failures.push(format!(
+                    "DSP group 'recording' advanced 0 frames for topology '{topology}'"
+                ));
+            }
+        }
+    }
+    let required_recording: &[&str] = match record_arg {
+        RecordArg::No => &[REC_NO],
+        RecordArg::Yes => &[REC_YES],
+        RecordArg::Both => &[REC_NO, REC_YES],
+    };
+    let required_gate: &[&str] = match gate_arg {
+        GateArg::Off => &[GATE_OFF],
+        GateArg::On => &[GATE_ON],
+        GateArg::Both => &[GATE_ON, GATE_OFF],
+    };
+    for (dim, required) in [
+        ("rates", &["44100", "48000", "96000"] as &[&str]),
+        (
+            "quantums",
+            &["32", "64", "128", "256", "512", "1024"] as &[&str],
+        ),
+        ("oversampling", &[MODE_OFF, MODE_2X, MODE_4X] as &[&str]),
+        ("cabsim", &["ir", "bypass"] as &[&str]),
+        ("recording", required_recording),
+        ("gate", required_gate),
+    ] {
+        let counts = match dim {
+            "rates" => &receipt.coverage.rates,
+            "quantums" => &receipt.coverage.quantums,
+            "oversampling" => &receipt.coverage.oversampling,
+            "cabsim" => &receipt.coverage.cabsim,
+            "recording" => &receipt.coverage.recording,
+            "gate" => &receipt.coverage.gate,
+            _ => unreachable!("dim {dim}"),
+        };
+        for value in required {
+            let count = counts.get(*value).copied().unwrap_or(0);
+            if count == 0 {
+                failures.push(format!(
+                    "matrix dimension '{dim}' value '{value}' was not exercised"
+                ));
+            }
+        }
+    }
+    failures
 }
 
 fn main() {
@@ -540,36 +454,7 @@ fn main() {
     // Uniform per-model weight keeps every topology far above the mandatory
     // block gate regardless of NAM_MODEL/fallback additions.
     let model_weight = 1.0 / models.len() as f64;
-
-    // Per-topology provisional accumulators. `min_blocks`/`min_frames` start at
-    // u64::MAX and are tightened per cell (every topology runs cells). Group
-    // minima start at 0 and are tightened only by cells that exercised the
-    // group (`if > 0` guard below) — an unexercised group stays 0 and fails
-    // the fail-closed gate when it is mandatory for the invocation.
-    let mut progress = ProgressReport::default();
-    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM]
-        .into_iter()
-        .chain(models.iter().map(|m| m.topology.label()))
-    {
-        progress.min_blocks_per_topology.insert(topology, u64::MAX);
-        progress.min_frames_per_topology.insert(topology, u64::MAX);
-        for group in [
-            "resampler",
-            "inference",
-            "oversample",
-            "cabsim",
-            "bridge",
-            "recording",
-        ] {
-            progress
-                .groups
-                .entry(group)
-                .or_default()
-                .min_frames_per_topology
-                .insert(topology, 0);
-        }
-    }
-
+    let mut progress = init_progress_report(&models);
     let mut total_frames: u64 = 0;
     let mut cabsim_total_frames: u64 = 0;
 
@@ -583,59 +468,7 @@ fn main() {
             topo_label
         );
 
-        let json_data = match std::fs::read_to_string(&model.path) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!(
-                    "pgo_workload: FATAL: failed to read model file {}: {e}",
-                    model.path.display()
-                );
-                process::exit(1);
-            }
-        };
-        let model_data = match parse_nam_json(&json_data) {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!(
-                    "pgo_workload: FATAL: failed to parse model JSON {}: {e}",
-                    model.path.display()
-                );
-                process::exit(1);
-            }
-        };
-
-        // The neural models are the expensive construction; build once per
-        // model and reuse across every cell of the coverage matrix.
-        let mut opt_model_l: Option<Box<StaticModel>> = match build_model(&model_data) {
-            Ok(mut m) => {
-                m.prewarm(2048);
-                Some(m)
-            }
-            Err(e) => {
-                eprintln!(
-                    "pgo_workload: FATAL: failed to build model L for {}: {e}",
-                    model.path.display()
-                );
-                process::exit(1);
-            }
-        };
-        let mut opt_model_r: Option<Box<StaticModel>> = match build_model(&model_data) {
-            Ok(mut m) => {
-                m.prewarm(2048);
-                Some(m)
-            }
-            Err(e) => {
-                eprintln!(
-                    "pgo_workload: FATAL: failed to build model R for {}: {e}",
-                    model.path.display()
-                );
-                process::exit(1);
-            }
-        };
-        let model_sr = effective_model_sample_rate(
-            opt_model_l.as_deref().expect("model L is built above"),
-            model_data.sample_rate,
-        );
+        let (mut opt_model_l, mut opt_model_r, model_sr) = load_model_pair(model);
         let stress_signal = generate_stress_signal_v2_default(model_sr);
         // Phase-shifted right channel keeps the stereo (decorrelated) detection
         // open so the CabSim pair actually convolves both channels every block.
@@ -715,144 +548,15 @@ fn main() {
                                     cabsim_total_frames += cell.cabsim_frames;
                                 }
 
-                                // Coverage buckets.
-                                Coverage::bump(
-                                    &mut receipt.coverage.rates,
-                                    &rate.to_string(),
-                                    cell.blocks,
-                                );
-                                Coverage::bump(
-                                    &mut receipt.coverage.quantums,
-                                    &quantum.to_string(),
-                                    cell.blocks,
-                                );
-                                Coverage::bump(
-                                    &mut receipt.coverage.topologies,
+                                record_cell_progress(
+                                    &mut receipt,
+                                    &mut progress,
                                     topo_label,
-                                    cell.blocks,
-                                );
-                                Coverage::bump(
-                                    &mut receipt.coverage.oversampling,
-                                    os_mode,
-                                    cell.blocks,
-                                );
-                                Coverage::bump(
-                                    &mut receipt.coverage.cabsim,
-                                    if cabsim_ir { "ir" } else { "bypass" },
-                                    cell.blocks,
-                                );
-                                Coverage::bump(
-                                    &mut receipt.coverage.recording,
+                                    &cfg,
                                     rec_label,
-                                    cell.blocks,
+                                    gate_label,
+                                    cell,
                                 );
-                                Coverage::bump(&mut receipt.coverage.gate, gate_label, cell.blocks);
-
-                                // Per-topology minimum progress (frames/blocks) and
-                                // per-group minima (only over cells that exercised
-                                // the group). `tighten_min` assumes the slot starts
-                                // at u64::MAX (every topology runs cells);
-                                // `tighten_group` slots start at 0 and must be set
-                                // by the first exercised cell before narrowing.
-                                let tighten_min = |slot: &mut u64, v: u64| {
-                                    *slot = (*slot).min(v);
-                                };
-                                let tighten_group = |slot: &mut u64, v: u64| {
-                                    if *slot == 0 || v < *slot {
-                                        *slot = v;
-                                    }
-                                };
-                                tighten_min(
-                                    progress
-                                        .min_blocks_per_topology
-                                        .get_mut(topo_label)
-                                        .expect("min blocks bucket"),
-                                    cell.blocks,
-                                );
-                                tighten_min(
-                                    progress
-                                        .min_frames_per_topology
-                                        .get_mut(topo_label)
-                                        .expect("min frames bucket"),
-                                    cell.frames,
-                                );
-                                tighten_group(
-                                    progress
-                                        .groups
-                                        .get_mut("resampler")
-                                        .expect("resampler")
-                                        .min_frames_per_topology
-                                        .get_mut(topo_label)
-                                        .expect("resampler bucket"),
-                                    cell.resampler_frames,
-                                );
-                                tighten_group(
-                                    progress
-                                        .groups
-                                        .get_mut("inference")
-                                        .expect("inference")
-                                        .min_frames_per_topology
-                                        .get_mut(topo_label)
-                                        .expect("inference bucket"),
-                                    cell.frames,
-                                );
-                                tighten_group(
-                                    progress
-                                        .groups
-                                        .get_mut("bridge")
-                                        .expect("bridge")
-                                        .min_frames_per_topology
-                                        .get_mut(topo_label)
-                                        .expect("bridge bucket"),
-                                    cell.bridge_frames,
-                                );
-                                if cell.oversample_frames > 0 {
-                                    tighten_group(
-                                        progress
-                                            .groups
-                                            .get_mut("oversample")
-                                            .expect("oversample")
-                                            .min_frames_per_topology
-                                            .get_mut(topo_label)
-                                            .expect("oversample bucket"),
-                                        cell.oversample_frames,
-                                    );
-                                }
-                                if cell.cabsim_frames > 0 {
-                                    tighten_group(
-                                        progress
-                                            .groups
-                                            .get_mut("cabsim")
-                                            .expect("cabsim")
-                                            .min_frames_per_topology
-                                            .get_mut(topo_label)
-                                            .expect("cabsim bucket"),
-                                        cell.cabsim_frames,
-                                    );
-                                }
-                                if cell.recording_frames > 0 {
-                                    tighten_group(
-                                        progress
-                                            .groups
-                                            .get_mut("recording")
-                                            .expect("recording")
-                                            .min_frames_per_topology
-                                            .get_mut(topo_label)
-                                            .expect("recording bucket"),
-                                        cell.recording_frames,
-                                    );
-                                }
-
-                                receipt.cells.push(CellRecord {
-                                    rate,
-                                    quantum,
-                                    topology: topo_label,
-                                    os_mode,
-                                    cabsim_ir,
-                                    recording: rec_on,
-                                    gate: gate_on,
-                                    progress: cell,
-                                });
                             }
                         }
                     }
@@ -866,101 +570,7 @@ fn main() {
     receipt.progress = progress;
     receipt.cabsim_total_frames = cabsim_total_frames;
 
-    // Global fail-closed gates: every mandatory topology and every dimension
-    // value must have advanced real progress; every DSP group must have run at
-    // least once for every mandatory topology.
-    let mut failures: Vec<String> = Vec::new();
-    for topology in [TOPOLOGY_WAVENET_A1, TOPOLOGY_WAVENET_A2, TOPOLOGY_LSTM] {
-        let blocks = receipt
-            .coverage
-            .topologies
-            .get(topology)
-            .copied()
-            .unwrap_or(0);
-        if blocks == 0 {
-            failures.push(format!("topology '{topology}' was not profiled"));
-        }
-        if receipt
-            .progress
-            .min_frames_per_topology
-            .get(topology)
-            .copied()
-            .unwrap_or(0)
-            == 0
-        {
-            failures.push(format!("topology '{topology}' advanced 0 frames"));
-        }
-        for group in ["resampler", "inference", "oversample", "cabsim", "bridge"] {
-            let min = receipt
-                .progress
-                .groups
-                .get(group)
-                .and_then(|g| g.min_frames_per_topology.get(topology))
-                .copied()
-                .unwrap_or(0);
-            if min == 0 {
-                failures.push(format!(
-                    "DSP group '{group}' advanced 0 frames for topology '{topology}'"
-                ));
-            }
-        }
-        // The recording group only applies when recording cells ran in this
-        // invocation (`--record` or the default both halves).
-        if cli.record != RecordArg::No {
-            let min = receipt
-                .progress
-                .groups
-                .get("recording")
-                .and_then(|g| g.min_frames_per_topology.get(topology))
-                .copied()
-                .unwrap_or(0);
-            if min == 0 {
-                failures.push(format!(
-                    "DSP group 'recording' advanced 0 frames for topology '{topology}'"
-                ));
-            }
-        }
-    }
-    let required_recording: &[&str] = match cli.record {
-        RecordArg::No => &[REC_NO],
-        RecordArg::Yes => &[REC_YES],
-        RecordArg::Both => &[REC_NO, REC_YES],
-    };
-    let required_gate: &[&str] = match cli.gate {
-        GateArg::Off => &[GATE_OFF],
-        GateArg::On => &[GATE_ON],
-        GateArg::Both => &[GATE_ON, GATE_OFF],
-    };
-    for (dim, required) in [
-        ("rates", &["44100", "48000", "96000"] as &[&str]),
-        (
-            "quantums",
-            &["32", "64", "128", "256", "512", "1024"] as &[&str],
-        ),
-        ("oversampling", &[MODE_OFF, MODE_2X, MODE_4X] as &[&str]),
-        ("cabsim", &["ir", "bypass"] as &[&str]),
-        ("recording", required_recording),
-        ("gate", required_gate),
-    ] {
-        let counts = match dim {
-            "rates" => &receipt.coverage.rates,
-            "quantums" => &receipt.coverage.quantums,
-            "oversampling" => &receipt.coverage.oversampling,
-            "cabsim" => &receipt.coverage.cabsim,
-            "recording" => &receipt.coverage.recording,
-            "gate" => &receipt.coverage.gate,
-            _ => unreachable!("dim {dim}"),
-        };
-        for value in required {
-            let count = counts.get(*value).copied().unwrap_or(0);
-            if count == 0 {
-                failures.push(format!(
-                    "matrix dimension '{dim}' value '{value}' was not exercised"
-                ));
-            }
-        }
-    }
-
+    let failures = validate_global_gates(&receipt, cli.record, cli.gate);
     if !failures.is_empty() {
         for f in &failures {
             eprintln!("pgo_workload: FATAL: {f}");
@@ -970,7 +580,6 @@ fn main() {
     }
 
     receipt.no_stage_skipped = true;
-
     write_receipt(&cli.receipt_path, &receipt);
 
     eprintln!(

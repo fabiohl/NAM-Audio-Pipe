@@ -19,64 +19,109 @@ use super::{
     DEFAULT_ARTIFACT, DEFAULT_BUILD_RECEIPT, die_usage, parse_flags, required, write_file,
 };
 
+fn flag_or(flags: &std::collections::HashMap<String, String>, name: &str, default: &str) -> String {
+    flags
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn resolve_bolt_proof(
+    bolt_proof_flag: Option<String>,
+    ceremony_receipt: Option<&str>,
+    bolt_status: &str,
+    git_commit: &str,
+    cargo_lock_sha256: &str,
+    gaps: &mut Vec<String>,
+) -> String {
+    if let Some(flag_proof) = bolt_proof_flag {
+        return flag_proof;
+    }
+    if let Some(path) = ceremony_receipt {
+        return match validate_ab_opt_ceremony_receipt(
+            path,
+            Some(git_commit),
+            Some(cargo_lock_sha256),
+        ) {
+            Ok((proof_id, _, _, verdict)) => {
+                if verdict == "UNOPTIMIZED" {
+                    "fallback_plain".to_string()
+                } else if verdict == "PGO-ONLY" || bolt_status == "not_proven" {
+                    "fallback_pgo_only".to_string()
+                } else {
+                    proof_id
+                }
+            }
+            Err(e) => {
+                if bolt_status == "applied" {
+                    gaps.push("bolt_proof_unverified".to_string());
+                }
+                format!("unverified:{}", e.reason_code())
+            }
+        };
+    }
+    if bolt_status == "not_proven" {
+        return "fallback_pgo_only".to_string();
+    }
+    if bolt_status == "applied" {
+        gaps.push("bolt_proof_unverified".to_string());
+    }
+    "skipped".to_string()
+}
+
+fn record_build_gaps(
+    gaps: &mut Vec<String>,
+    pgo_applied: bool,
+    bolt_applied: bool,
+    bolt_status: &str,
+    bolt_proof: &str,
+    codegen_status: &str,
+    engine_pinned: bool,
+) {
+    let clean_bolt_fallback = bolt_proof == "fallback_plain" || bolt_proof == "fallback_pgo_only";
+    if !pgo_applied && bolt_proof != "fallback_plain" {
+        gaps.push("pgo_not_applied".to_string());
+    }
+    if bolt_status == "not_proven" && !clean_bolt_fallback {
+        gaps.push("bolt_not_proven".to_string());
+    } else if !bolt_applied && !clean_bolt_fallback {
+        gaps.push("bolt_not_applied".to_string());
+    }
+    if codegen_status != "pass" {
+        gaps.push(format!("codegen_gate_{codegen_status}"));
+    }
+    if !engine_pinned {
+        gaps.push("engine_unpinned".to_string());
+    }
+    gaps.sort();
+    gaps.dedup();
+}
+
 pub(super) fn cmd_build_receipt(args: &[String]) {
     let flags = match parse_flags(args) {
         Ok(f) => f,
         Err(e) => die_usage("build-receipt", &e),
     };
-    let out = flags
-        .get("out")
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_BUILD_RECEIPT.to_string());
-    let artifact_path = flags
-        .get("artifact")
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_ARTIFACT.to_string());
-    let package_name = flags
-        .get("package-name")
-        .cloned()
-        .unwrap_or_else(|| "nam-audio-pipe".to_string());
-    let package_version = flags
-        .get("package-version")
-        .cloned()
-        .unwrap_or_else(|| "1.0.0".to_string());
-    let git_commit = flags
-        .get("git-commit")
-        .cloned()
-        .unwrap_or_else(|| "unknown".to_string());
-    let git_branch = flags
-        .get("git-branch")
-        .cloned()
-        .unwrap_or_else(|| "unknown".to_string());
+    let out = flag_or(&flags, "out", DEFAULT_BUILD_RECEIPT);
+    let artifact_path = flag_or(&flags, "artifact", DEFAULT_ARTIFACT);
+    let package_name = flag_or(&flags, "package-name", "nam-audio-pipe");
+    let package_version = flag_or(&flags, "package-version", "1.0.0");
+    let git_commit = flag_or(&flags, "git-commit", "unknown");
+    let git_branch = flag_or(&flags, "git-branch", "unknown");
     let git_dirty = flags
         .get("git-dirty")
         .map(|v| v == "true" || v == "1")
         .unwrap_or(false);
-    let cargo_lock = flags
-        .get("cargo-lock")
-        .cloned()
-        .unwrap_or_else(|| "Cargo.lock".to_string());
-    let rustc_version = flags
-        .get("rustc-version")
-        .cloned()
-        .unwrap_or_else(|| "unknown".to_string());
+    let cargo_lock = flag_or(&flags, "cargo-lock", "Cargo.lock");
+    let rustc_version = flag_or(&flags, "rustc-version", "unknown");
     let rustflags = flags.get("rustflags").cloned().unwrap_or_default();
-    let pgo_status = flags
-        .get("pgo-status")
-        .cloned()
-        .unwrap_or_else(|| "skipped".to_string());
-    let bolt_status = flags
-        .get("bolt-status")
-        .cloned()
-        .unwrap_or_else(|| "skipped".to_string());
+    let pgo_status = flag_or(&flags, "pgo-status", "skipped");
+    let bolt_status = flag_or(&flags, "bolt-status", "skipped");
     let bolt_version = flags.get("bolt-version").cloned();
     let bolt_profile = flags.get("bolt-profile").cloned();
     let ceremony_receipt = flags.get("ceremony-receipt").cloned();
     let pgo_workload_receipt = flags.get("pgo-workload-receipt").cloned();
-    let codegen_status = flags
-        .get("codegen-status")
-        .cloned()
-        .unwrap_or_else(|| "unavailable".to_string());
+    let codegen_status = flag_or(&flags, "codegen-status", "unavailable");
     let tarball_path = flags.get("tarball-path").cloned();
     let flatpak_path = flags.get("flatpak-path").cloned();
     let installed_path = flags.get("installed-path").cloned();
@@ -112,35 +157,14 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
     let flatpak_sha256 = hash_opt(&flatpak_path);
     let installed_sha256 = hash_opt(&installed_path);
 
-    let bolt_proof_flag = flags.get("bolt-proof").cloned();
-    let bolt_proof = if let Some(flag_proof) = bolt_proof_flag {
-        flag_proof
-    } else if let Some(path) = ceremony_receipt.as_deref() {
-        match validate_ab_opt_ceremony_receipt(path, Some(&git_commit), Some(&cargo_lock_sha256)) {
-            Ok((proof_id, _, _, verdict)) => {
-                if verdict == "UNOPTIMIZED" {
-                    "fallback_plain".to_string()
-                } else if verdict == "PGO-ONLY" || bolt_status == "not_proven" {
-                    "fallback_pgo_only".to_string()
-                } else {
-                    proof_id
-                }
-            }
-            Err(e) => {
-                if bolt_status == "applied" {
-                    gaps.push("bolt_proof_unverified".to_string());
-                }
-                format!("unverified:{}", e.reason_code())
-            }
-        }
-    } else if bolt_status == "not_proven" {
-        "fallback_pgo_only".to_string()
-    } else {
-        if bolt_status == "applied" {
-            gaps.push("bolt_proof_unverified".to_string());
-        }
-        "skipped".to_string()
-    };
+    let bolt_proof = resolve_bolt_proof(
+        flags.get("bolt-proof").cloned(),
+        ceremony_receipt.as_deref(),
+        &bolt_status,
+        &git_commit,
+        &cargo_lock_sha256,
+        &mut gaps,
+    );
 
     let bolt_profile_sha256 = hash_opt(&bolt_profile);
     let pgo_workload = pgo_workload_receipt
@@ -149,23 +173,15 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
 
     let pgo_applied = pgo_status == "applied";
     let bolt_applied = bolt_status == "applied";
-    let clean_bolt_fallback = bolt_proof == "fallback_plain" || bolt_proof == "fallback_pgo_only";
-    if !pgo_applied && bolt_proof != "fallback_plain" {
-        gaps.push("pgo_not_applied".to_string());
-    }
-    if bolt_status == "not_proven" && !clean_bolt_fallback {
-        gaps.push("bolt_not_proven".to_string());
-    } else if !bolt_applied && !clean_bolt_fallback {
-        gaps.push("bolt_not_applied".to_string());
-    }
-    if codegen_status != "pass" {
-        gaps.push(format!("codegen_gate_{codegen_status}"));
-    }
-    if !engine_provenance.is_pinned() {
-        gaps.push("engine_unpinned".to_string());
-    }
-    gaps.sort();
-    gaps.dedup();
+    record_build_gaps(
+        &mut gaps,
+        pgo_applied,
+        bolt_applied,
+        &bolt_status,
+        &bolt_proof,
+        &codegen_status,
+        engine_provenance.is_pinned(),
+    );
 
     let (status, fatal_strict_gaps) = compute_build_status(&gaps, &bolt_proof, strict);
 

@@ -18,7 +18,7 @@
 //! window collapse to the latest one (intermediate envelopes discarded to GC)
 //! and the excess stays queued / parked in the drain's deferred slot for the
 //! next callback (canonical latest-wins protocol). Tuning preserved:
-//! [`STRUCTURAL_POPS_PER_CALLBACK`] pops per callback.
+//! [`super::STRUCTURAL_POPS_PER_CALLBACK`] pops per callback.
 
 use neural_amp_modeler_rs::common::spsc::{
     GcItem, GcOverflowBuffer, GcSink, ResamplerSwapPayload, RtStatusFlags, RtSwapDrain,

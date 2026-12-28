@@ -62,6 +62,9 @@ fn dirty_baseline_provenance_is_rejected() {
         frequency_governor: "performance".into(),
         engine_backend: Some("AVX2".into()),
         avx512_feature_active: Some(false),
+        engine_source: None,
+        engine_version: None,
+        engine_checksum: None,
         engine_commit: Some("0".repeat(40)),
         engine_dirty: Some(false),
     };
@@ -71,4 +74,63 @@ fn dirty_baseline_provenance_is_rejected() {
     prov.git_dirty = false;
     prov.engine_dirty = Some(true);
     assert_eq!(baseline_dirty_reason(&prov), Some("baseline_engine_dirty"));
+}
+
+#[test]
+fn crates_io_engine_provenance_reports_version_and_checksum_without_unknown_commit() {
+    use nam_audio_pipe::receipt::build::EngineProvenance;
+
+    let legacy_prov = ContractProvenance {
+        git_commit: "abc".into(),
+        git_dirty: false,
+        effective_isa: "x86-64-v3".into(),
+        cpu_model: "test".into(),
+        rustc: "rustc 1.100.1".into(),
+        host_triple: "x86_64-unknown-linux-gnu".into(),
+        cargo_profile: "bench".into(),
+        hardware_class: "x86_zen3_laptop".into(),
+        frequency_governor: "performance".into(),
+        engine_backend: Some("AVX2".into()),
+        avx512_feature_active: Some(false),
+        engine_source: None,
+        engine_version: None,
+        engine_checksum: None,
+        engine_commit: Some("f".repeat(40)),
+        engine_dirty: Some(false),
+    };
+    let engine = EngineProvenance {
+        dependency_type: "crates.io".into(),
+        version: "5.0.0".into(),
+        checksum: Some("2c6ab3e44738c5da".into()),
+        resolved_commit: None,
+        resolved_dirty: None,
+        pinned_commit: None,
+    };
+
+    let lines = format_engine_provenance_lines(&legacy_prov, &engine);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("engine_source=crates.io") && l.contains("engine_version=5.0.0")),
+        "expected crates.io source and version: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|l| l.contains("engine_source_transition")),
+        "expected transition warning against legacy git baseline: {lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("engine_commit=unknown")),
+        "must not emit misleading engine_commit=unknown for crates.io: {lines:?}"
+    );
+
+    let mut current_prov = legacy_prov;
+    current_prov.engine_source = Some("crates.io".into());
+    current_prov.engine_version = Some("5.0.0".into());
+    current_prov.engine_checksum = Some("2c6ab3e44738c5da".into());
+    let clean = format_engine_provenance_lines(&current_prov, &engine);
+    assert_eq!(
+        clean.len(),
+        1,
+        "matching crates.io baseline emits no warnings: {clean:?}"
+    );
 }

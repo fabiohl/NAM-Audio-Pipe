@@ -22,12 +22,19 @@ pub fn effective_model_sample_rate(model: &StaticModel, root_declared: Option<f3
 /// per-operation cycle or nanosecond samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Stats {
+    /// Number of recorded samples.
     pub n: usize,
+    /// Minimum observed value.
     pub min: u64,
+    /// Arithmetic mean of all observed values.
     pub mean: f64,
+    /// 50th percentile (median), nearest-rank.
     pub p50: u64,
+    /// 99th percentile, nearest-rank.
     pub p99: u64,
+    /// 99.9th percentile, nearest-rank.
     pub p999: u64,
+    /// Maximum observed value.
     pub max: u64,
 }
 

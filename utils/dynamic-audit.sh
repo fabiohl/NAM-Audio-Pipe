@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # dynamic-audit.sh — Out-of-band Miri, ASan, TSan and Fuzz dynamic audit. Classe D.
 # Uso: utils/dynamic-audit.sh [--only <fase[,…]>] [--fuzz-seconds <n>]
-# Orçamento: 245  # +40: assert_miri_many_seeds, llvm-symbolizer, ignored rt_metrics concurrency targets
+# Orçamento: 270  # +25: sequential Miri seeds (no torn output), continue-on-failure across phases, ignored-count notes, tsan timeout
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
 set -eEuo pipefail
 cd "$(dirname "$0")/.."
@@ -65,6 +65,20 @@ fail_closed() {
   exit "$rc"
 }
 
+record_fail() {
+  local rc="$1" label="$2" msg="${3:-}"
+  FAILS+=("$label")
+  emit "PHASE: $label FAIL rc=$rc${msg:+ ($msg)}"
+}
+
+note_ignored_tests() {
+  local clean ign
+  clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1" 2>/dev/null || true)"
+  ign="$(grep -oE '[1-9][0-9]* ignored' <<<"$clean" | awk '{s += $1} END {print s + 0}' || true)"
+  [ "${ign:-0}" -gt 0 ] && emit "  Note: $2 passed with $ign ignored test(s)"
+  return 0
+}
+
 run_logged_phase() {
   local label="$1" min_tests="$2" log="$LOG_DIR/dynamic-audit-${1}.log" pst rc trc
   shift 2
@@ -74,39 +88,54 @@ run_logged_phase() {
   set -e; trap 'trap_fail $?' ERR
   [ "$trc" -eq 0 ] || fail_closed "$trc" "log-$label" "tee failed log=$log"
   if [ "$rc" -ne 0 ]; then
-    FAILS+=("$label"); emit "PHASE: $label FAIL rc=$rc log=$log"; finish || true; exit 1
+    record_fail "$rc" "$label" "log=$log"
+    return 1
   fi
   if [ "$min_tests" -gt 0 ] && ! assert_ran_tests "$log" "$min_tests"; then
-    FAILS+=("$label"); emit "PHASE: $label FAIL rc=1 log=$log (expected >= $min_tests passed tests)"; finish || true; exit 1
+    record_fail 1 "$label" "log=$log (expected >= $min_tests passed tests)"
+    return 1
   fi
+  [ "$min_tests" -gt 0 ] && note_ignored_tests "$log" "$label"
   emit "PHASE: $label PASS log=$log"
 }
 
-assert_miri_many_seeds() {
-  local log="$1" min="$2" clean max_p
-  clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
-  grep -qE 'Trying seed: [0-9]+' <<<"$clean" || return 1
-  grep -qE 'test result: FAILED' <<<"$clean" && return 1
-  max_p="$(grep -oE '[0-9]+ passed;' <<<"$clean" | awk '{if ($1+0 > m) m=$1+0} END {print m+0}')"
-  [ "${max_p:-0}" -ge "$min" ]
+run_miri_seeds() {
+  local label="$1" min="$2" base="$3" count="$4"; shift 4
+  local log="$LOG_DIR/dynamic-audit-${label}.log" seed seed_log pst rc trc failed=0
+  PHASE_NAME="$label"; CUR_LOG="$log"; : > "$log" || fail_closed 1 "log-$label" "cannot create $log"
+  emit "PHASE: $label"
+  for ((seed = 0; seed < count; seed++)); do
+    seed_log="$(mktemp "${TMPDIR:-/tmp}/nam-miri-seed.XXXXXX")" || fail_closed 1 "log-$label" "mktemp failed"
+    printf '=== miri seed %d ===\n' "$seed" >> "$log" || { rm -f "$seed_log"; fail_closed 1 "log-$label" "log write failed"; }
+    set +e; trap - ERR
+    env MIRIFLAGS="$base -Zmiri-seed=$seed" CARGO_BUILD_WARNINGS=allow \
+      cargo +nightly miri test "$@" -- --quiet 2>&1 | tee "$seed_log"
+    pst=("${PIPESTATUS[@]}"); rc=${pst[0]}; trc=${pst[1]}
+    set -e; trap 'trap_fail $?' ERR
+    cat "$seed_log" >> "$log" || { rm -f "$seed_log"; fail_closed 1 "log-$label" "log append failed"; }
+    if [ "$trc" -ne 0 ]; then rm -f "$seed_log"; fail_closed "$trc" "log-$label" "tee failed log=$log"; fi
+    if [ "$rc" -ne 0 ] || ! assert_ran_tests "$seed_log" "$min"; then
+      echo "  Seed $seed FAILED (rc=$rc)" >&2
+      failed=1
+    fi
+    rm -f "$seed_log"
+    [ "$failed" -eq 0 ] || break
+  done
+  if [ "$failed" -ne 0 ]; then
+    record_fail 1 "$label" "log=$log (seed=$seed failed or < $min passed tests)"
+    return 1
+  fi
+  note_ignored_tests "$log" "$label"
+  emit "PHASE: $label PASS log=$log"
 }
 
 run_miri_target() {
   local label="$1" min="$2" extra="$3"
   shift 3
   local base="-Zmiri-disable-isolation -Zmiri-strict-provenance"
-  if [[ "$extra" == *-Zmiri-many-seeds* ]]; then
-    local log="$LOG_DIR/dynamic-audit-${label}.log" pst rc trc
-    PHASE_NAME="$label"; CUR_LOG="$log"; emit "PHASE: $label"
-    set +e; trap - ERR
-    env MIRIFLAGS="${base}${extra:+ $extra}" CARGO_BUILD_WARNINGS=allow \
-      cargo +nightly miri test "$@" -- --quiet 2>&1 | tee "$log"; pst=("${PIPESTATUS[@]}"); rc=${pst[0]}; trc=${pst[1]}
-    set -e; trap 'trap_fail $?' ERR
-    [ "$trc" -eq 0 ] || fail_closed "$trc" "log-$label" "tee failed log=$log"
-    [ "$rc" -eq 0 ] || fail_closed 1 "$label" "log=$log"
-    assert_miri_many_seeds "$log" "$min" || fail_closed 1 "$label" "log=$log (expected >= $min passed tests across seeds)"
-    emit "PHASE: $label PASS log=$log"
-    return 0
+  if [[ "$extra" == seeds:* ]]; then
+    run_miri_seeds "$label" "$min" "$base" "${extra#seeds:}" "$@"
+    return $?
   fi
   run_logged_phase "$label" "$min" env \
     MIRIFLAGS="${base}${extra:+ $extra}" \
@@ -116,26 +145,27 @@ run_miri_target() {
 
 phase_miri() {
   PHASE_NAME="miri-preflight"
-  require_nightly miri rust-src || fail_closed $? "miri-preflight" "missing nightly/miri/rust-src"
+  require_nightly miri rust-src || { record_fail $? "miri-preflight" "missing nightly/miri/rust-src"; return 0; }
   export CARGO_TARGET_DIR="$PWD/target/dynamic-audit/miri"
-  run_logged_phase "miri-setup" 0 env CARGO_BUILD_WARNINGS=allow cargo +nightly miri setup
+  run_logged_phase "miri-setup" 0 env CARGO_BUILD_WARNINGS=allow cargo +nightly miri setup || return 0
 
   # Strict leak checking (no -Zmiri-ignore-leaks anywhere in NAM-Audio-Pipe).
   # Excluded due to Miri limitations (covered by ASan/TSan):
   #   bridge::tests (madvise MADV_DONTFORK), rt_log_ring (Command::output),
   #   stream_status (>5m interpreter time), output_pw_test (pipewire::init FFI).
-  run_miri_target "miri-pool"        13 "-Zmiri-many-seeds=0..8" --locked --lib recording::pool::pool_test
-  run_miri_target "miri-bridge"      1  "-Zmiri-many-seeds=0..8" --locked --lib standalone::pw_host::pw_host_test
-  run_miri_target "miri-aliasing"    4  "-Zmiri-many-seeds=0..8" --locked --test aliasing_harness
-  run_miri_target "miri-aliasing-tb" 4  "-Zmiri-tree-borrows"    --locked --test aliasing_harness
-  run_miri_target "miri-trigger"     7  ""                       --locked --lib standalone::pw_host::trigger::tests
-  run_miri_target "miri-rt-panic"    7  ""                       --locked --lib standalone::pw_host::rt_panic::tests
+  # Sequential -Zmiri-seed runs avoid interleaved parallel output in logs.
+  run_miri_target "miri-pool"        13 "seeds:8"             --locked --lib recording::pool::pool_test || true
+  run_miri_target "miri-bridge"      1  "seeds:8"             --locked --lib standalone::pw_host::pw_host_test || true
+  run_miri_target "miri-aliasing"    4  "seeds:8"             --locked --test aliasing_harness || true
+  run_miri_target "miri-aliasing-tb" 4  "-Zmiri-tree-borrows" --locked --test aliasing_harness || true
+  run_miri_target "miri-trigger"     7  ""                    --locked --lib standalone::pw_host::trigger::tests || true
+  run_miri_target "miri-rt-panic"    7  ""                    --locked --lib standalone::pw_host::rt_panic::tests || true
 }
 
 phase_asan() {
   if [ "$OS_NAME" != "Linux" ]; then PHASE_NAME="asan"; gap "asan:unsupported-os"; return 0; fi
   PHASE_NAME="asan-preflight"
-  require_nightly rust-src || fail_closed $? "asan-preflight" "missing nightly/rust-src"
+  require_nightly rust-src || { record_fail $? "asan-preflight" "missing nightly/rust-src"; return 0; }
   local host_triple asan_flags asan_opts
   host_triple="$(rustc +nightly -vV | sed -n 's/^host: //p')"
   asan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=address -Copt-level=1 -Cdebug-assertions=on -Cdebuginfo=1 -Cforce-frame-pointers=yes"
@@ -147,7 +177,7 @@ phase_asan() {
       CARGO_BUILD_WARNINGS=allow RUSTFLAGS="$asan_flags" ASAN_OPTIONS="$asan_opts" \
       ${SYM_BIN:+ASAN_SYMBOLIZER_PATH="$SYM_BIN"} \
       cargo +nightly test --locked -Zbuild-std --target "$host_triple" \
-        --features testing --no-fail-fast "$@"
+        --features testing --no-fail-fast "$@" || true
   }
   # tests/recording.rs is all #[ignore] (requires io_uring + PrivatePipewire).
   run_asan_target "asan-rt-callback"        139 --lib standalone::pw_host::rt_callback
@@ -162,7 +192,7 @@ phase_asan() {
 phase_tsan() {
   if [ "$OS_NAME" != "Linux" ]; then PHASE_NAME="tsan"; gap "tsan:unsupported-os"; return 0; fi
   PHASE_NAME="tsan-preflight"
-  require_nightly rust-src || fail_closed $? "tsan-preflight" "missing nightly/rust-src"
+  require_nightly rust-src || { record_fail $? "tsan-preflight" "missing nightly/rust-src"; return 0; }
   local host_triple tsan_flags tsan_opts
   host_triple="$(rustc +nightly -vV | sed -n 's/^host: //p')"
   tsan_flags="${ARCH_FLAGS:+$ARCH_FLAGS }-Zsanitizer=thread -Copt-level=1 -Cdebug-assertions=on -Cdebuginfo=1 -Cforce-frame-pointers=yes"
@@ -171,11 +201,13 @@ phase_tsan() {
   export CARGO_TARGET_DIR="$PWD/target/dynamic-audit/tsan"
   run_tsan_target() {
     local label="$1" min="$2"; shift 2
-    run_logged_phase "$label" "$min" env \
+    local prefix=()
+    [ "$label" = "tsan-rt-concurrency" ] && prefix=(timeout --kill-after=15 300)
+    run_logged_phase "$label" "$min" "${prefix[@]}" env \
       CARGO_BUILD_WARNINGS=allow RUSTFLAGS="$tsan_flags" TSAN_OPTIONS="$tsan_opts" \
       ${SYM_BIN:+TSAN_SYMBOLIZER_PATH="$SYM_BIN"} \
       setarch "$HOST_ARCH" -R cargo +nightly test --locked -Zbuild-std \
-        --target "$host_triple" --features testing --no-fail-fast "$@"
+        --target "$host_triple" --features testing --no-fail-fast "$@" || true
   }
   run_tsan_target "tsan-pool"               14  --lib recording::pool
   run_tsan_target "tsan-pw-host"            424 --lib standalone::pw_host
@@ -194,8 +226,8 @@ assert_fuzz_ran() {
 
 phase_fuzz() {
   PHASE_NAME="fuzz-preflight"
-  require_nightly fuzz rust-src || fail_closed $? "fuzz-preflight" "missing nightly/fuzz/rust-src"
-  [ -f "fuzz/Cargo.toml" ] || fail_closed 2 "fuzz-preflight" "missing fuzz/Cargo.toml"
+  require_nightly fuzz rust-src || { record_fail $? "fuzz-preflight" "missing nightly/fuzz/rust-src"; return 0; }
+  [ -f "fuzz/Cargo.toml" ] || { record_fail 2 "fuzz-preflight" "missing fuzz/Cargo.toml"; return 0; }
   unset CARGO_TARGET_DIR
   local spec t dict_file seed_dir log pst rc trc
   for spec in fuzz_cli_args:cli_args.dict fuzz_cab_asset:cab_asset.dict fuzz_pw_log_and_metadata:pw_log_meta.dict; do
@@ -215,10 +247,12 @@ phase_fuzz() {
     set -e; trap 'trap_fail $?' ERR
     [ "$trc" -eq 0 ] || fail_closed "$trc" "log-fuzz-$t" "tee failed log=$log"
     if [ "$rc" -ne 0 ]; then
-      FAILS+=("fuzz-$t"); emit "PHASE: fuzz-$t FAIL rc=$rc log=$log"; finish || true; exit 1
+      record_fail "$rc" "fuzz-$t" "log=$log"
+      continue
     fi
     if ! assert_fuzz_ran "$log"; then
-      FAILS+=("fuzz-$t"); emit "PHASE: fuzz-$t FAIL rc=1 log=$log (no libFuzzer execution proof)"; finish || true; exit 1
+      record_fail 1 "fuzz-$t" "log=$log (no libFuzzer execution proof)"
+      continue
     fi
     emit "PHASE: fuzz-$t PASS log=$log"
   done

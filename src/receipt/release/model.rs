@@ -19,24 +19,39 @@ pub(super) const ARTIFACT_EXERCISED_KEY: &str = "artifact_exercised";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseReceipt {
+    /// Receipt schema version identifier.
     pub schema_version: String,
+    /// UTC ISO-8601 timestamp when certification ran.
     pub timestamp_utc: String,
+    /// Certification status (e.g. `CERTIFIED` or `REJECTED`).
     pub status: String,
+    /// Whether certification ran under `--strict` fail-closed mode.
     pub strict_mode: bool,
+    /// Blocking failure identifiers recorded during certification.
     #[serde(default)]
     pub fails: Vec<String>,
+    /// Typed gap identifiers propagated from build or long audit.
     #[serde(default)]
     pub gaps: Vec<String>,
+    /// Human-readable explanations for any rejection or fallback.
     #[serde(default)]
     pub reasons: Vec<String>,
+    /// Package name and version reconciled across receipts.
     pub package: PackageInfo,
+    /// Build provenance carried forward from `build-receipt.json`.
     pub provenance: BuildProvenance,
+    /// Engine dependency provenance carried forward from `build-receipt.json`.
     pub engine_provenance: EngineProvenance,
+    /// Optimization pipeline summary carried forward from `build-receipt.json`.
     pub optimizations: BuildOptimizations,
+    /// Optional PGO workload summary carried forward from `build-receipt.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pgo_workload: Option<PgoWorkloadInfo>,
+    /// Reconciled release binary and package artifacts with SHA-256 digests.
     pub artifacts: ReleaseArtifacts,
+    /// Reconciled long-audit receipt summary.
     pub long_audit: ReleaseLongAudit,
+    /// Final optimization tier verdict (e.g. `PGO+BOLT`, `PGO-ONLY`, `PLAIN-ONLY`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verdict: Option<String>,
 }
@@ -45,19 +60,28 @@ pub struct ReleaseReceipt {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseArtifacts {
+    /// Path to the certified binary (`target/dist/nam-audio-pipe`).
     pub artifact_path: String,
+    /// Verified SHA-256 digest of `artifact_path`.
     pub artifact_sha256: String,
+    /// Cross-receipt consistency label (`match`, `mismatch`, `absent`, or `incomplete`).
     pub artifact_consistency: String,
+    /// Optional path to the packaged `.tar.zst` archive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tarball_path: Option<String>,
+    /// SHA-256 digest of `tarball_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tarball_sha256: Option<String>,
+    /// Optional path to the packaged `.flatpak` bundle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatpak_path: Option<String>,
+    /// SHA-256 digest of `flatpak_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flatpak_sha256: Option<String>,
+    /// Optional destination path where the binary was installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_path: Option<String>,
+    /// SHA-256 digest of `installed_path`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_sha256: Option<String>,
 }
@@ -66,10 +90,15 @@ pub struct ReleaseArtifacts {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseLongAudit {
+    /// Path to the reconciled long-audit receipt file.
     pub receipt_path: String,
+    /// Aggregated status reported by the long-audit receipt.
     pub status: String,
+    /// Total tests executed across the long-audit run.
     pub tests_executed: u64,
+    /// Total wall-clock duration of the long-audit run in milliseconds.
     pub duration_ms: u64,
+    /// Per-phase summaries reconciled from the long-audit receipt.
     #[serde(default)]
     pub phases: Vec<ReleaseLongPhaseSummary>,
     /// Mode evidence from the human-readable receipt: `STRICT: 1`,
@@ -82,13 +111,19 @@ pub struct ReleaseLongAudit {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseLongPhaseSummary {
+    /// Canonical phase identifier (e.g. `phase0`..`phase10`).
     pub phase_id: String,
+    /// Phase verdict string from the long-audit receipt.
     pub status: String,
+    /// Test count reported for this phase.
     pub tests_executed: u64,
+    /// Typed gaps declared by this phase.
     #[serde(default)]
     pub gaps: Vec<String>,
+    /// Artifact SHA-256 digest bound to this phase, when declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_sha256: Option<String>,
+    /// Whether this phase directly executed the packaged artifact binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_exercised: Option<bool>,
 }
@@ -97,13 +132,25 @@ pub struct ReleaseLongPhaseSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactConsistency {
     /// All audited artifact-exercising phases agree on the same SHA-256 digest.
-    Match { declared: String },
+    Match {
+        /// Shared SHA-256 digest declared across all matching phases.
+        declared: String,
+    },
     /// Phases report conflicting SHA-256 digests.
-    Mismatch { reason: String },
+    Mismatch {
+        /// Explanation detailing the conflicting digests.
+        reason: String,
+    },
     /// No artifact-exercising phase declared a digest.
-    Absent { reason: String },
+    Absent {
+        /// Explanation noting the missing digest declarations.
+        reason: String,
+    },
     /// Only a subset of artifact-exercising phases declared a digest.
-    Incomplete { reason: String },
+    Incomplete {
+        /// Explanation naming the phases missing digests.
+        reason: String,
+    },
 }
 
 impl ArtifactConsistency {

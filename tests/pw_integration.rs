@@ -1333,6 +1333,12 @@ fn test_pipewire_follower_chain_ordering() {
             total_divergence, 0,
             "single-data-loop playback_thread_divergence must be zero (got startup={startup_divergence}, steady={steady_divergence})"
         );
+        println!(
+            "TEST_RESULT[follower_chain_ordering]=PASS trigger_errors={trigger_errors} \
+             steady_early={steady_early} steady_starvation={steady_starvation} \
+             steady_dropped={steady_dropped} idle_early={idle_early} \
+             idle_starvation={idle_starvation} p99_ns={effective_p99_ns} quantum_ns={quantum_ns}"
+        );
     });
 }
 
@@ -1682,6 +1688,7 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
                 !stderr.to_ascii_lowercase().contains("panic"),
                 "unexpected panic in live PipeWire session:\n{stderr}"
             );
+            println!("TEST_RESULT[non_silent_gate_transition]=PASS");
         },
     );
 }

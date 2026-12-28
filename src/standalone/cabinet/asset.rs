@@ -15,9 +15,9 @@ use std::path::Path;
 pub enum CabAssetKind {
     /// Impulse response loaded from a `.wav` file (UPOLS convolution).
     WavIr,
-    /// Neural cabinet model loaded from a `.nam` JSON file (1-in/1-out).
+    /// Neural cabinet model loaded from a `.nam` JSON file (`1-in/1-out` or `1-in/2-out`).
     NamModel,
-    /// Neural cabinet model loaded from a `.namb` binary file (1-in/1-out).
+    /// Neural cabinet model loaded from a `.namb` binary file (`1-in/1-out` or `1-in/2-out`).
     NambModel,
 }
 
@@ -55,10 +55,15 @@ impl CabAssetKind {
 /// Informational metadata extracted from a neural cabinet file (display only).
 #[derive(Debug, Clone, Default)]
 pub struct CabNamMeta {
+    /// Model architecture identifier (e.g., `WaveNet`, `LSTM`, `Linear`).
     pub architecture: String,
+    /// Optional gear category from model metadata (e.g., `cab`, `ir`).
     pub gear_type: Option<String>,
+    /// Optional manufacturer name from model metadata.
     pub gear_make: Option<String>,
+    /// Optional cabinet model name from model metadata.
     pub gear_model: Option<String>,
+    /// Native model sample rate in Hz.
     pub source_rate: u32,
 }
 
@@ -67,18 +72,28 @@ pub struct CabNamMeta {
 pub enum InitialCabSetup {
     /// Unmodified WAV IR samples + native sample rate (policy applied per rebuild).
     WavIr {
+        /// Left-channel (or mono) impulse response samples before level policy scaling.
         raw_samples: Vec<f32>,
+        /// Optional right-channel samples when loading a stereo WAV IR.
         raw_samples_r: Option<Vec<f32>>,
+        /// Effective IR level policy gain adjustment in dB.
         policy_gain_db: f32,
+        /// Native sample rate of the WAV IR in Hz.
         source_rate: u32,
+        /// Human-readable label shown in startup banner and logs.
         display_name: String,
     },
-    /// Unmodified raw bytes of a validated 1-in/1-out neural cabinet model.
+    /// Unmodified raw bytes of a validated `1-in/1-out` or `1-in/2-out` neural cabinet model.
     Nam {
+        /// Raw `.nam` or `.namb` file bytes retained for off-RT host-rate rebuilds.
         raw_bytes: Vec<u8>,
+        /// Detected neural cabinet format kind (`NamModel` or `NambModel`).
         kind: CabAssetKind,
+        /// Native model sample rate in Hz.
         source_rate: u32,
+        /// Human-readable label shown in startup banner and logs.
         display_name: String,
+        /// Display-only metadata extracted from the cabinet model.
         meta: CabNamMeta,
     },
 }

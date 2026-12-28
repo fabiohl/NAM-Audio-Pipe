@@ -30,10 +30,10 @@ This document details the automated testing architecture, verification suites, r
 - **Target Declarations (`autobins = false`)**: All binary and bench targets are declared explicitly:
   - `nam-audio-pipe` (`src/main.rs`): Production standalone audio host.
   - `io_uring_probe` (`src/bin/io_uring_probe.rs`): Standalone capability probe for Linux `io_uring`.
-  - `pgo_workload` (`src/bin/pgo_workload.rs` + `pgo_workload/{cli,models,receipt}.rs`, `required-features = ["testing"]`): Synthetic training matrix generator for PGO.
+  - `pgo_workload` (`src/bin/pgo_workload.rs` + `pgo_workload/{cli,models,receipt,runner}.rs`, `required-features = ["testing"]`): Synthetic training matrix generator for PGO.
   - `pipe_long_receipt` (`src/bin/pipe_long_receipt.rs` + `pipe_long_receipt/build_receipt.rs`, `required-features = ["testing"]`): Receipt generator and validator for `tests-long.sh`.
   - `pipe_perf_gate` (`src/bin/pipe_perf_gate.rs`): CPU topology resolver for pinning RT and benchmark execution.
-  - `ab_opt_bench` (`src/bin/ab_opt_bench.rs`, `required-features = ["testing"]`): Microarchitectural cycle evaluation harness driving the four production Pipe stages (SPA capture validation → `RtSwapHarness` DSP → recording pool → `DspBridge` playback delivery).
+  - `ab_opt_bench` (`src/bin/ab_opt_bench.rs` + `ab_opt_bench/{cli,pmu,runner}.rs`, `required-features = ["testing"]`): Microarchitectural cycle evaluation harness driving the four production Pipe stages (SPA capture validation → `RtSwapHarness` DSP → recording pool → `DspBridge` playback delivery).
   - `pipe_ab_opt` (`src/bin/pipe_ab_opt.rs`): A/B optimization ceremony verdict evaluator.
   - `rt_gate` (`benches/rt_gate.rs`, `required-features = ["testing"]`): authoritative Criterion suite for the Pipe-owned RT hot paths (`PIPE_Stage`, `PIPE_Overhead`, `PIPE_FullCycle`).
   - `multichannel_gate` (`benches/multichannel_gate.rs`, `required-features = ["testing"]`): supplementary Criterion suite for standalone `1→2` amp/cabinet policies (not part of `rt_gate`).
@@ -197,7 +197,7 @@ Each unit test verifies strict architectural invariants directly within the rele
 - **Contract**: Intercepts C-ABI PipeWire logs and routes them safely away from the real-time audio thread.
 - **Key Invariants**:
   - Non-RT threads use a fixed 1024-byte stack buffer with allocation-free UTF-8 conversion via pure-Rust Rust 1.99 variadics.
-  - Audio threads marked via TLS (`rt_log_mark`) bypass `vsnprintf` entirely: the raw format literal is copied with a bounded byte loop into a pre-allocated SPSC ring (~344 KiB) with an `rt_unformatted` flag. The drainer renders it with the `[rt-unformatted]` marker (variadic arguments are intentionally dropped), avoiding blocking `log::*` macros and libc allocation on the audio thread. Setting `NAM_PW_LOG_SYNC=1` at install time skips the ring and restores the synchronous path bit-for-bit; that mode is a diagnostic rollback and is explicitly **not** RT-safe.
+  - Audio threads marked via TLS (`rt_log_mark`) bypass `vsnprintf` entirely: the raw format literal is copied with a bounded byte loop into a pre-allocated SPSC ring (1024 records × 352 B = 352 KiB per seat) with an `rt_unformatted` flag. The drainer renders it with the `[rt-unformatted]` marker (variadic arguments are intentionally dropped), avoiding blocking `log::*` macros and libc allocation on the audio thread. Setting `NAM_PW_LOG_SYNC=1` at install time skips the ring and restores the synchronous path bit-for-bit; that mode is a diagnostic rollback and is explicitly **not** RT-safe.
 
 ---
 
@@ -250,8 +250,8 @@ Class A script. Budget: 150 lines. It runs the following steps in order and abor
 4. **Cross-target Clippy (`cross_target_check`):** On Linux x86_64/aarch64 hosts with the opposite Rust target and cross C sysroot installed (`/usr/<multiarch>/include/bits/wordsize.h`), runs `PKG_CONFIG_ALLOW_CROSS=1 cargo clippy --locked --lib --target <cross_target> -- -D warnings`; a missing target or sysroot is a declared `GAP`, never a silent pass.
 5. **Documentation (`doc`):** `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` must build with zero warnings.
 6. **SPDX headers (`spdx`):** Every tracked `.rs`, `.sh`, `.py`, `build.rs`, and `Cargo.toml` must carry `GPL-3.0-or-later` or `MIT`.
-7. **Text policies (`policies`):** Verifies documented `#[allow(...)]`/`#[expect(...)]` suppressions carry `reason = "..."` and enforces centralized `log::set_max_level`.
-8. **RT allocation scan (`rt_alloc_scan`):** Runs `utils/verify_no_rt_alloc.sh` (`utils/rt_alloc_scan.awk`) over `src/standalone/pw_host/rt_callback/`, `src/standalone/pw_host/output_pw/`, and `src/recording/pool.rs` (excluding `*_test.rs` and testing-only `harness/`).
+7. **Text policies (`policies`):** Verifies documented `#[allow(...)]`/`#[expect(...)]` suppressions carry `reason = "..."`, enforces centralized `log::set_max_level`, and rejects private governance references and internal sprint markers outside `CHANGELOG.md`.
+8. **RT allocation scan (`rt_alloc_scan`):** Runs `utils/verify_no_rt_alloc.sh` (`utils/rt_alloc_scan.awk`) over `src/standalone/pw_host/rt_callback/`, `src/standalone/pw_host/output_pw/`, `src/recording/pool/` + `src/recording/pool.rs`, `src/standalone/pw_host/stream_status/` + `src/standalone/pw_host/stream_status.rs`, and `src/standalone/pw_host/rt_log_ring/record.rs` (excluding `*_test.rs` and testing-only `harness/`).
 9. **Packaging (`packaging`):** Mandatory Flatpak/AppStream/desktop paths, plus `appstreamcli validate --no-net --strict` and `desktop-file-validate`.
 10. **Script budget (`script-budget`):** Verifies that every `utils/*.sh` script (recursive `utils/` search) declares `# Orçamento: <n>` and stays within its budget.
 
@@ -514,7 +514,7 @@ regression gate; this suite only proves the new route was actually exercised.
 
 ### 4.3 PGO Workload Coverage Matrix
 
-During Phase 2, `src/bin/pgo_workload.rs` (with `pgo_workload/{cli,models,receipt}.rs`) executes a comprehensive training matrix across all DSP kernels. Each cell drives the production streaming entry point (`capture_dsp_pipeline_streaming` with a `StreamingResampleBuffer` and a `signal_offset` that advances continuously across blocks), never the retired block-wise `capture_dsp_pipeline`:
+During Phase 2, `src/bin/pgo_workload.rs` (with `pgo_workload/{cli,models,receipt,runner}.rs`) executes a comprehensive training matrix across all DSP kernels. Each cell drives the production streaming entry point (`capture_dsp_pipeline_streaming` with a `StreamingResampleBuffer` and a `signal_offset` that advances continuously across blocks), never the retired block-wise `capture_dsp_pipeline`:
 
 | Matrix Dimension     | Evaluated Values                   | Weight Distribution                  |
 |:-------------------- |:---------------------------------- |:------------------------------------ |
@@ -523,10 +523,10 @@ During Phase 2, `src/bin/pgo_workload.rs` (with `pgo_workload/{cli,models,receip
 | **Model Topologies** | WaveNet A1, WaveNet A2, LSTM       | Equal (33.3% each)                   |
 | **Oversampling**     | Off, 2×, 4×                        | 60% / 20% / 20%                      |
 | **Cabinet IR**       | Enabled (Convolution), Bypass      | 70% / 30%                            |
-
-Each cell reads the `DspBridge` after every block through a fresh-generation reader. The receipt reports `bridge_frames` (frames published and consumed), `bridge_undelivered_blocks` and `bridge_frame_mismatch_blocks`; any undelivered block or count mismatch aborts the run. The bridge group is therefore judged on delivered frames, not on frames produced by the DSP.
 | **Noise Gate**       | Enabled, Disabled                  | 50% / 50%                            |
 | **Recording Pool**   | Enabled, Disabled                  | 50% / 50%                            |
+
+Each cell reads the `DspBridge` after every block through a fresh-generation reader. The receipt reports `bridge_frames` (frames published and consumed), `bridge_undelivered_blocks` and `bridge_frame_mismatch_blocks`; any undelivered block or count mismatch aborts the run. The bridge group is therefore judged on delivered frames, not on frames produced by the DSP.
 
 The workload generates `target/logs/pgo-workload-receipt.json`, verifying that every model topology processes at least 1,000 blocks and no DSP stage is skipped. Under `--strict`, this phase only starts after the ceremony preflight accepts the A/B receipt; an `UNOPTIMIZED` verdict bypasses PGO instrumentation and profile-use compilation (plain fallback).
 
@@ -564,12 +564,12 @@ All test commands must be executed from the root of the `./NAM-Audio-Pipe/` repo
 
 #### Dynamic Audit Details (`utils/dynamic-audit.sh`)
 
-Requires floating `nightly` (`--component miri,rust-src`) and `cargo-fuzz` (`0.13.2` in CI), plus PipeWire/libspa/clang dev libraries. On `x86_64`, `RUSTFLAGS` always carries `-Ctarget-cpu=x86-64-v3`; `llvm-symbolizer` (including versioned `llvm-symbolizer-22..18`) is auto-detected. Missing toolchain/component exits `2` through `finish` (`RESULT: FAIL`).
+Requires floating `nightly` (`--component miri,rust-src`) and `cargo-fuzz` (`0.13.2` in CI), plus PipeWire/libspa/clang dev libraries. On `x86_64`, `RUSTFLAGS` always carries `-Ctarget-cpu=x86-64-v3`; `llvm-symbolizer` (including versioned `llvm-symbolizer-22..18`) is auto-detected. Missing toolchain/component records a preflight failure (`rc=2`) and exits `1` through `finish` (`RESULT: FAIL`).
 
-- **Miri (`miri`):** Strict leak checking (no `-Zmiri-ignore-leaks` anywhere) with `-Zmiri-disable-isolation -Zmiri-strict-provenance` across `miri-pool` ($\ge 13$), `miri-bridge` ($\ge 1$), `miri-aliasing` ($\ge 4$), `miri-aliasing-tb` ($\ge 4$, `-Zmiri-tree-borrows`), `miri-trigger` ($\ge 7$), and `miri-rt-panic` ($\ge 7$). Excluded due to Miri interpreter limitations (covered by ASan/TSan): `bridge::tests` (`madvise MADV_DONTFORK`), `rt_log_ring` (`Command::output`), `stream_status` (>5 min interpreter time), and `output_pw_test` (`pipewire::init` FFI).
+- **Miri (`miri`):** Strict leak checking (no `-Zmiri-ignore-leaks` anywhere) with `-Zmiri-disable-isolation -Zmiri-strict-provenance` across `miri-pool` ($\ge 13$, 8 sequential `-Zmiri-seed` runs `0..7`), `miri-bridge` ($\ge 1$, 8 seeds), `miri-aliasing` ($\ge 4$, 8 seeds), `miri-aliasing-tb` ($\ge 4$, `-Zmiri-tree-borrows`), `miri-trigger` ($\ge 7$), and `miri-rt-panic` ($\ge 7$). Excluded due to Miri interpreter limitations (covered by ASan/TSan): `bridge::tests` (`madvise MADV_DONTFORK`), `rt_log_ring` (`Command::output`), `stream_status` (>5 min interpreter time), and `output_pw_test` (`pipewire::init` FFI).
 - **ASan (`asan`):** 7 targets under `-Zbuild-std -Zsanitizer=address` (`detect_leaks=0`, zero suppressions): `asan-rt-callback` ($\ge 139$), `asan-output-pw` ($\ge 48$), `asan-swap-stress` ($\ge 5$), `asan-service-resilience` ($\ge 4$), `asan-resampler-rates` ($\ge 3$), `asan-aliasing` ($\ge 4$), and `asan-cabinet-slot` ($\ge 5$). `tests/recording.rs` is omitted because all 7 tests are `#[ignore]` (requires `io_uring` + `PrivatePipewire`).
-- **TSan (`tsan`):** 6 targets under `-Zbuild-std -Zsanitizer=thread` and `setarch <arch> -R`, **zero suppressions** (zero data races, including the 5 `fence()` sites): `tsan-pool` ($\ge 14$), `tsan-pw-host` ($\ge 424$), `tsan-swap-stress` ($\ge 5$), `tsan-service-resilience` ($\ge 4$), `tsan-recording-faults` ($\ge 3$), and `tsan-aliasing` ($\ge 4$).
-- **Fuzz (`fuzz/`):** 3 `cargo-fuzz` targets with curated seeds (`fuzz/seeds/`) and dictionaries (`fuzz/dict/`), bounded by `-max_len=65536 -rss_limit_mb=2048 -timeout=10`: `fuzz_cli_args` (`cli_args.dict`), `fuzz_cab_asset` (`cab_asset.dict`), and `fuzz_pw_log_and_metadata` (`pw_log_meta.dict`). Note: when publishing `NeuralAmpModeler-rs` to `crates.io`, remove `[patch.crates-io]` from **both** `Cargo.toml` and `fuzz/Cargo.toml`.
+- **TSan (`tsan`):** 7 targets under `-Zbuild-std -Zsanitizer=thread` and `setarch <arch> -R`, **zero suppressions** (no `utils/tsan-suppressions.txt` present; zero data races, including the 5 `fence()` sites): `tsan-pool` ($\ge 14$), `tsan-pw-host` ($\ge 424$), `tsan-swap-stress` ($\ge 5$), `tsan-service-resilience` ($\ge 4$), `tsan-recording-faults` ($\ge 3$), `tsan-aliasing` ($\ge 4$), and `tsan-rt-concurrency` ($\ge 2$, `--test rt_metrics concurrent_ -- --include-ignored --test-threads=1`, 300 s timeout).
+- **Fuzz (`fuzz/`):** 3 `cargo-fuzz` targets with curated seeds (`fuzz/seeds/`) and dictionaries (`fuzz/dict/`), bounded by `-max_len=65536 -rss_limit_mb=2048 -timeout=10`: `fuzz_cli_args` (`cli_args.dict`), `fuzz_cab_asset` (`cab_asset.dict`), and `fuzz_pw_log_and_metadata` (`pw_log_meta.dict`). Note: `Cargo.toml` already consumes `NeuralAmpModeler-rs` `5.0.0` from `crates.io`; `fuzz/Cargo.toml` still carries `[patch.crates-io]` pointing at the local sibling checkout.
 - **Measured durations (Ubuntu 26.04, `x86-64-v3`, floating `nightly`):** `asan` cold `199s`, `tsan` cold `122s` + `44s`, `fuzz` (3 targets × 60s, cold) `537s` + `61s`, full `scope=full` warm cache `693s`.
 
 ### 5.2 Direct Command Cheat Sheet
@@ -736,7 +736,7 @@ All automation scripts in `utils/` follow a lean, predictable contract designed 
 | **Class A — Interactive**     | `lints.sh`, `tests-quick.sh`, `perf-contract.sh`          | `set -euo pipefail`; aborts on first failure; `ERR` trap emits `RESULT: FAIL`.                      | Real-time developer loops; immediate failure conserves cycles.        |
 | **Class B — Decoupled Audit** | `tests-long.sh`                                           | `set -o pipefail` (no `-e`, no `-u`); every phase records its status; exit `1` if any phase failed. | Pre-release audits collect all phase evidence without aborting early. |
 | **Class C — Build**           | `build-release.sh`                                        | `set -euo pipefail`; aborts on first failure.                                                       | An intermediate build failure invalidates all downstream artifacts.   |
-| **Class D — Manual Tool**     | `dynamic-audit.sh`, `verify_no_rt_alloc.sh`, `mod-update.sh` | `set -euo pipefail`.                                                                                | Operator-supervised, opt-in tools.                                    |
+| **Class D — Manual Tool**     | `ab-opt-ceremony.sh`, `dynamic-audit.sh`, `verify_no_rt_alloc.sh`, `mod-update.sh` | `set -euo pipefail`.                                                                                | Operator-supervised, opt-in tools.                                    |
 
 ### 7.2 Output Protocol & Carrier Lifecycle (`utils/_lib.sh`)
 

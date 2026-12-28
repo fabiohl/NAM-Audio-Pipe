@@ -69,6 +69,12 @@ struct ContractProvenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     avx512_feature_active: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    engine_checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     engine_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     engine_dirty: Option<bool>,
@@ -231,128 +237,11 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         }
     };
 
-    if let Some(reason) = baseline_dirty_reason(&contract.provenance) {
-        eprintln!("CONTRACT: status=NOT_VERIFIED reason={reason}");
-        return 3;
+    if let Err(code) = verify_contract_environment(&contract, env_probe) {
+        return code;
     }
 
-    let expected_hw = effective_hardware_class(env_probe);
-    if contract.provenance.hardware_class != expected_hw {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=hardware_class_mismatch expected={} actual={}",
-            contract.provenance.hardware_class, expected_hw
-        );
-        return 3;
-    }
-
-    if !contract.provenance.cpu_model.is_empty() && env_probe.cpu_model.is_empty() {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=cpu_model_missing expected={} actual=<empty>",
-            contract.provenance.cpu_model
-        );
-        return 3;
-    }
-
-    if !contract.provenance.cpu_model.is_empty()
-        && !env_probe.cpu_model.is_empty()
-        && contract.provenance.cpu_model != env_probe.cpu_model
-    {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=cpu_model_mismatch expected={} actual={}",
-            contract.provenance.cpu_model, env_probe.cpu_model
-        );
-        return 3;
-    }
-
-    if let Some(expected_avx512) = contract.provenance.avx512_feature_active
-        && expected_avx512 != SIMD_MATH.is_avx512
-    {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=avx512_feature_mismatch expected={} actual={}",
-            expected_avx512, SIMD_MATH.is_avx512
-        );
-        return 3;
-    }
-
-    if let Some(expected_backend) = contract.provenance.engine_backend.as_deref() {
-        if expected_backend != SIMD_MATH.name {
-            eprintln!(
-                "CONTRACT: status=NOT_VERIFIED reason=engine_backend_mismatch expected={} actual={}",
-                expected_backend, SIMD_MATH.name
-            );
-            return 3;
-        }
-    } else {
-        eprintln!("CONTRACT: WARN engine_backend=missing_in_baseline");
-    }
-
-    let active_isa = detect_active_isa(env_probe);
-    let contract_isa = if contract.provenance.effective_isa.trim().is_empty() {
-        "unknown"
-    } else {
-        contract.provenance.effective_isa.as_str()
-    };
-    if isa_family_incompatible(contract_isa, &active_isa) {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=effective_isa_mismatch expected={} actual={}",
-            contract_isa, active_isa
-        );
-        return 3;
-    }
-
-    if !contract.provenance.cargo_profile.trim().is_empty()
-        && contract.provenance.cargo_profile.trim() != "bench"
-    {
-        eprintln!(
-            "CONTRACT: status=NOT_VERIFIED reason=cargo_profile_mismatch expected={} actual=bench",
-            contract.provenance.cargo_profile
-        );
-        return 3;
-    }
-
-    match check_rustc_compatibility(&contract.provenance.rustc, Some(&env_probe.rustc_version)) {
-        RustcCompatibility::Match => {}
-        RustcCompatibility::Drift { contract, report } => {
-            eprintln!("CONTRACT: WARN rustc_drift expected=\"{contract}\" actual=\"{report}\"");
-        }
-        RustcCompatibility::MissingReport => {
-            eprintln!(
-                "CONTRACT: status=NOT_VERIFIED reason=rustc_missing expected=\"{}\" actual=\"{}\"",
-                contract.provenance.rustc, env_probe.rustc_version
-            );
-            return 3;
-        }
-    }
-
-    let engine_id = resolve_engine_identity(Path::new("."));
-    let engine_prov =
-        extract_engine_provenance(Path::new("Cargo.lock")).with_identity(engine_id.clone());
-    let baseline_commit = contract
-        .provenance
-        .engine_commit
-        .as_deref()
-        .unwrap_or("missing");
-    let current_commit = engine_id.resolved_commit.as_deref().unwrap_or("unknown");
-    eprintln!(
-        "CONTRACT: engine_commit={} baseline_engine_commit={} engine_dirty={:?}",
-        current_commit, baseline_commit, engine_id.resolved_dirty
-    );
-    if contract.provenance.engine_commit.is_none() {
-        eprintln!("CONTRACT: WARN engine_commit=missing_in_baseline");
-    } else if baseline_commit != current_commit {
-        eprintln!(
-            "CONTRACT: WARN engine_commit_drift expected=\"{baseline_commit}\" actual=\"{current_commit}\""
-        );
-    }
-    if engine_id.resolved_dirty == Some(true) {
-        eprintln!("CONTRACT: WARN engine_dirty=true (results reflect uncommitted engine changes)");
-    }
-    if !engine_prov.is_pinned() {
-        eprintln!(
-            "CONTRACT: WARN engine_unpinned dependency_type={} pinned={:?} resolved={:?}",
-            engine_prov.dependency_type, engine_prov.pinned_commit, engine_prov.resolved_commit
-        );
-    }
+    report_engine_provenance_for_check(&contract.provenance);
 
     if env_probe.frequency_governor != "performance" {
         eprintln!(
@@ -369,6 +258,184 @@ fn run_check(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
         }
     };
 
+    compare_and_report_measurements(&contract, &measured, contract_path)
+}
+
+fn verify_contract_environment(contract: &PerfContract, env_probe: &EnvProbe) -> Result<(), i32> {
+    if let Some(reason) = baseline_dirty_reason(&contract.provenance) {
+        eprintln!("CONTRACT: status=NOT_VERIFIED reason={reason}");
+        return Err(3);
+    }
+
+    let expected_hw = effective_hardware_class(env_probe);
+    if contract.provenance.hardware_class != expected_hw {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=hardware_class_mismatch expected={} actual={}",
+            contract.provenance.hardware_class, expected_hw
+        );
+        return Err(3);
+    }
+
+    if !contract.provenance.cpu_model.is_empty() && env_probe.cpu_model.is_empty() {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=cpu_model_missing expected={} actual=<empty>",
+            contract.provenance.cpu_model
+        );
+        return Err(3);
+    }
+
+    if !contract.provenance.cpu_model.is_empty()
+        && !env_probe.cpu_model.is_empty()
+        && contract.provenance.cpu_model != env_probe.cpu_model
+    {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=cpu_model_mismatch expected={} actual={}",
+            contract.provenance.cpu_model, env_probe.cpu_model
+        );
+        return Err(3);
+    }
+
+    if let Some(expected_avx512) = contract.provenance.avx512_feature_active
+        && expected_avx512 != SIMD_MATH.is_avx512
+    {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=avx512_feature_mismatch expected={} actual={}",
+            expected_avx512, SIMD_MATH.is_avx512
+        );
+        return Err(3);
+    }
+
+    if let Some(expected_backend) = contract.provenance.engine_backend.as_deref() {
+        if expected_backend != SIMD_MATH.name {
+            eprintln!(
+                "CONTRACT: status=NOT_VERIFIED reason=engine_backend_mismatch expected={} actual={}",
+                expected_backend, SIMD_MATH.name
+            );
+            return Err(3);
+        }
+    } else {
+        eprintln!("CONTRACT: WARN engine_backend=missing_in_baseline");
+    }
+
+    let active_isa = detect_active_isa(env_probe);
+    let contract_isa = if contract.provenance.effective_isa.trim().is_empty() {
+        "unknown"
+    } else {
+        contract.provenance.effective_isa.as_str()
+    };
+    if isa_family_incompatible(contract_isa, &active_isa) {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=effective_isa_mismatch expected={} actual={}",
+            contract_isa, active_isa
+        );
+        return Err(3);
+    }
+
+    if !contract.provenance.cargo_profile.trim().is_empty()
+        && contract.provenance.cargo_profile.trim() != "bench"
+    {
+        eprintln!(
+            "CONTRACT: status=NOT_VERIFIED reason=cargo_profile_mismatch expected={} actual=bench",
+            contract.provenance.cargo_profile
+        );
+        return Err(3);
+    }
+
+    match check_rustc_compatibility(&contract.provenance.rustc, Some(&env_probe.rustc_version)) {
+        RustcCompatibility::Match => {}
+        RustcCompatibility::Drift { contract, report } => {
+            eprintln!("CONTRACT: WARN rustc_drift expected=\"{contract}\" actual=\"{report}\"");
+        }
+        RustcCompatibility::MissingReport => {
+            eprintln!(
+                "CONTRACT: status=NOT_VERIFIED reason=rustc_missing expected=\"{}\" actual=\"{}\"",
+                contract.provenance.rustc, env_probe.rustc_version
+            );
+            return Err(3);
+        }
+    }
+
+    Ok(())
+}
+
+fn format_engine_provenance_lines(
+    prov: &ContractProvenance,
+    engine_prov: &nam_audio_pipe::receipt::build::EngineProvenance,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if engine_prov.dependency_type == "crates.io" {
+        let checksum = engine_prov.checksum.as_deref().unwrap_or("missing");
+        let short_sum = &checksum[..checksum.len().min(12)];
+        lines.push(format!(
+            "CONTRACT: engine_source=crates.io engine_version={} engine_checksum={checksum}",
+            engine_prov.version
+        ));
+        if let Some(expected_ver) = prov.engine_version.as_deref() {
+            if expected_ver != engine_prov.version {
+                lines.push(format!(
+                    "CONTRACT: WARN engine_version_drift expected=\"{expected_ver}\" actual=\"{}\"",
+                    engine_prov.version
+                ));
+            }
+        } else if let Some(base_commit) = prov.engine_commit.as_deref() {
+            lines.push(format!(
+                "CONTRACT: WARN engine_source_transition baseline_engine_commit=\"{base_commit}\" current=\"crates.io@{}:{short_sum}\"",
+                engine_prov.version
+            ));
+        } else {
+            lines.push("CONTRACT: WARN engine_version=missing_in_baseline".to_string());
+        }
+        if let Some(expected_sum) = prov.engine_checksum.as_deref()
+            && expected_sum != checksum
+        {
+            lines.push(format!(
+                "CONTRACT: WARN engine_checksum_drift expected=\"{expected_sum}\" actual=\"{checksum}\""
+            ));
+        }
+        return lines;
+    }
+
+    let baseline_commit = prov.engine_commit.as_deref().unwrap_or("missing");
+    let current_commit = engine_prov.resolved_commit.as_deref().unwrap_or("unknown");
+    lines.push(format!(
+        "CONTRACT: engine_commit={} baseline_engine_commit={} engine_dirty={:?}",
+        current_commit, baseline_commit, engine_prov.resolved_dirty
+    ));
+    if prov.engine_commit.is_none() {
+        lines.push("CONTRACT: WARN engine_commit=missing_in_baseline".to_string());
+    } else if baseline_commit != current_commit {
+        lines.push(format!(
+            "CONTRACT: WARN engine_commit_drift expected=\"{baseline_commit}\" actual=\"{current_commit}\""
+        ));
+    }
+    if engine_prov.resolved_dirty == Some(true) {
+        lines.push(
+            "CONTRACT: WARN engine_dirty=true (results reflect uncommitted engine changes)"
+                .to_string(),
+        );
+    }
+    if !engine_prov.is_pinned() {
+        lines.push(format!(
+            "CONTRACT: WARN engine_unpinned dependency_type={} pinned={:?} resolved={:?}",
+            engine_prov.dependency_type, engine_prov.pinned_commit, engine_prov.resolved_commit
+        ));
+    }
+    lines
+}
+
+fn report_engine_provenance_for_check(prov: &ContractProvenance) {
+    let engine_id = resolve_engine_identity(Path::new("."));
+    let engine_prov = extract_engine_provenance(Path::new("Cargo.lock")).with_identity(engine_id);
+    for line in format_engine_provenance_lines(prov, &engine_prov) {
+        eprintln!("{line}");
+    }
+}
+
+fn compare_and_report_measurements(
+    contract: &PerfContract,
+    measured: &BTreeMap<String, f64>,
+    contract_path: &Path,
+) -> i32 {
     let mut regressed = Vec::new();
     let mut missing = Vec::new();
 
@@ -503,8 +570,11 @@ fn run_save(contract_path: &Path, env_probe: &EnvProbe) -> i32 {
             frequency_governor: env_probe.frequency_governor.clone(),
             engine_backend: Some(SIMD_MATH.name.to_string()),
             avx512_feature_active: Some(SIMD_MATH.is_avx512),
-            engine_commit: engine_id.resolved_commit,
-            engine_dirty: engine_id.resolved_dirty,
+            engine_source: Some(engine_prov.dependency_type.clone()),
+            engine_version: Some(engine_prov.version.clone()),
+            engine_checksum: engine_prov.checksum.clone(),
+            engine_commit: engine_prov.resolved_commit.clone(),
+            engine_dirty: engine_prov.resolved_dirty,
         },
         envelopes: ContractEnvelopes {
             latency_mult: DEFAULT_LATENCY_MULT,

@@ -178,7 +178,7 @@ fn test_harness_rate_sync_idempotence_and_supersession() {
     );
 }
 
-/// Verifies return to active rate ("retorno à taxa vigente") in RtSwapHarness.
+/// Verifies returning to the active sample rate in `RtSwapHarness`.
 #[test]
 fn test_harness_return_to_active_rate() {
     let (_producer, mut rt_side) = RtSwapHarness::new(48000, 48000)

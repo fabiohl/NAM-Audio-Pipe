@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
+//! Fixed-size, zero-allocation log record carried across the PipeWire RT SPSC ring.
+
 use pipewire::spa::sys::spa_log_level;
 use std::ffi::c_char;
 

@@ -24,7 +24,10 @@ pub enum BackendState {
     /// At least one stream is streaming and audio is expected.
     Running,
     /// Backend alive but degraded (e.g. SPA format contract violated — audio muted).
-    Degraded { reason: String },
+    Degraded {
+        /// Diagnostic description of the degradation condition.
+        reason: String,
+    },
     /// A bounded reconnect cycle is in progress: the backend lost connectivity
     /// and the host is waiting the backoff before the next stream re-instantiation attempt.
     Reconnecting {

@@ -154,6 +154,7 @@ pub fn rt_is_current_thread_capture() -> bool {
     RT_MARK.with(Cell::get) && !PLAYBACK_ROLE.with(Cell::get)
 }
 
+/// `true` on any thread holding an RT log role (capture or playback).
 #[inline]
 pub fn rt_is_current_thread_marked() -> bool {
     RT_MARK.with(Cell::get)

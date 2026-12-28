@@ -1,63 +1,106 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Map, Value, json};
 
 use super::metrics::{
-    BOLT_MAX_TAIL_REGRESSION_PCT, MARGIN_EPSILON, PROMOTION_MARGIN_PCT, TOPOLOGIES, envelope,
-    extract_metrics_map, mean_topology_gains, median_topology_num, pmu_gains, pmu_gains_topology,
-    require_full_coverage, variant_doc,
+    BOLT_MAX_TAIL_REGRESSION_PCT, MARGIN_EPSILON, PROMOTION_MARGIN_PCT, RunMetrics, TOPOLOGIES,
+    envelope, extract_metrics_map, mean_topology_gains, median_topology_num, pmu_gains,
+    pmu_gains_topology, require_full_coverage, variant_doc,
 };
 use super::provenance::{CeremonyBoltLbr, CeremonyProvenance};
 
 /// Per-topology comparison metrics across plain, PGO, and optional PGO+BOLT variants.
 #[derive(Debug, Clone)]
 pub struct TopologyEval {
+    /// Canonical topology identifier (e.g. `wavenet_a1`, `wavenet_a2`, `lstm`).
     pub topology: String,
+    /// Median p99 cycles for the plain release build.
     pub plain_p99: f64,
+    /// Median max cycles for the plain release build.
     pub plain_max: f64,
+    /// Median mean cycles for the plain release build.
     pub plain_mean: f64,
+    /// Median p99 cycles for the PGO build.
     pub pgo_p99: f64,
+    /// Median max cycles for the PGO build.
     pub pgo_max: f64,
+    /// Median mean cycles for the PGO build.
     pub pgo_mean: f64,
+    /// Median p99 cycles for the PGO+BOLT build, when evaluated.
     pub bolt_p99: Option<f64>,
+    /// Median max cycles for the PGO+BOLT build, when evaluated.
     pub bolt_max: Option<f64>,
+    /// Median mean cycles for the PGO+BOLT build, when evaluated.
     pub bolt_mean: Option<f64>,
+    /// Relative p99 change for PGO vs plain: `(new - old) / old * 100` (negative is faster).
     pub pgo_gain_pct_p99: f64,
+    /// Relative max change for PGO vs plain: `(new - old) / old * 100` (negative is faster).
     pub pgo_gain_pct_max: f64,
+    /// Relative mean change for PGO vs plain: `(new - old) / old * 100` (negative is faster).
     pub pgo_gain_pct_mean: f64,
+    /// Relative p99 change for PGO+BOLT vs PGO: `(new - old) / old * 100` (negative is faster).
     pub bolt_gain_pct_p99: Option<f64>,
+    /// Relative max change for PGO+BOLT vs PGO: `(new - old) / old * 100` (negative is faster).
     pub bolt_gain_pct_max: Option<f64>,
+    /// Relative mean change for PGO+BOLT vs PGO: `(new - old) / old * 100` (negative is faster).
     pub bolt_gain_pct_mean: Option<f64>,
+    /// Relative p99 change for PGO+BOLT vs plain: `(new - old) / old * 100` (negative is faster).
     pub bolt_vs_plain_gain_pct_p99: Option<f64>,
+    /// Whether PGO beat plain by at least `PROMOTION_MARGIN_PCT` on p99.
     pub pgo_promoted: bool,
+    /// Whether PGO+BOLT beat PGO by at least `PROMOTION_MARGIN_PCT` on p99.
     pub bolt_promoted: bool,
+    /// Whether PGO+BOLT beat plain by at least `PROMOTION_MARGIN_PCT` on p99.
     pub bolt_vs_plain_promoted: bool,
 }
 
 /// Final aggregated A/B ceremony verdict, topology evaluations, and serialized JSON receipt.
 #[derive(Debug, Clone)]
 pub struct AbOptDecision {
+    /// Complete JSON receipt object ready for writing to `ab-opt-ceremony-receipt.json`.
     pub doc: Map<String, Value>,
+    /// Promotion verdict string (`PGO+BOLT`, `PGO-ONLY`, or `UNOPTIMIZED`).
     pub verdict: String,
+    /// Machine-readable reason code justifying `verdict`.
     pub verdict_reason: String,
+    /// Human-readable rollback or fallback explanation (empty when promoted).
     pub rollback: String,
+    /// Envelope p99 cycles across topologies for the plain build.
     pub plain_p99: f64,
+    /// Envelope max cycles across topologies for the plain build.
     pub plain_max: f64,
+    /// Envelope p99 cycles across topologies for the PGO build.
     pub pgo_p99: f64,
+    /// Envelope max cycles across topologies for the PGO build.
     pub pgo_max: f64,
+    /// Envelope p99 cycles across topologies for the PGO+BOLT build, when evaluated.
     pub bolt_p99: Option<f64>,
+    /// Envelope max cycles across topologies for the PGO+BOLT build, when evaluated.
     pub bolt_max: Option<f64>,
+    /// Aggregated cycle delta summary for PGO vs plain.
     pub pgo_gain: Map<String, Value>,
+    /// Aggregated PMU counter delta summary for PGO vs plain.
     pub pmu_pgo_gain: Map<String, Value>,
+    /// Aggregated cycle delta summary for PGO+BOLT vs PGO, when evaluated.
     pub bolt_gain: Option<Map<String, Value>>,
+    /// Aggregated PMU counter delta summary for PGO+BOLT vs PGO, when evaluated.
     pub pmu_bolt_gain: Option<Map<String, Value>>,
+    /// Worst per-run BOLT p99 improvement percentage: `(old - new) / old * 100` (positive is faster).
     pub min_bolt_gain_pct: Option<f64>,
+    /// Worst per-run BOLT max improvement percentage: `(old - new) / old * 100` (positive is faster).
     pub min_bolt_max_gain_pct: Option<f64>,
+    /// Whether the chosen optimization tier met the promotion rule across all topologies.
     pub effective_reproducible_gain: bool,
+    /// Whether PGO+BOLT met the promotion rule across all topologies.
     pub bolt_reproducible_gain: bool,
+    /// Per-topology comparison breakdown used to derive `verdict`.
     pub topologies: Vec<TopologyEval>,
+    /// Optional environment and git provenance attached to the ceremony receipt.
     pub provenance: Option<CeremonyProvenance>,
+    /// Optional BOLT branch-sampling evidence attached to the ceremony receipt.
     pub bolt_lbr: Option<CeremonyBoltLbr>,
 }
 
@@ -107,164 +150,10 @@ pub fn evaluate_ceremony(
     // Per-topology aggregation and formal promotion evaluation (1.0% margin)
     let mut topologies_doc = Map::new();
     let mut topology_evals = Vec::new();
-
     for topo in TOPOLOGIES {
-        let pl_p99 = median_topology_num(plain, topo, "p99")
-            .ok_or_else(|| format!("plain receipt is missing topology '{topo}' p99"))?;
-        let pl_max = median_topology_num(plain, topo, "max")
-            .ok_or_else(|| format!("plain receipt is missing topology '{topo}' max"))?;
-        let pl_mean = median_topology_num(plain, topo, "mean")
-            .ok_or_else(|| format!("plain receipt is missing topology '{topo}' mean"))?;
-
-        let pg_p99 = median_topology_num(pgo, topo, "p99")
-            .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' p99"))?;
-        let pg_max = median_topology_num(pgo, topo, "max")
-            .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' max"))?;
-        let pg_mean = median_topology_num(pgo, topo, "mean")
-            .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' mean"))?;
-
-        let bt_p99 = bolt_applied
-            .then(|| median_topology_num(bolt, topo, "p99"))
-            .flatten();
-        let bt_max = bolt_applied
-            .then(|| median_topology_num(bolt, topo, "max"))
-            .flatten();
-        let bt_mean = bolt_applied
-            .then(|| median_topology_num(bolt, topo, "mean"))
-            .flatten();
-
-        // gain_pct = (new - old) / old * 100: negative means improvement
-        // (fewer cycles). improvement_pct = (old - new) / old * 100 and must
-        // reach PROMOTION_MARGIN_PCT on every topology to promote.
-        let pgo_gain_pct_p99 = (pg_p99 - pl_p99) / pl_p99 * 100.0;
-        let pgo_gain_pct_max = (pg_max - pl_max) / pl_max * 100.0;
-        let pgo_gain_pct_mean = (pg_mean - pl_mean) / pl_mean * 100.0;
-
-        let pgo_improvement_p99 = (pl_p99 - pg_p99) / pl_p99 * 100.0;
-        let pgo_promoted = pgo_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
-
-        let (
-            bolt_gain_pct_p99,
-            bolt_gain_pct_max,
-            bolt_gain_pct_mean,
-            bolt_promoted,
-            bolt_vs_plain_gain_pct_p99,
-            bolt_vs_plain_promoted,
-        ) = if let (Some(bp99), Some(bmax), Some(bmean)) = (bt_p99, bt_max, bt_mean) {
-            let gain_p99 = (bp99 - pg_p99) / pg_p99 * 100.0;
-            let gain_max = (bmax - pg_max) / pg_max * 100.0;
-            let gain_mean = (bmean - pg_mean) / pg_mean * 100.0;
-            let improvement_p99 = (pg_p99 - bp99) / pg_p99 * 100.0;
-            let promoted = improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
-            let vs_plain_gain_p99 = (bp99 - pl_p99) / pl_p99 * 100.0;
-            let vs_plain_improvement_p99 = (pl_p99 - bp99) / pl_p99 * 100.0;
-            let vs_plain_promoted =
-                vs_plain_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
-            (
-                Some(gain_p99),
-                Some(gain_max),
-                Some(gain_mean),
-                promoted,
-                Some(vs_plain_gain_p99),
-                vs_plain_promoted,
-            )
-        } else {
-            (None, None, None, false, None, false)
-        };
-
-        let mut topo_entry = Map::new();
-        let mut topo_vars = Map::new();
-        topo_vars.insert(
-            "plain".to_string(),
-            json!({
-                "median_p99_cycles": pl_p99.round() as u64,
-                "median_max_cycles": pl_max.round() as u64,
-                "median_mean_cycles": pl_mean,
-            }),
-        );
-        topo_vars.insert(
-            "pgo".to_string(),
-            json!({
-                "median_p99_cycles": pg_p99.round() as u64,
-                "median_max_cycles": pg_max.round() as u64,
-                "median_mean_cycles": pg_mean,
-            }),
-        );
-        if bolt_applied {
-            topo_vars.insert(
-                "pgo+bolt".to_string(),
-                json!({
-                    "median_p99_cycles": bt_p99.map(|v| v.round() as u64),
-                    "median_max_cycles": bt_max.map(|v| v.round() as u64),
-                    "median_mean_cycles": bt_mean,
-                }),
-            );
-        }
-        topo_entry.insert("variants".to_string(), Value::Object(topo_vars));
-        topo_entry.insert(
-            "pgo_gain_pct".to_string(),
-            json!({
-                "p99": pgo_gain_pct_p99,
-                "max": pgo_gain_pct_max,
-                "mean": pgo_gain_pct_mean,
-            }),
-        );
-        topo_entry.insert(
-            "pmu_pgo_gain_pct".to_string(),
-            Value::Object(pmu_gains_topology(plain, pgo, topo)),
-        );
-        if bolt_applied {
-            topo_entry.insert(
-                "bolt_gain_pct".to_string(),
-                json!({
-                    "p99": bolt_gain_pct_p99,
-                    "max": bolt_gain_pct_max,
-                    "mean": bolt_gain_pct_mean,
-                }),
-            );
-            topo_entry.insert(
-                "pmu_bolt_gain_pct".to_string(),
-                Value::Object(pmu_gains_topology(pgo, bolt, topo)),
-            );
-            topo_entry.insert(
-                "bolt_vs_plain_gain_pct".to_string(),
-                json!({
-                    "p99": bolt_vs_plain_gain_pct_p99,
-                }),
-            );
-        }
-        topo_entry.insert("pgo_promoted".to_string(), json!(pgo_promoted));
-        topo_entry.insert("bolt_promoted".to_string(), json!(bolt_promoted));
-        if bolt_applied {
-            topo_entry.insert(
-                "bolt_vs_plain_promoted".to_string(),
-                json!(bolt_vs_plain_promoted),
-            );
-        }
-
-        topologies_doc.insert(topo.to_string(), Value::Object(topo_entry));
-        topology_evals.push(TopologyEval {
-            topology: topo.to_string(),
-            plain_p99: pl_p99,
-            plain_max: pl_max,
-            plain_mean: pl_mean,
-            pgo_p99: pg_p99,
-            pgo_max: pg_max,
-            pgo_mean: pg_mean,
-            bolt_p99: bt_p99,
-            bolt_max: bt_max,
-            bolt_mean: bt_mean,
-            pgo_gain_pct_p99,
-            pgo_gain_pct_max,
-            pgo_gain_pct_mean,
-            bolt_gain_pct_p99,
-            bolt_gain_pct_max,
-            bolt_gain_pct_mean,
-            bolt_vs_plain_gain_pct_p99,
-            pgo_promoted,
-            bolt_promoted,
-            bolt_vs_plain_promoted,
-        });
+        let (topo_entry, eval) = evaluate_topology(topo, plain, pgo, bolt, bolt_applied)?;
+        topologies_doc.insert(topo.to_string(), topo_entry);
+        topology_evals.push(eval);
     }
 
     let pgo_gain = mean_topology_gains(&topology_evals, false);
@@ -294,7 +183,250 @@ pub fn evaluate_ceremony(
         bolt_applied && topology_evals.iter().any(|e| e.bolt_vs_plain_promoted);
     let all_bolt_vs_plain_promoted = no_bolt_vs_plain_regression && any_bolt_vs_plain_promoted;
 
-    // Ledger records per-run diagnostic information
+    let LedgerSummary {
+        ledger,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+    } = build_ledger(&plain_map, &pgo_map, &bolt_map, runs)?;
+
+    let (verdict, verdict_reason, rollback) = decide_verdict(
+        &topology_evals,
+        bolt_applied,
+        all_pgo_promoted,
+        all_bolt_promoted,
+        all_bolt_vs_plain_promoted,
+    );
+
+    let effective_reproducible_gain = all_pgo_promoted || all_bolt_vs_plain_promoted;
+    let bolt_reproducible_gain =
+        all_bolt_promoted || (!all_pgo_promoted && all_bolt_vs_plain_promoted);
+
+    let doc = build_receipt_doc(
+        runs,
+        bolt_applied,
+        &verdict,
+        &verdict_reason,
+        topologies_doc,
+        variants,
+        &pgo_gain,
+        &pmu_pgo_gain,
+        bolt_gain.as_ref(),
+        pmu_bolt_gain.as_ref(),
+        ledger,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+        bolt_reproducible_gain,
+        effective_reproducible_gain,
+        bolt_cause,
+        provenance.as_ref(),
+        bolt_lbr.as_ref(),
+        &rollback,
+    );
+
+    Ok(AbOptDecision {
+        doc,
+        verdict,
+        verdict_reason,
+        rollback,
+        plain_p99,
+        plain_max,
+        pgo_p99,
+        pgo_max,
+        bolt_p99,
+        bolt_max,
+        pgo_gain,
+        pmu_pgo_gain,
+        bolt_gain,
+        pmu_bolt_gain,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+        effective_reproducible_gain,
+        bolt_reproducible_gain,
+        topologies: topology_evals,
+        provenance,
+        bolt_lbr,
+    })
+}
+
+fn evaluate_topology(
+    topo: &str,
+    plain: &[Value],
+    pgo: &[Value],
+    bolt: &[Value],
+    bolt_applied: bool,
+) -> Result<(Value, TopologyEval), String> {
+    let pl_p99 = median_topology_num(plain, topo, "p99")
+        .ok_or_else(|| format!("plain receipt is missing topology '{topo}' p99"))?;
+    let pl_max = median_topology_num(plain, topo, "max")
+        .ok_or_else(|| format!("plain receipt is missing topology '{topo}' max"))?;
+    let pl_mean = median_topology_num(plain, topo, "mean")
+        .ok_or_else(|| format!("plain receipt is missing topology '{topo}' mean"))?;
+
+    let pg_p99 = median_topology_num(pgo, topo, "p99")
+        .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' p99"))?;
+    let pg_max = median_topology_num(pgo, topo, "max")
+        .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' max"))?;
+    let pg_mean = median_topology_num(pgo, topo, "mean")
+        .ok_or_else(|| format!("pgo receipt is missing topology '{topo}' mean"))?;
+
+    let bt_p99 = bolt_applied
+        .then(|| median_topology_num(bolt, topo, "p99"))
+        .flatten();
+    let bt_max = bolt_applied
+        .then(|| median_topology_num(bolt, topo, "max"))
+        .flatten();
+    let bt_mean = bolt_applied
+        .then(|| median_topology_num(bolt, topo, "mean"))
+        .flatten();
+
+    // gain_pct = (new - old) / old * 100: negative means improvement
+    // (fewer cycles). improvement_pct = (old - new) / old * 100 and must
+    // reach PROMOTION_MARGIN_PCT on every topology to promote.
+    let pgo_gain_pct_p99 = (pg_p99 - pl_p99) / pl_p99 * 100.0;
+    let pgo_gain_pct_max = (pg_max - pl_max) / pl_max * 100.0;
+    let pgo_gain_pct_mean = (pg_mean - pl_mean) / pl_mean * 100.0;
+
+    let pgo_improvement_p99 = (pl_p99 - pg_p99) / pl_p99 * 100.0;
+    let pgo_promoted = pgo_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+
+    let (
+        bolt_gain_pct_p99,
+        bolt_gain_pct_max,
+        bolt_gain_pct_mean,
+        bolt_promoted,
+        bolt_vs_plain_gain_pct_p99,
+        bolt_vs_plain_promoted,
+    ) = if let (Some(bp99), Some(bmax), Some(bmean)) = (bt_p99, bt_max, bt_mean) {
+        let gain_p99 = (bp99 - pg_p99) / pg_p99 * 100.0;
+        let gain_max = (bmax - pg_max) / pg_max * 100.0;
+        let gain_mean = (bmean - pg_mean) / pg_mean * 100.0;
+        let improvement_p99 = (pg_p99 - bp99) / pg_p99 * 100.0;
+        let promoted = improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+        let vs_plain_gain_p99 = (bp99 - pl_p99) / pl_p99 * 100.0;
+        let vs_plain_improvement_p99 = (pl_p99 - bp99) / pl_p99 * 100.0;
+        let vs_plain_promoted = vs_plain_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+        (
+            Some(gain_p99),
+            Some(gain_max),
+            Some(gain_mean),
+            promoted,
+            Some(vs_plain_gain_p99),
+            vs_plain_promoted,
+        )
+    } else {
+        (None, None, None, false, None, false)
+    };
+
+    let mut topo_entry = Map::new();
+    let mut topo_vars = Map::new();
+    topo_vars.insert(
+        "plain".to_string(),
+        json!({
+            "median_p99_cycles": pl_p99.round() as u64,
+            "median_max_cycles": pl_max.round() as u64,
+            "median_mean_cycles": pl_mean,
+        }),
+    );
+    topo_vars.insert(
+        "pgo".to_string(),
+        json!({
+            "median_p99_cycles": pg_p99.round() as u64,
+            "median_max_cycles": pg_max.round() as u64,
+            "median_mean_cycles": pg_mean,
+        }),
+    );
+    if bolt_applied {
+        topo_vars.insert(
+            "pgo+bolt".to_string(),
+            json!({
+                "median_p99_cycles": bt_p99.map(|v| v.round() as u64),
+                "median_max_cycles": bt_max.map(|v| v.round() as u64),
+                "median_mean_cycles": bt_mean,
+            }),
+        );
+    }
+    topo_entry.insert("variants".to_string(), Value::Object(topo_vars));
+    topo_entry.insert(
+        "pgo_gain_pct".to_string(),
+        json!({
+            "p99": pgo_gain_pct_p99,
+            "max": pgo_gain_pct_max,
+            "mean": pgo_gain_pct_mean,
+        }),
+    );
+    topo_entry.insert(
+        "pmu_pgo_gain_pct".to_string(),
+        Value::Object(pmu_gains_topology(plain, pgo, topo)),
+    );
+    if bolt_applied {
+        topo_entry.insert(
+            "bolt_gain_pct".to_string(),
+            json!({
+                "p99": bolt_gain_pct_p99,
+                "max": bolt_gain_pct_max,
+                "mean": bolt_gain_pct_mean,
+            }),
+        );
+        topo_entry.insert(
+            "pmu_bolt_gain_pct".to_string(),
+            Value::Object(pmu_gains_topology(pgo, bolt, topo)),
+        );
+        topo_entry.insert(
+            "bolt_vs_plain_gain_pct".to_string(),
+            json!({
+                "p99": bolt_vs_plain_gain_pct_p99,
+            }),
+        );
+    }
+    topo_entry.insert("pgo_promoted".to_string(), json!(pgo_promoted));
+    topo_entry.insert("bolt_promoted".to_string(), json!(bolt_promoted));
+    if bolt_applied {
+        topo_entry.insert(
+            "bolt_vs_plain_promoted".to_string(),
+            json!(bolt_vs_plain_promoted),
+        );
+    }
+
+    Ok((
+        Value::Object(topo_entry),
+        TopologyEval {
+            topology: topo.to_string(),
+            plain_p99: pl_p99,
+            plain_max: pl_max,
+            plain_mean: pl_mean,
+            pgo_p99: pg_p99,
+            pgo_max: pg_max,
+            pgo_mean: pg_mean,
+            bolt_p99: bt_p99,
+            bolt_max: bt_max,
+            bolt_mean: bt_mean,
+            pgo_gain_pct_p99,
+            pgo_gain_pct_max,
+            pgo_gain_pct_mean,
+            bolt_gain_pct_p99,
+            bolt_gain_pct_max,
+            bolt_gain_pct_mean,
+            bolt_vs_plain_gain_pct_p99,
+            pgo_promoted,
+            bolt_promoted,
+            bolt_vs_plain_promoted,
+        },
+    ))
+}
+
+struct LedgerSummary {
+    ledger: Vec<Value>,
+    min_bolt_gain_pct: Option<f64>,
+    min_bolt_max_gain_pct: Option<f64>,
+}
+
+/// Builds the per-run diagnostic ledger and tracks minimum BOLT gains.
+fn build_ledger(
+    plain_map: &BTreeMap<(String, u64), RunMetrics>,
+    pgo_map: &BTreeMap<(String, u64), RunMetrics>,
+    bolt_map: &BTreeMap<(String, u64), RunMetrics>,
+    runs: u64,
+) -> Result<LedgerSummary, String> {
     let mut ledger = Vec::new();
     let mut min_bolt_gain_pct: Option<f64> = None;
     let mut min_bolt_max_gain_pct: Option<f64> = None;
@@ -381,97 +513,146 @@ pub fn evaluate_ceremony(
         }
     }
 
-    let verdict: String;
-    let verdict_reason: String;
-    let rollback: String;
+    Ok(LedgerSummary {
+        ledger,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+    })
+}
 
+fn decide_verdict(
+    topology_evals: &[TopologyEval],
+    bolt_applied: bool,
+    all_pgo_promoted: bool,
+    all_bolt_promoted: bool,
+    all_bolt_vs_plain_promoted: bool,
+) -> (String, String, String) {
     if !all_pgo_promoted {
         if all_bolt_vs_plain_promoted {
-            verdict = "PGO+BOLT".to_string();
-            verdict_reason = "bolt_promoted_over_plain".to_string();
-            rollback = String::new();
-        } else {
-            verdict = "UNOPTIMIZED".to_string();
-            let regressed: Vec<String> = topology_evals
-                .iter()
-                .filter(|e| e.pgo_gain_pct_p99 > MARGIN_EPSILON)
-                .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
-                .collect();
-            if !regressed.is_empty() {
-                verdict_reason = "pgo_regressed".to_string();
-                rollback = format!(
-                    "PGO regressed on topology ({}); plain release binary is the verified optimal version.",
-                    regressed.join(", ")
-                );
-            } else {
-                verdict_reason = "pgo_margin_not_met".to_string();
-                let unpromoted: Vec<String> = topology_evals
-                    .iter()
-                    .filter(|e| !e.pgo_promoted)
-                    .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
-                    .collect();
-                rollback = format!(
-                    "PGO did not achieve the 1.0% p99 margin on any topology ({}); plain release binary is the verified optimal version.",
-                    unpromoted.join(", ")
-                );
-            }
+            return (
+                "PGO+BOLT".to_string(),
+                "bolt_promoted_over_plain".to_string(),
+                String::new(),
+            );
         }
-    } else if all_bolt_promoted {
-        verdict = "PGO+BOLT".to_string();
-        verdict_reason = "bolt_promoted".to_string();
-        rollback = String::new();
-    } else if bolt_applied {
-        verdict = "PGO-ONLY".to_string();
         let regressed: Vec<String> = topology_evals
             .iter()
-            .filter(|e| {
-                e.bolt_gain_pct_p99.is_some_and(|g| g > MARGIN_EPSILON)
-                    || e.bolt_gain_pct_max
-                        .is_some_and(|g| g > BOLT_MAX_TAIL_REGRESSION_PCT)
-            })
-            .map(|e| {
-                format!(
-                    "{}: p99 {:+.2}% max {:+.2}%",
-                    e.topology,
-                    e.bolt_gain_pct_p99.unwrap_or(0.0),
-                    e.bolt_gain_pct_max.unwrap_or(0.0)
-                )
-            })
+            .filter(|e| e.pgo_gain_pct_p99 > MARGIN_EPSILON)
+            .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
             .collect();
         if !regressed.is_empty() {
-            verdict_reason = "bolt_tail_regression".to_string();
-            rollback = format!(
-                "BOLT regressed p99 (> 0.0%) or max tail (> {BOLT_MAX_TAIL_REGRESSION_PCT:.1}%) on topology ({}); PGO-only is the explicit fallback.",
-                regressed.join(", ")
-            );
-        } else {
-            verdict_reason = "bolt_margin_not_met".to_string();
-            let unpromoted: Vec<String> = topology_evals
-                .iter()
-                .filter(|e| !e.bolt_promoted)
-                .map(|e| {
-                    format!(
-                        "{}: p99 {:+.2}%",
-                        e.topology,
-                        e.bolt_gain_pct_p99.unwrap_or(0.0)
-                    )
-                })
-                .collect();
-            rollback = format!(
-                "BOLT did not achieve the 1.0% p99 margin on any topology (reason: bolt_margin_not_met; non-promoted: {}); PGO-only is the explicit fallback.",
-                unpromoted.join(", ")
+            return (
+                "UNOPTIMIZED".to_string(),
+                "pgo_regressed".to_string(),
+                format!(
+                    "PGO regressed on topology ({}); plain release binary is the verified optimal version.",
+                    regressed.join(", ")
+                ),
             );
         }
-    } else {
-        verdict = "PGO-ONLY".to_string();
-        verdict_reason = "bolt_not_applied".to_string();
-        rollback = "BOLT not applied on this host (PGO-only fallback).".to_string();
+        let unpromoted: Vec<String> = topology_evals
+            .iter()
+            .filter(|e| !e.pgo_promoted)
+            .map(|e| format!("{}: p99 {:+.2}%", e.topology, e.pgo_gain_pct_p99))
+            .collect();
+        return (
+            "UNOPTIMIZED".to_string(),
+            "pgo_margin_not_met".to_string(),
+            format!(
+                "PGO did not achieve the 1.0% p99 margin on any topology ({}); plain release binary is the verified optimal version.",
+                unpromoted.join(", ")
+            ),
+        );
     }
 
-    let effective_reproducible_gain = all_pgo_promoted || all_bolt_vs_plain_promoted;
-    let bolt_reproducible_gain =
-        all_bolt_promoted || (!all_pgo_promoted && all_bolt_vs_plain_promoted);
+    if all_bolt_promoted {
+        return (
+            "PGO+BOLT".to_string(),
+            "bolt_promoted".to_string(),
+            String::new(),
+        );
+    }
 
+    if !bolt_applied {
+        return (
+            "PGO-ONLY".to_string(),
+            "bolt_not_applied".to_string(),
+            "BOLT not applied on this host (PGO-only fallback).".to_string(),
+        );
+    }
+
+    let regressed: Vec<String> = topology_evals
+        .iter()
+        .filter(|e| {
+            e.bolt_gain_pct_p99.is_some_and(|g| g > MARGIN_EPSILON)
+                || e.bolt_gain_pct_max
+                    .is_some_and(|g| g > BOLT_MAX_TAIL_REGRESSION_PCT)
+        })
+        .map(|e| {
+            format!(
+                "{}: p99 {:+.2}% max {:+.2}%",
+                e.topology,
+                e.bolt_gain_pct_p99.unwrap_or(0.0),
+                e.bolt_gain_pct_max.unwrap_or(0.0)
+            )
+        })
+        .collect();
+    if !regressed.is_empty() {
+        return (
+            "PGO-ONLY".to_string(),
+            "bolt_tail_regression".to_string(),
+            format!(
+                "BOLT regressed p99 (> 0.0%) or max tail (> {BOLT_MAX_TAIL_REGRESSION_PCT:.1}%) on topology ({}); PGO-only is the explicit fallback.",
+                regressed.join(", ")
+            ),
+        );
+    }
+    let unpromoted: Vec<String> = topology_evals
+        .iter()
+        .filter(|e| !e.bolt_promoted)
+        .map(|e| {
+            format!(
+                "{}: p99 {:+.2}%",
+                e.topology,
+                e.bolt_gain_pct_p99.unwrap_or(0.0)
+            )
+        })
+        .collect();
+    (
+        "PGO-ONLY".to_string(),
+        "bolt_margin_not_met".to_string(),
+        format!(
+            "BOLT did not achieve the 1.0% p99 margin on any topology (reason: bolt_margin_not_met; non-promoted: {}); PGO-only is the explicit fallback.",
+            unpromoted.join(", ")
+        ),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Serializes pre-computed ceremony metrics into the versioned JSON receipt schema"
+)]
+fn build_receipt_doc(
+    runs: u64,
+    bolt_applied: bool,
+    verdict: &str,
+    verdict_reason: &str,
+    topologies_doc: Map<String, Value>,
+    variants: Map<String, Value>,
+    pgo_gain: &Map<String, Value>,
+    pmu_pgo_gain: &Map<String, Value>,
+    bolt_gain: Option<&Map<String, Value>>,
+    pmu_bolt_gain: Option<&Map<String, Value>>,
+    ledger: Vec<Value>,
+    min_bolt_gain_pct: Option<f64>,
+    min_bolt_max_gain_pct: Option<f64>,
+    bolt_reproducible_gain: bool,
+    effective_reproducible_gain: bool,
+    bolt_cause: Option<&str>,
+    provenance: Option<&CeremonyProvenance>,
+    bolt_lbr: Option<&CeremonyBoltLbr>,
+    rollback: &str,
+) -> Map<String, Value> {
     let mut doc = Map::new();
     doc.insert("schema_version".to_string(), json!(2));
     doc.insert("tool".to_string(), json!("ab-opt-ceremony"));
@@ -490,7 +671,7 @@ pub fn evaluate_ceremony(
         "pmu_pgo_gain_pct".to_string(),
         Value::Object(pmu_pgo_gain.clone()),
     );
-    if let (Some(gain), Some(pmu_gain)) = (&bolt_gain, &pmu_bolt_gain) {
+    if let (Some(gain), Some(pmu_gain)) = (bolt_gain, pmu_bolt_gain) {
         doc.insert("bolt_gain_pct".to_string(), Value::Object(gain.clone()));
         doc.insert(
             "pmu_bolt_gain_pct".to_string(),
@@ -518,35 +699,12 @@ pub fn evaluate_ceremony(
             json!(bolt_cause.unwrap_or("BOLT not requested")),
         );
     }
-    if let Some(ref p) = provenance {
+    if let Some(p) = provenance {
         doc.insert("provenance".to_string(), p.to_json());
     }
-    if let Some(ref l) = bolt_lbr {
+    if let Some(l) = bolt_lbr {
         doc.insert("bolt_lbr".to_string(), l.to_json());
     }
     doc.insert("rollback".to_string(), json!(rollback));
-
-    Ok(AbOptDecision {
-        doc,
-        verdict,
-        verdict_reason,
-        rollback,
-        plain_p99,
-        plain_max,
-        pgo_p99,
-        pgo_max,
-        bolt_p99,
-        bolt_max,
-        pgo_gain,
-        pmu_pgo_gain,
-        bolt_gain,
-        pmu_bolt_gain,
-        min_bolt_gain_pct,
-        min_bolt_max_gain_pct,
-        effective_reproducible_gain,
-        bolt_reproducible_gain,
-        topologies: topology_evals,
-        provenance,
-        bolt_lbr,
-    })
+    doc
 }

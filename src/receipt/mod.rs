@@ -8,10 +8,10 @@
 //!
 //! - [`long`] — the legacy human-readable long-audit receipt
 //!   (`target/logs/long-receipt.txt`), retained as the derived view.
-//! - [`jsonl`] — the unified-schema machine-readable receipt
+//! - `jsonl` — the unified-schema machine-readable receipt
 //!   (`target/logs/long-audit-receipt.jsonl`) and the source of truth for
 //!   certification. Testing-only (it reuses engine test scaffolding).
-//! - [`build`]/[`release`] — typed build provenance and fail-closed release
+//! - `build`/`release` — typed build provenance and fail-closed release
 //!   certification (`target/dist/{build,release}-receipt.json`).
 
 pub mod ab_opt;

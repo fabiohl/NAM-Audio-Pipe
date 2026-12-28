@@ -183,10 +183,16 @@ pub fn derive(
             .collect();
         if passed_cells.len() < requirement.min {
             unmet_requirement = true;
-            push_unique(
-                &mut gaps,
-                format!("no_typed_{}_result", requirement.label()),
-            );
+            let has_typed_non_pass = markers.iter().any(|m| {
+                matches!(m.state, MarkerState::Gap(_) | MarkerState::Skip(_))
+                    && requirement.matches(&m.name)
+            });
+            if !has_typed_non_pass {
+                push_unique(
+                    &mut gaps,
+                    format!("no_typed_{}_result", requirement.label()),
+                );
+            }
         }
     }
 
@@ -333,3 +339,7 @@ fn push_unique(list: &mut Vec<String>, entry: String) {
         list.push(entry);
     }
 }
+
+#[cfg(test)]
+#[path = "phase_log_test.rs"]
+mod tests;

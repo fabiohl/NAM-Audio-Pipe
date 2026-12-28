@@ -27,9 +27,10 @@
 //! canonical scheduler (`NeuralAmpModeler-rs/common/spsc/swap.rs`):
 //!
 //! - The four dedicated boxed channels (`Consumer<Box<P>>` for resampler /
-//!   cab-sim / slimmable / oversample) instantiate [`RtSwapDrain`] directly
-//!   with per-family [`RtSwapHandler`]s — the ring types match `SwapRing`
-//!   exactly, so no reimplementation remains.
+//!   cab-sim / slimmable / oversample) instantiate
+//!   [`neural_amp_modeler_rs::common::spsc::RtSwapDrain`] directly with
+//!   per-family [`neural_amp_modeler_rs::common::spsc::RtSwapHandler`]s — the
+//!   ring types match `SwapRing` exactly, so no reimplementation remains.
 //! - The mixed `Consumer<ParamPayload>` ring adopts the contract: this module
 //!   implements the canonical 3-phase protocol verbatim (Phase 0
 //!   deferred-resolution → Phase 1 bounded drain with latest-wins coalescing →
@@ -141,7 +142,8 @@ pub(crate) const fn structural_swap_tunables() -> SwapTunables {
 /// Processes commands from the command-line interface or control system (volume, model, noise gate).
 ///
 /// Contract adoption of the engine's canonical 3-phase protocol
-/// ([`RtSwapDrain`], adopted verbatim; see the module docs): scalar parameters
+/// ([`neural_amp_modeler_rs::common::spsc::RtSwapDrain`], adopted verbatim;
+/// see the module docs): scalar parameters
 /// are coalesced latest-wins inside the [`MAX_PARAM_BUDGET`] window (handler
 /// side — the canonical "handler owns scalar-coalescing policy" pattern, with
 /// the flush after the drain), `LoadModel` structural swaps obey the shared

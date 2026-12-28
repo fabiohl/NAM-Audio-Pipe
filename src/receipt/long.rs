@@ -36,9 +36,13 @@ use std::path::Path;
 /// Status of one long-audit phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LongPhaseStatus {
+    /// Phase completed all required assertions with no gaps.
     Pass,
+    /// Phase failed one or more assertions or exited non-zero.
     Fail,
+    /// Phase could not be fully certified because a prerequisite was absent.
     Gap,
+    /// Legacy simulated phase entry kept for backward-compatible parsing.
     Simulated,
 }
 

@@ -74,11 +74,20 @@ pub fn validate_cabsim_partition(partition: u32) -> Result<u32, CabSimPartitionE
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BufferSizeError {
     /// Non-zero `size` below [`BUFFER_SIZE_MIN`].
-    BelowMinimum { size: u32 },
+    BelowMinimum {
+        /// Rejected `--buffer-size` value in samples.
+        size: u32,
+    },
     /// `size` above [`BUFFER_SIZE_MAX`] (max bridge capacity).
-    AboveMaximum { size: u32 },
+    AboveMaximum {
+        /// Rejected `--buffer-size` value in samples.
+        size: u32,
+    },
     /// `size` inside the inclusive range but not an exact power of two.
-    NotPowerOfTwo { size: u32 },
+    NotPowerOfTwo {
+        /// Rejected `--buffer-size` value in samples.
+        size: u32,
+    },
 }
 
 impl std::fmt::Display for BufferSizeError {
