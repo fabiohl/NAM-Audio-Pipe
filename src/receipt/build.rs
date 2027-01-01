@@ -21,7 +21,7 @@ mod pgo_matrix;
 
 pub use ceremony::{
     CeremonyProofRejection, parse_ab_opt_ceremony_receipt, parse_pgo_workload_receipt,
-    validate_ab_opt_ceremony_receipt,
+    validate_ab_opt_ceremony_receipt, validate_ab_opt_ceremony_receipt_with_engine,
 };
 pub use engine::{
     EngineSourceIdentity, engine_patch_path, extract_engine_provenance, pinned_engine_commit,

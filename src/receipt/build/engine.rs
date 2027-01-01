@@ -7,6 +7,8 @@ use super::EngineProvenance;
 use std::fs;
 use std::path::Path;
 
+pub use crate::receipt::ab_opt::{engine_patch_path, pinned_engine_commit};
+
 /// Extract the `NeuralAmpModeler-rs` provenance from `Cargo.lock`.
 ///
 /// The lockfile is the single source of truth: a crates.io dependency declares
@@ -73,74 +75,12 @@ pub struct EngineSourceIdentity {
     pub pinned_commit: Option<String>,
 }
 
-/// Path declared for `NeuralAmpModeler-rs` under `[patch.crates-io]`, if any.
-pub fn engine_patch_path(cargo_toml: &str) -> Option<String> {
-    let mut in_patch = false;
-    for line in cargo_toml.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('[') {
-            in_patch = trimmed == "[patch.crates-io]";
-            continue;
-        }
-        if in_patch && trimmed.starts_with("NeuralAmpModeler-rs") {
-            let rest = trimmed.split_once("path")?.1;
-            let start = rest.find('"')? + 1;
-            let end = start + rest[start..].find('"')?;
-            return Some(rest[start..end].to_string());
-        }
-    }
-    None
-}
-
-/// `ENGINE_COMMIT` declared in a `variables.env` file.
-pub fn pinned_engine_commit(variables_env: &str) -> Option<String> {
-    variables_env.lines().find_map(|line| {
-        let value = line.trim().strip_prefix("ENGINE_COMMIT=")?;
-        Some(value.trim().trim_matches('"').to_string())
-    })
-}
-
-fn git_in_repo_root(dir: &Path, args: &[&str]) -> Option<String> {
-    let canonical = fs::canonicalize(dir).ok()?;
-    let top = git_stdout(&canonical, &["rev-parse", "--show-toplevel"])?;
-    if fs::canonicalize(top).ok()? != canonical {
-        return None;
-    }
-    git_stdout(&canonical, args)
-}
-
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
 /// Resolve the engine source actually used by the project's `[patch.crates-io]`
 /// path, comparing its HEAD and worktree state with `variables.env` `ENGINE_COMMIT`.
 /// Only the path declared by the project is followed; no sibling layout is assumed.
 pub fn resolve_engine_identity(project_root: &Path) -> EngineSourceIdentity {
-    let pinned_commit = fs::read_to_string(project_root.join("variables.env"))
-        .ok()
-        .and_then(|s| pinned_engine_commit(&s));
-    let Some(patch) = fs::read_to_string(project_root.join("Cargo.toml"))
-        .ok()
-        .and_then(|s| engine_patch_path(&s))
-    else {
-        return EngineSourceIdentity {
-            pinned_commit,
-            ..EngineSourceIdentity::default()
-        };
-    };
-    let engine_dir = project_root.join(patch);
-    let resolved_commit = git_in_repo_root(&engine_dir, &["rev-parse", "HEAD"]);
-    let resolved_dirty =
-        git_in_repo_root(&engine_dir, &["status", "--porcelain"]).map(|status| !status.is_empty());
+    let (resolved_commit, resolved_dirty, pinned_commit) =
+        crate::receipt::ab_opt::resolve_patched_engine_identity(project_root);
     EngineSourceIdentity {
         resolved_commit,
         resolved_dirty,

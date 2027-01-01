@@ -18,4 +18,8 @@ pub use metrics::{
     pmu_gains, pmu_gains_topology, read_runs, require_full_coverage, run_metrics,
     sum_topology_medians, variant_doc,
 };
-pub use provenance::{CeremonyBoltLbr, CeremonyProvenance, derive_bolt_lbr, derive_provenance};
+pub use provenance::{
+    CeremonyBoltLbr, CeremonyProvenance, derive_bolt_lbr, derive_provenance,
+    derive_provenance_fresh, engine_patch_path, pinned_engine_commit,
+    resolve_patched_engine_identity,
+};

@@ -285,7 +285,7 @@ if [ "$DO_STRICT" = 1 ]; then
     fi
     CEREMONY_PREFLIGHT_LOG="$LOG_DIR/build-release-ceremony_preflight.log"
     if [ -f "$CEREMONY_RECEIPT" ]; then
-        if ! CEREMONY_PREFLIGHT_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" 2>"$CEREMONY_PREFLIGHT_LOG"); then
+        if ! CEREMONY_PREFLIGHT_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" --verify-engine 2>"$CEREMONY_PREFLIGHT_LOG"); then
             echo "ERROR: --strict rejected the A/B ceremony receipt (see $CEREMONY_PREFLIGHT_LOG)" | tee -a "$CEREMONY_PREFLIGHT_LOG" >&2
             fail_phase env_verify 1 "$CEREMONY_PREFLIGHT_LOG"
             finish || true
@@ -307,7 +307,7 @@ if [ "$DO_STRICT" = 1 ]; then
         exit 1
     fi
 elif [ -f "$CEREMONY_RECEIPT" ]; then
-    CEREMONY_PREFLIGHT_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" 2>/dev/null || true)
+    CEREMONY_PREFLIGHT_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" --verify-engine 2>/dev/null || true)
 fi
 ok "environment ready (rustflags: $CONFIG_RUSTFLAGS)"
 if [ ${#GAPS[@]} -eq "$ENV_GAPS" ]; then
@@ -402,7 +402,7 @@ CEREMONY_VERDICT=""
 CEREMONY_REJECTION="no ceremony receipt"
 if [ -f "$CEREMONY_RECEIPT" ]; then
     CARGO_LOCK_SHA=$(sha256sum Cargo.lock | awk '{print $1}')
-    CEREMONY_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" --lock-sha "$CARGO_LOCK_SHA" 2>"$LOG_DIR/build-release-ceremony_proof.err" || true)
+    CEREMONY_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" --lock-sha "$CARGO_LOCK_SHA" --verify-engine 2>"$LOG_DIR/build-release-ceremony_proof.err" || true)
     CEREMONY_REJECTION=$(cat "$LOG_DIR/build-release-ceremony_proof.err")
     cat "$LOG_DIR/build-release-ceremony_proof.err" >> "$BOLT_LOG"
 fi

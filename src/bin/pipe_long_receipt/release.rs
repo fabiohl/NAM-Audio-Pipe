@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::exit;
 
-use nam_audio_pipe::receipt::build::{validate_ab_opt_ceremony_receipt, validate_pgo_matrix};
+use nam_audio_pipe::receipt::build::{
+    extract_engine_provenance, resolve_engine_identity,
+    validate_ab_opt_ceremony_receipt_with_engine, validate_pgo_matrix,
+};
 use nam_audio_pipe::receipt::release::{
     declared_flatpak_path, evaluate_certification, verify_receipt_artifact, verify_release_receipt,
 };
@@ -48,8 +51,30 @@ pub(super) fn cmd_ceremony_proof(args: &[String]) {
     };
     let git_sha = flags.get("git-sha").map(|s| s.as_str());
     let lock_sha = flags.get("lock-sha").map(|s| s.as_str());
+    let verify_engine = flags.contains_key("verify-engine");
+    let resolved_engine_commit = if let Some(explicit) = flags.get("engine-commit") {
+        Some(explicit.clone())
+    } else if verify_engine {
+        let engine_prov = extract_engine_provenance(Path::new("Cargo.lock"))
+            .with_identity(resolve_engine_identity(Path::new(".")));
+        if engine_prov.dependency_type == "crates.io" {
+            None
+        } else if !engine_prov.is_pinned() {
+            eprintln!("CEREMONY_PROOF_REJECTED: ceremony_engine_unpinned");
+            exit(1);
+        } else {
+            engine_prov.resolved_commit
+        }
+    } else {
+        None
+    };
 
-    match validate_ab_opt_ceremony_receipt(&receipt, git_sha, lock_sha) {
+    match validate_ab_opt_ceremony_receipt_with_engine(
+        &receipt,
+        git_sha,
+        lock_sha,
+        resolved_engine_commit.as_deref(),
+    ) {
         Ok((_proof_id, _samples, _fdata_sha, verdict)) => {
             println!("{verdict}");
             exit(0);

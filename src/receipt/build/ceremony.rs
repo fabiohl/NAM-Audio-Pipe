@@ -35,6 +35,15 @@ pub enum CeremonyProofRejection {
         /// `Cargo.lock` SHA-256 digest recorded in the ceremony receipt.
         actual: String,
     },
+    /// Ceremony receipt recorded a different engine commit than the one resolved on disk.
+    CeremonyEngineMismatch {
+        /// Expected resolved engine commit SHA.
+        expected: String,
+        /// Engine commit SHA recorded in the ceremony receipt.
+        actual: String,
+    },
+    /// Ceremony receipt was produced against a dirty patched engine checkout.
+    CeremonyEngineDirty,
     /// Ceremony verdict did not authorize an optimized tier.
     VerdictNotOptimized(String),
     /// BOLT execution or validation failed during the ceremony.
@@ -52,6 +61,8 @@ impl CeremonyProofRejection {
             Self::CeremonyStaleCommit { .. } => "ceremony_stale_commit",
             Self::CeremonyDirtyTree => "ceremony_dirty_tree",
             Self::CeremonyLockMismatch { .. } => "ceremony_lock_mismatch",
+            Self::CeremonyEngineMismatch { .. } => "ceremony_engine_mismatch",
+            Self::CeremonyEngineDirty => "ceremony_engine_dirty",
             Self::VerdictNotOptimized(_) => "verdict_not_optimized",
             Self::CeremonyBoltFailed(_) => "ceremony_bolt_failed",
         }
@@ -78,17 +89,26 @@ impl std::fmt::Display for CeremonyProofRejection {
                     "ceremony_lock_mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::CeremonyEngineMismatch { expected, actual } => {
+                write!(
+                    f,
+                    "ceremony_engine_mismatch: expected {expected}, got {actual}"
+                )
+            }
+            Self::CeremonyEngineDirty => write!(f, "ceremony_engine_dirty"),
             Self::VerdictNotOptimized(v) => write!(f, "ceremony_verdict_not_optimized: {v}"),
             Self::CeremonyBoltFailed(cause) => write!(f, "ceremony_bolt_failed: {cause}"),
         }
     }
 }
 
-/// Validates the A/B optimization ceremony receipt against the expected repository and lockfile hashes.
-pub fn validate_ab_opt_ceremony_receipt<P: AsRef<Path>>(
+/// Validates the A/B optimization ceremony receipt against the expected repository,
+/// lockfile, and optional resolved engine commit hashes.
+pub fn validate_ab_opt_ceremony_receipt_with_engine<P: AsRef<Path>>(
     path: P,
     expected_git_sha: Option<&str>,
     expected_lock_sha: Option<&str>,
+    expected_engine_commit: Option<&str>,
 ) -> Result<(String, Option<String>, Option<String>, String), CeremonyProofRejection> {
     let p = path.as_ref();
     if !p.exists() {
@@ -140,6 +160,22 @@ pub fn validate_ab_opt_ceremony_receipt<P: AsRef<Path>>(
         }
     }
 
+    if prov.get("engine_dirty").and_then(|v| v.as_bool()) == Some(true) {
+        return Err(CeremonyProofRejection::CeremonyEngineDirty);
+    }
+    if let Some(expected_engine) = expected_engine_commit {
+        let actual = prov
+            .get("engine_commit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if actual != expected_engine {
+            return Err(CeremonyProofRejection::CeremonyEngineMismatch {
+                expected: expected_engine.to_string(),
+                actual: actual.to_string(),
+            });
+        }
+    }
+
     let verdict = doc
         .get("verdict")
         .and_then(|v| v.as_str())
@@ -181,6 +217,15 @@ pub fn validate_ab_opt_ceremony_receipt<P: AsRef<Path>>(
     let proof_id = format!("ab-opt-ceremony:{}", &hex[..16.min(hex.len())]);
 
     Ok((proof_id, samples, fdata_sha, verdict.to_string()))
+}
+
+/// Validates the A/B optimization ceremony receipt against the expected repository and lockfile hashes.
+pub fn validate_ab_opt_ceremony_receipt<P: AsRef<Path>>(
+    path: P,
+    expected_git_sha: Option<&str>,
+    expected_lock_sha: Option<&str>,
+) -> Result<(String, Option<String>, Option<String>, String), CeremonyProofRejection> {
+    validate_ab_opt_ceremony_receipt_with_engine(path, expected_git_sha, expected_lock_sha, None)
 }
 
 /// Parse `ab-opt-ceremony-receipt.json` into `(proof_id, samples, fdata_sha)`.

@@ -41,7 +41,7 @@ use release::{
 };
 
 const DEFAULT_OUT: &str = "target/logs/long-audit-receipt.jsonl";
-const VALUE_LESS_FLAGS: &[&str] = &["strict"];
+const VALUE_LESS_FLAGS: &[&str] = &["strict", "verify-engine"];
 const DEFAULT_ARTIFACT: &str = "target/dist/nam-audio-pipe";
 const DEFAULT_BUILD_RECEIPT: &str = "target/dist/build-receipt.json";
 const DEFAULT_RELEASE_RECEIPT: &str = "target/dist/release-receipt.json";
@@ -95,7 +95,7 @@ fn print_help() {
     println!("  pipe_long_receipt validate [--out <file>] [--strict]");
     println!("  pipe_long_receipt pgo-check --receipt <file>");
     println!(
-        "  pipe_long_receipt ceremony-proof --receipt <file> [--git-sha <sha>] [--lock-sha <sha>]"
+        "  pipe_long_receipt ceremony-proof --receipt <file> [--git-sha <sha>] [--lock-sha <sha>] [--engine-commit <sha>] [--verify-engine]"
     );
     println!(
         "  pipe_long_receipt build-receipt --artifact <path> [--out <file>] [--strict] [options...]"

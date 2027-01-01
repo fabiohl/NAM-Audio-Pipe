@@ -80,12 +80,14 @@ on_exit() {
 trap on_exit EXIT
 rm -f "$AB_DIR"/ab-opt-plain.json "$AB_DIR"/ab-opt-pgo.json "$AB_DIR"/ab-opt-pgo+bolt.json
 rm -f "$AB_DIR"/ab-opt-pgo-gen.json "$AB_DIR"/ab-opt-bolt-probe.json "$AB_DIR"/ab-opt-ceremony-receipt.json
+rm -f "$AB_DIR"/ab-opt-provenance.json "$AB_DIR"/ab-opt-bolt-lbr.json
 rm -rf "$AB_BUILD_DIR"
 mkdir -p "$AB_BUILD_DIR"
 export CARGO_TARGET_DIR="$AB_BUILD_DIR"
 cargo build --quiet --locked --release --bin pipe_perf_gate --bin pipe_ab_opt
 PERF_GATE_BIN="$AB_BUILD_DIR/release/pipe_perf_gate"
 COMPARE_BIN="$AB_BUILD_DIR/release/pipe_ab_opt"
+"$COMPARE_BIN" check-engine || die "engine checkout is dirty or unpinned (refusing ceremony)"
 
 # §4.2: explicit NAM_BENCH_CORE → first online isolated CPU → first permitted
 # CPU → unpinned GAP. The typed helper owns the topology policy.
@@ -229,6 +231,7 @@ if [ "$USE_PGO" = 1 ]; then
                 BOLT_CAUSE="BOLT_FAILED: perf2bolt failed: $(tail -n1 "$PGO_DIR/perf2bolt.log" 2>/dev/null || true)"
             fi
         elif [ -n "$MERGE_FDATA" ]; then
+            gap bolt_lbr_unavailable
             echo "  hardware LBR unavailable; using llvm-bolt -instrument fallback" | tee -a "$CUR_LOG"
             if ! run_timed "$VARIANT_TIMEOUT_S" "$LLVM_BOLT" "$AB_BUILD_DIR/release/ab_opt_bench" \
                 -instrument -o "$AB_BUILD_DIR/release/ab_opt_bench.instrumented" \
@@ -274,34 +277,11 @@ fi
 
 restore_paranoid
 PARANOID_AFTER=$(cat /proc/sys/kernel/perf_event_paranoid 2>/dev/null || echo 2)
-GIT_SHA=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
-GIT_DIRTY=false
-if [ -n "$(git status --porcelain 2>/dev/null)" ]; then GIT_DIRTY=true; fi
-CARGO_LOCK_SHA=$(sha256sum Cargo.lock 2>/dev/null | awk '{print $1}' || echo "unknown")
-RUSTC_VV_SHA=$(rustc -vV 2>/dev/null | sha256sum | awk '{print $1}' || echo "unknown")
-[ -f variables.env ] && . ./variables.env
-ENGINE_COMMIT="${ENGINE_COMMIT:-unknown}"
-ISOLATED=$(cat /sys/devices/system/cpu/isolated 2>/dev/null || true)
-GOVERNOR=$(cat "/sys/devices/system/cpu/cpu${bench_core:-0}/cpufreq/scaling_governor" 2>/dev/null || echo "unknown")
-TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-
-cat > "$AB_DIR/ab-opt-provenance.json" <<EOF
-{
-  "git_sha": "$GIT_SHA",
-  "git_dirty": $GIT_DIRTY,
-  "cargo_lock_sha256": "$CARGO_LOCK_SHA",
-  "rustc_vv_sha256": "$RUSTC_VV_SHA",
-  "engine_commit": "$ENGINE_COMMIT",
-  "run_id": "${NAM_RUN_ID:-none}",
-  "proof_subject": "ab_opt_bench",
-  "ts": "$TS",
-  "cpu_bench": "${bench_core:-none}",
-  "isolated": "$ISOLATED",
-  "governor": "$GOVERNOR",
-  "perf_event_paranoid_before": $PARANOID_BEFORE,
-  "perf_event_paranoid_after": $PARANOID_AFTER
-}
-EOF
+"$COMPARE_BIN" write-provenance \
+    --out "$AB_DIR/ab-opt-provenance.json" \
+    --bench-core "${bench_core:-none}" \
+    --paranoid-before "$PARANOID_BEFORE" \
+    --paranoid-after "$PARANOID_AFTER"
 
 if [ "$BOLT_APPLIED" = 1 ]; then
     FDATA_SHA=$(sha256sum "$PGO_DIR/perf.fdata" 2>/dev/null | awk '{print $1}' || echo "unknown")

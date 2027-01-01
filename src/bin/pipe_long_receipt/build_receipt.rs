@@ -11,7 +11,7 @@ use std::process::exit;
 use nam_audio_pipe::receipt::build::{
     BuildArtifacts, BuildOptimizations, BuildProvenance, BuildReceipt, PackageInfo,
     extract_engine_provenance, hash_file, parse_pgo_workload_receipt, resolve_engine_identity,
-    validate_ab_opt_ceremony_receipt,
+    validate_ab_opt_ceremony_receipt_with_engine,
 };
 use neural_amp_modeler_rs::testing::receipt::now_iso8601;
 
@@ -32,16 +32,18 @@ fn resolve_bolt_proof(
     bolt_status: &str,
     git_commit: &str,
     cargo_lock_sha256: &str,
+    expected_engine_commit: Option<&str>,
     gaps: &mut Vec<String>,
 ) -> String {
     if let Some(flag_proof) = bolt_proof_flag {
         return flag_proof;
     }
     if let Some(path) = ceremony_receipt {
-        return match validate_ab_opt_ceremony_receipt(
+        return match validate_ab_opt_ceremony_receipt_with_engine(
             path,
             Some(git_commit),
             Some(cargo_lock_sha256),
+            expected_engine_commit,
         ) {
             Ok((proof_id, _, _, verdict)) => {
                 if verdict == "UNOPTIMIZED" {
@@ -157,12 +159,16 @@ pub(super) fn cmd_build_receipt(args: &[String]) {
     let flatpak_sha256 = hash_opt(&flatpak_path);
     let installed_sha256 = hash_opt(&installed_path);
 
+    let expected_engine_commit = (engine_provenance.dependency_type != "crates.io")
+        .then_some(engine_provenance.resolved_commit.as_deref())
+        .flatten();
     let bolt_proof = resolve_bolt_proof(
         flags.get("bolt-proof").cloned(),
         ceremony_receipt.as_deref(),
         &bolt_status,
         &git_commit,
         &cargo_lock_sha256,
+        expected_engine_commit,
         &mut gaps,
     );
 

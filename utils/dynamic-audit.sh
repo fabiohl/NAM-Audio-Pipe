@@ -75,7 +75,11 @@ note_ignored_tests() {
   local clean ign
   clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$1" 2>/dev/null || true)"
   ign="$(grep -oE '[1-9][0-9]* ignored' <<<"$clean" | awk '{s += $1} END {print s + 0}' || true)"
-  [ "${ign:-0}" -gt 0 ] && emit "  Note: $2 passed with $ign ignored test(s)"
+  if [ "${ign:-0}" -gt 0 ]; then
+    gap "${2}:ignored_${ign}"
+    emit "PHASE: $2 GAP ignored_tests=$ign log=$1"
+    return 1
+  fi
   return 0
 }
 
@@ -95,7 +99,7 @@ run_logged_phase() {
     record_fail 1 "$label" "log=$log (expected >= $min_tests passed tests)"
     return 1
   fi
-  [ "$min_tests" -gt 0 ] && note_ignored_tests "$log" "$label"
+  if [ "$min_tests" -gt 0 ]; then note_ignored_tests "$log" "$label" || return 0; fi
   emit "PHASE: $label PASS log=$log"
 }
 
@@ -125,7 +129,7 @@ run_miri_seeds() {
     record_fail 1 "$label" "log=$log (seed=$seed failed or < $min passed tests)"
     return 1
   fi
-  note_ignored_tests "$log" "$label"
+  note_ignored_tests "$log" "$label" || return 0
   emit "PHASE: $label PASS log=$log"
 }
 

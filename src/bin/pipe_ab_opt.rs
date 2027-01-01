@@ -24,14 +24,16 @@ use std::path::PathBuf;
 use std::process::exit;
 
 use nam_audio_pipe::receipt::ab_opt::{
-    derive_bolt_lbr, derive_provenance, evaluate_ceremony, fmt, fmt_num, read_runs,
-    sum_topology_medians,
+    derive_bolt_lbr, derive_provenance, derive_provenance_fresh, evaluate_ceremony, fmt, fmt_num,
+    read_runs, resolve_patched_engine_identity, sum_topology_medians,
 };
 use serde_json::{Map, Value, json};
 
 const USAGE: &str = "usage: pipe_ab_opt compare --dir <dir> --out <file> --runs <N> \
     [--bolt-applied 0|1] [--bolt-cause <text>]\n       \
-    pipe_ab_opt write-bolt-lbr --out <file> --samples <N> --fdata-sha256 <sha> --mode <lbr|instrumented>";
+    pipe_ab_opt write-bolt-lbr --out <file> --samples <N> --fdata-sha256 <sha> --mode <lbr|instrumented>\n       \
+    pipe_ab_opt write-provenance --out <file> [--bench-core <cpu>] [--paranoid-before <n>] [--paranoid-after <n>]\n       \
+    pipe_ab_opt check-engine";
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -42,6 +44,8 @@ fn main() {
     match action {
         "compare" => compare(&args[1..]),
         "write-bolt-lbr" => write_bolt_lbr(&args[1..]),
+        "write-provenance" => write_provenance(&args[1..]),
+        "check-engine" => check_engine(),
         "-h" | "--help" => {
             println!("{USAGE}");
             exit(0);
@@ -50,6 +54,76 @@ fn main() {
             eprintln!("{USAGE}");
             exit(2);
         }
+    }
+}
+
+fn check_engine() {
+    let (resolved, dirty, pinned) = resolve_patched_engine_identity(&PathBuf::from("."));
+    let Some(resolved) = resolved else {
+        return;
+    };
+    if dirty == Some(true) {
+        eprintln!("pipe_ab_opt: ENGINE_DIRTY resolved={resolved}");
+        exit(1);
+    }
+    match pinned {
+        Some(ref expected) if expected == &resolved => {}
+        _ => {
+            eprintln!("pipe_ab_opt: ENGINE_UNPINNED pinned={pinned:?} resolved={resolved}");
+            exit(1);
+        }
+    }
+}
+
+fn write_provenance(args: &[String]) {
+    let mut out: Option<PathBuf> = None;
+    let mut bench_core: Option<String> = None;
+    let mut paranoid_before: Option<i32> = None;
+    let mut paranoid_after: Option<i32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = |idx: usize| -> String {
+            match args.get(idx + 1) {
+                Some(v) => v.clone(),
+                None => {
+                    eprintln!("pipe_ab_opt: {} requires a value", args[idx]);
+                    exit(2);
+                }
+            }
+        };
+        match args[i].as_str() {
+            "--out" => out = Some(PathBuf::from(value(i))),
+            "--bench-core" => bench_core = Some(value(i)),
+            "--paranoid-before" => match value(i).parse::<i32>() {
+                Ok(n) => paranoid_before = Some(n),
+                Err(_) => {
+                    eprintln!("pipe_ab_opt: --paranoid-before requires an integer");
+                    exit(2);
+                }
+            },
+            "--paranoid-after" => match value(i).parse::<i32>() {
+                Ok(n) => paranoid_after = Some(n),
+                Err(_) => {
+                    eprintln!("pipe_ab_opt: --paranoid-after requires an integer");
+                    exit(2);
+                }
+            },
+            flag => {
+                eprintln!("pipe_ab_opt: unknown flag: {flag}\n{USAGE}");
+                exit(2);
+            }
+        }
+        i += 2;
+    }
+    let Some(out) = out else {
+        eprintln!("pipe_ab_opt: missing required --out for write-provenance\n{USAGE}");
+        exit(2);
+    };
+    let prov = derive_provenance_fresh(bench_core.as_deref(), paranoid_before, paranoid_after);
+    let pretty = serde_json::to_string_pretty(&prov.to_json()).unwrap_or_else(|_| "{}".to_string());
+    if let Err(e) = fs::write(&out, format!("{pretty}\n")) {
+        eprintln!("pipe_ab_opt: cannot write {}: {e}", out.display());
+        exit(1);
     }
 }
 
