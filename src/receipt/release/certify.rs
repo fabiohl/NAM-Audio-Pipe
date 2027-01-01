@@ -169,6 +169,37 @@ fn validate_build_receipt(
         fails.push("build_not_strict".to_string());
         reasons.push("build receipt strict_mode is false".to_string());
     }
+    validate_optimization_state(&receipt, fails, gaps, reasons);
+    verify_declared_artifact(
+        "tarball",
+        &receipt.artifacts.tarball_path,
+        &receipt.artifacts.tarball_sha256,
+        fails,
+        reasons,
+    );
+    verify_declared_artifact(
+        "flatpak",
+        &receipt.artifacts.flatpak_path,
+        &receipt.artifacts.flatpak_sha256,
+        fails,
+        reasons,
+    );
+    verify_declared_artifact(
+        "installed",
+        &receipt.artifacts.installed_path,
+        &receipt.artifacts.installed_sha256,
+        fails,
+        reasons,
+    );
+    Some(receipt)
+}
+
+fn validate_optimization_state(
+    receipt: &BuildReceipt,
+    fails: &mut Vec<String>,
+    gaps: &mut Vec<String>,
+    reasons: &mut Vec<String>,
+) {
     let is_proven_pgo_only = receipt.optimizations.pgo_applied
         && !receipt.optimizations.bolt_applied
         && receipt.optimizations.bolt_proof == "fallback_pgo_only";
@@ -203,27 +234,6 @@ fn validate_build_receipt(
                 .to_string(),
         );
     }
-    verify_declared_artifact(
-        "tarball",
-        &receipt.artifacts.tarball_path,
-        &receipt.artifacts.tarball_sha256,
-        fails,
-        reasons,
-    );
-    verify_declared_artifact(
-        "flatpak",
-        &receipt.artifacts.flatpak_path,
-        &receipt.artifacts.flatpak_sha256,
-        fails,
-        reasons,
-    );
-    verify_declared_artifact(
-        "installed",
-        &receipt.artifacts.installed_path,
-        &receipt.artifacts.installed_sha256,
-        fails,
-        reasons,
-    );
     for gap in &receipt.gaps {
         if (gap == "bolt_not_proven" || gap == "bolt_not_applied")
             && (is_proven_pgo_only || is_proven_plain_only)
@@ -259,7 +269,6 @@ fn validate_build_receipt(
                 .to_string(),
         );
     }
-    Some(receipt)
 }
 
 fn validate_long_audit(
@@ -487,39 +496,10 @@ pub fn verify_release_receipt(
     if let Err(e) = verify_long_jsonl_strict(Path::new(&receipt.long_audit.receipt_path)) {
         problems.push(format!("long audit strict verification failed: {e}"));
     }
-    let run_reconciled = match (
+    if !verify_long_run_reconciliation(
         receipt.provenance.run_id.as_deref(),
-        fs::read_to_string(&receipt.long_audit.receipt_path),
+        &receipt.long_audit.receipt_path,
     ) {
-        (Some(expected), Ok(content)) if !expected.is_empty() => {
-            let mut count = 0usize;
-            let mut ok = true;
-            let mut seen_ids = BTreeSet::new();
-            for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                count += 1;
-                match serde_json::from_str::<serde_json::Value>(line) {
-                    Ok(v) => {
-                        let pid = v.get("phase_id").and_then(|p| p.as_str()).unwrap_or("");
-                        if pid.is_empty() || !seen_ids.insert(pid.to_string()) {
-                            ok = false;
-                            break;
-                        }
-                        if v.get("run_id").and_then(|r| r.as_str()) != Some(expected) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            ok && count > 0 && LONG_ROSTER.iter().all(|req| seen_ids.contains(*req))
-        }
-        _ => false,
-    };
-    if !run_reconciled {
         problems.push(
             "long audit run_id or roster does not reconcile with the release receipt".to_string(),
         );
@@ -546,6 +526,31 @@ pub fn verify_release_receipt(
     } else {
         Err(problems)
     }
+}
+
+fn verify_long_run_reconciliation(expected_run_id: Option<&str>, receipt_path: &str) -> bool {
+    let Some(expected) = expected_run_id.filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    let Ok(content) = fs::read_to_string(receipt_path) else {
+        return false;
+    };
+    let mut count = 0usize;
+    let mut seen_ids = BTreeSet::new();
+    for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        count += 1;
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        let pid = v.get("phase_id").and_then(|p| p.as_str()).unwrap_or("");
+        if pid.is_empty() || !seen_ids.insert(pid.to_string()) {
+            return false;
+        }
+        if v.get("run_id").and_then(|r| r.as_str()) != Some(expected) {
+            return false;
+        }
+    }
+    count > 0 && LONG_ROSTER.iter().all(|req| seen_ids.contains(*req))
 }
 
 /// Flatpak bundle path declared by a release receipt; `None` when no bundle was packaged.

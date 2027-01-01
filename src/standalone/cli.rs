@@ -211,41 +211,47 @@ pub fn parse_args_from(parser: lexopt::Parser) -> CliArgs {
     }
 }
 
+fn default_cli_args() -> CliArgs {
+    CliArgs {
+        model_path: None,
+        cab_path: None,
+        cab_bypass: false,
+        cab_optional: false,
+        input_gain: 0.0,
+        output_gain: 0.0,
+        buffer_size: 256,
+        cabsim_partition: CABSIM_PARTITION_DEFAULT,
+        ir_level_policy: IrLevelPolicy::LoudnessNormalized,
+        calibrate_input: false,
+        input_calibration_level_dbu: INPUT_CALIBRATION_LEVEL_DEFAULT_DBU,
+        output_mode: OutputMode::default(),
+        output_mode_explicit: false,
+        strict_calibration: false,
+        dc_blocker: true,
+        output_limit: OutputLimitPolicy::SoftClip,
+        diagnose: false,
+        diagnose_full: false,
+        slim_override: SlimOverride::Auto,
+        oversample: OversampleFactor::Off,
+        activation: None,
+        cpu: None,
+        record: false,
+        record_dir: None,
+        fail_fast: false,
+        reconnect_timeout: None,
+        gate: GateConfig::default_on(),
+        gate_mode: GateMode::default(),
+        color: ColorFlag::Auto,
+        pause: false,
+    }
+}
+
 /// Fallible CLI argument parser that never terminates the process.
 ///
 /// Returns [`CliOutcome::Help`] for `-h`/`--help` or empty invocations, and
 /// [`CliError`] on malformed flags or out-of-domain values.
 pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, CliError> {
-    let mut model_path = None;
-    let mut cab_path = None;
-    let mut cab_bypass = false;
-    let mut cab_optional = false;
-    let mut input_gain = 0.0;
-    let mut output_gain = 0.0;
-    let mut buffer_size = 256;
-    let mut cabsim_partition = CABSIM_PARTITION_DEFAULT;
-    let mut ir_level_policy = IrLevelPolicy::LoudnessNormalized;
-    let mut calibrate_input = false;
-    let mut input_calibration_level_dbu = INPUT_CALIBRATION_LEVEL_DEFAULT_DBU;
-    let mut output_mode = OutputMode::default();
-    let mut output_mode_explicit = false;
-    let mut strict_calibration = false;
-    let mut dc_blocker = true;
-    let mut output_limit = OutputLimitPolicy::SoftClip;
-    let mut diagnose = false;
-    let mut diagnose_full = false;
-    let mut slim_override = SlimOverride::Auto;
-    let mut oversample = OversampleFactor::Off;
-    let mut activation = None;
-    let mut cpu = None;
-    let mut record = false;
-    let mut record_dir = None;
-    let mut fail_fast = false;
-    let mut reconnect_timeout = None;
-    let mut gate = GateConfig::default_on();
-    let mut gate_mode = GateMode::default();
-    let mut color = ColorFlag::Auto;
-    let mut pause = false;
+    let mut args = default_cli_args();
     let mut has_args = false;
 
     while let Some(arg) = parser.next()? {
@@ -254,33 +260,19 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
             Short('h') | Long("help") => {
                 return Ok(CliOutcome::Help);
             }
-            Long("diagnose") => {
-                diagnose = true;
-            }
-            Long("diagnose-full") => {
-                diagnose_full = true;
-            }
-            Long("record") => {
-                record = true;
-            }
-            Long("pause") => {
-                pause = true;
-            }
+            Long("diagnose") => args.diagnose = true,
+            Long("diagnose-full") => args.diagnose_full = true,
+            Long("record") => args.record = true,
+            Long("pause") => args.pause = true,
             Long("record-dir") => {
-                record_dir = Some(parse_path_arg(
+                args.record_dir = Some(parse_path_arg(
                     &mut parser,
                     "Invalid recording directory path (UTF-8).",
                 )?);
             }
-            Long("cab-bypass") => {
-                cab_bypass = true;
-            }
-            Long("cab-optional") => {
-                cab_optional = true;
-            }
-            Long("fail-fast") => {
-                fail_fast = true;
-            }
+            Long("cab-bypass") => args.cab_bypass = true,
+            Long("cab-optional") => args.cab_optional = true,
+            Long("fail-fast") => args.fail_fast = true,
             Long("reconnect-timeout") => {
                 let val_str = next_string(
                     &mut parser,
@@ -293,32 +285,22 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                         val_str
                     ))
                 })?;
-                reconnect_timeout = Some(Duration::from_secs(secs));
+                args.reconnect_timeout = Some(Duration::from_secs(secs));
             }
             Long("gate") => {
                 let val_str = next_string(&mut parser, "Invalid gate mode value.")?;
-                gate = parse_gate_mode(&val_str)?;
+                args.gate = parse_gate_mode(&val_str)?;
             }
             Long("gate-mode") => {
                 let val_str = next_string(&mut parser, "Invalid --gate-mode value.")?;
-                gate_mode = parse_gate_selector(&val_str)?;
+                args.gate_mode = parse_gate_selector(&val_str)?;
             }
             Long("color") => {
                 let val_str = next_string(&mut parser, "Invalid color mode value.")?;
-                color = match val_str.to_lowercase().as_str() {
-                    "auto" => ColorFlag::Auto,
-                    "always" => ColorFlag::Always,
-                    "never" => ColorFlag::Never,
-                    other => {
-                        return Err(CliError::from(format!(
-                            "Invalid color mode: '{}'. Expected 'auto', 'always', or 'never'.",
-                            other
-                        )));
-                    }
-                };
+                args.color = parse_color_flag(&val_str)?;
                 // Applied immediately: any output produced after this point
                 // (including `--help`) uses the explicit policy.
-                crate::standalone::colors::apply_flag(color);
+                crate::standalone::colors::apply_flag(args.color);
             }
             Long("cpu") => {
                 let val_str = next_string(&mut parser, "Invalid CPU index value.")?;
@@ -328,70 +310,42 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                         val_str
                     ))
                 })?;
-                cpu = Some(parsed_cpu);
+                args.cpu = Some(parsed_cpu);
             }
             Long("slim") => {
                 let val_str = next_string(&mut parser, "Invalid slim override value.")?;
-                slim_override = match val_str.to_lowercase().as_str() {
-                    "auto" => SlimOverride::Auto,
-                    "full" => SlimOverride::ForceFull,
-                    "lite" => SlimOverride::ForceLite,
-                    other => {
-                        return Err(CliError::from(format!(
-                            "Invalid slim override: '{}'. Expected 'auto', 'full', or 'lite'.",
-                            other
-                        )));
-                    }
-                };
+                args.slim_override = parse_slim_override(&val_str)?;
             }
             Long("oversample") => {
                 let val_str = next_string(&mut parser, "Invalid oversample value.")?;
-                oversample = match val_str.to_lowercase().as_str() {
-                    "off" | "0" => OversampleFactor::Off,
-                    "2x" | "2" => OversampleFactor::X2,
-                    "4x" | "4" => OversampleFactor::X4,
-                    other => {
-                        return Err(CliError::from(format!(
-                            "Invalid oversample factor: '{}'. Expected 'off', '2x', or '4x'.",
-                            other
-                        )));
-                    }
-                };
+                args.oversample = parse_oversample_factor(&val_str)?;
             }
             Long("activation") => {
                 let val_str = next_string(&mut parser, "Invalid activation precision value.")?;
-                activation = Some(match val_str.to_lowercase().as_str() {
-                    "standard" | "std" => ActivationPrecision::Standard,
-                    "fast" => ActivationPrecision::Fast,
-                    other => {
-                        return Err(CliError::from(format!(
-                            "Invalid activation precision: '{}'. Expected 'standard' or 'fast'.",
-                            other
-                        )));
-                    }
-                });
+                args.activation = Some(parse_activation_precision(&val_str)?);
             }
             Short('m') | Long("model") => {
-                model_path = Some(parse_path_arg(&mut parser, "Invalid model path (UTF-8).")?);
+                args.model_path = Some(parse_path_arg(&mut parser, "Invalid model path (UTF-8).")?);
             }
             Short('c') | Long("cab") => {
-                cab_path = Some(parse_path_arg(&mut parser, "Invalid cab IR path (UTF-8).")?);
+                args.cab_path = Some(parse_path_arg(&mut parser, "Invalid cab IR path (UTF-8).")?);
             }
             Short('i') | Long("input-gain") => {
-                input_gain = parse_gain_db_arg(&mut parser, "input", "Input")?;
+                args.input_gain = parse_gain_db_arg(&mut parser, "input", "Input")?;
             }
             Short('o') | Long("output-gain") => {
-                output_gain = parse_gain_db_arg(&mut parser, "output", "Output")?;
+                args.output_gain = parse_gain_db_arg(&mut parser, "output", "Output")?;
             }
             Short('b') | Long("buffer-size") => {
                 let val_str = next_string(&mut parser, "Invalid buffer size value.")?;
-                buffer_size = val_str.parse::<u32>().map_err(|_| {
+                args.buffer_size = val_str.parse::<u32>().map_err(|_| {
                     CliError::from(format!(
                         "Invalid buffer size: '{}'. Must be an integer.",
                         val_str
                     ))
                 })?;
-                validate_buffer_size(buffer_size).map_err(|e| CliError::from(e.to_string()))?;
+                validate_buffer_size(args.buffer_size)
+                    .map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("cabsim-partition") => {
                 let val_str = next_string(&mut parser, "Invalid cabsim partition value.")?;
@@ -401,36 +355,34 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
                         val_str
                     ))
                 })?;
-                cabsim_partition =
+                args.cabsim_partition =
                     validate_cabsim_partition(parsed).map_err(|e| CliError::from(e.to_string()))?;
             }
             Long("ir-level-policy") => {
                 let val_str = next_string(&mut parser, "Invalid --ir-level-policy value.")?;
-                ir_level_policy = parse_ir_level_policy(&val_str)?;
+                args.ir_level_policy = parse_ir_level_policy(&val_str)?;
             }
             Long("dc-blocker") => {
                 let val_str = next_string(&mut parser, "Invalid --dc-blocker value.")?;
-                dc_blocker = parse_on_off_flag("--dc-blocker", &val_str)?;
+                args.dc_blocker = parse_on_off_flag("--dc-blocker", &val_str)?;
             }
             Long("calibrate-input") => {
                 let val_str = next_string(&mut parser, "Invalid --calibrate-input value.")?;
-                calibrate_input = parse_calibrate_input(&val_str)?;
+                args.calibrate_input = parse_calibrate_input(&val_str)?;
             }
             Long("input-calibration-level") => {
                 let val_str = next_string(&mut parser, "Invalid --input-calibration-level value.")?;
-                input_calibration_level_dbu = parse_input_calibration_level(&val_str)?;
+                args.input_calibration_level_dbu = parse_input_calibration_level(&val_str)?;
             }
             Long("output-mode") => {
                 let val_str = next_string(&mut parser, "Invalid --output-mode value.")?;
-                output_mode = parse_output_mode(&val_str)?;
-                output_mode_explicit = true;
+                args.output_mode = parse_output_mode(&val_str)?;
+                args.output_mode_explicit = true;
             }
-            Long("strict-calibration") => {
-                strict_calibration = true;
-            }
+            Long("strict-calibration") => args.strict_calibration = true,
             Long("output-limit") => {
                 let val_str = next_string(&mut parser, "Invalid --output-limit value.")?;
-                output_limit = parse_output_limit(&val_str)?;
+                args.output_limit = parse_output_limit(&val_str)?;
             }
             _ => return Err(CliError::from(arg.unexpected())),
         }
@@ -440,38 +392,54 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
         return Ok(CliOutcome::Help);
     }
 
-    Ok(CliOutcome::Run(Box::new(CliArgs {
-        model_path,
-        cab_path,
-        cab_bypass,
-        cab_optional,
-        input_gain,
-        output_gain,
-        buffer_size,
-        cabsim_partition,
-        ir_level_policy,
-        calibrate_input,
-        input_calibration_level_dbu,
-        output_mode,
-        output_mode_explicit,
-        strict_calibration,
-        dc_blocker,
-        output_limit,
-        diagnose,
-        diagnose_full,
-        slim_override,
-        oversample,
-        activation,
-        cpu,
-        record,
-        record_dir,
-        fail_fast,
-        reconnect_timeout,
-        gate,
-        gate_mode,
-        color,
-        pause,
-    })))
+    Ok(CliOutcome::Run(Box::new(args)))
+}
+
+fn parse_color_flag(val_str: &str) -> Result<ColorFlag, CliError> {
+    match val_str.to_lowercase().as_str() {
+        "auto" => Ok(ColorFlag::Auto),
+        "always" => Ok(ColorFlag::Always),
+        "never" => Ok(ColorFlag::Never),
+        other => Err(CliError::from(format!(
+            "Invalid color mode: '{}'. Expected 'auto', 'always', or 'never'.",
+            other
+        ))),
+    }
+}
+
+fn parse_slim_override(val_str: &str) -> Result<SlimOverride, CliError> {
+    match val_str.to_lowercase().as_str() {
+        "auto" => Ok(SlimOverride::Auto),
+        "full" => Ok(SlimOverride::ForceFull),
+        "lite" => Ok(SlimOverride::ForceLite),
+        other => Err(CliError::from(format!(
+            "Invalid slim override: '{}'. Expected 'auto', 'full', or 'lite'.",
+            other
+        ))),
+    }
+}
+
+fn parse_oversample_factor(val_str: &str) -> Result<OversampleFactor, CliError> {
+    match val_str.to_lowercase().as_str() {
+        "off" | "0" => Ok(OversampleFactor::Off),
+        "2x" | "2" => Ok(OversampleFactor::X2),
+        "4x" | "4" => Ok(OversampleFactor::X4),
+        other => Err(CliError::from(format!(
+            "Invalid oversample factor: '{}'. Expected 'off', '2x', or '4x'.",
+            other
+        ))),
+    }
+}
+
+fn parse_activation_precision(val_str: &str) -> Result<ActivationPrecision, CliError> {
+    match val_str.to_lowercase().as_str() {
+        "standard" | "std" => Ok(ActivationPrecision::Standard),
+        "fast" => Ok(ActivationPrecision::Fast),
+        other => Err(CliError::from(format!(
+            "Invalid activation precision: '{}'. Expected 'standard' or 'fast'.",
+            other
+        ))),
+    }
 }
 
 fn next_string(parser: &mut lexopt::Parser, err_msg: &'static str) -> Result<String, CliError> {

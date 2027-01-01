@@ -146,14 +146,7 @@ pub fn run_pipewire_host_with_cabinet(
         dc_blocker,
     } = config;
 
-    let reconnect_policy = if fail_fast {
-        ReconnectPolicy::fail_fast()
-    } else {
-        match reconnect_timeout {
-            Some(timeout) => ReconnectPolicy::with_backoff_timeout(timeout),
-            None => ReconnectPolicy::production(),
-        }
-    };
+    let reconnect_policy = build_reconnect_policy(fail_fast, reconnect_timeout);
 
     let mut recording_alert = recording_status.as_ref().map(|_| RecordingAlert::new());
     let recording_enabled = recording_worker.is_some();
@@ -268,7 +261,7 @@ pub fn run_pipewire_host_with_cabinet(
         // SAFETY: `pipewire::init()` was called in `main()`, `PW_THREAD_LOOP_NAME` is
         // static null-terminated, and the loop is stopped & dropped at instance teardown.
         let thread_loop = match unsafe {
-            pipewire::thread_loop::ThreadLoopBox::new(Some(identity::PW_THREAD_LOOP_NAME), None)
+            pw::thread_loop::ThreadLoopBox::new(Some(identity::PW_THREAD_LOOP_NAME), None)
         } {
             Ok(thread_loop) => thread_loop,
             Err(e) => match handle_attempt_error(
@@ -293,28 +286,27 @@ pub fn run_pipewire_host_with_cabinet(
         let context_props = pw::properties::properties! {
             "config.name" => "client.conf",
         };
-        let context =
-            match pipewire::context::ContextBox::new(thread_loop.loop_(), Some(context_props)) {
-                Ok(context) => context,
-                Err(e) => match handle_attempt_error(
-                    e,
-                    "connect",
-                    "core",
-                    &sys,
-                    &mut reconnect,
-                    &backend_status,
-                    pending_failure.as_ref(),
-                )? {
-                    RetryDecision::Retry(cause) => {
-                        pending_failure = Some(cause);
-                        continue 'host;
-                    }
-                    RetryDecision::BreakHost(failure) => {
-                        backend_failure = Some(failure);
-                        break 'host;
-                    }
-                },
-            };
+        let context = match pw::context::ContextBox::new(thread_loop.loop_(), Some(context_props)) {
+            Ok(context) => context,
+            Err(e) => match handle_attempt_error(
+                e,
+                "connect",
+                "core",
+                &sys,
+                &mut reconnect,
+                &backend_status,
+                pending_failure.as_ref(),
+            )? {
+                RetryDecision::Retry(cause) => {
+                    pending_failure = Some(cause);
+                    continue 'host;
+                }
+                RetryDecision::BreakHost(failure) => {
+                    backend_failure = Some(failure);
+                    break 'host;
+                }
+            },
+        };
         let core = match context.connect(None) {
             Ok(core) => core,
             Err(e) => match handle_attempt_error(
@@ -555,6 +547,17 @@ pub fn run_pipewire_host_with_cabinet(
         banner_emitted,
         &banner,
     )
+}
+
+fn build_reconnect_policy(fail_fast: bool, reconnect_timeout: Option<Duration>) -> ReconnectPolicy {
+    if fail_fast {
+        ReconnectPolicy::fail_fast()
+    } else {
+        match reconnect_timeout {
+            Some(timeout) => ReconnectPolicy::with_backoff_timeout(timeout),
+            None => ReconnectPolicy::production(),
+        }
+    }
 }
 
 type NamCabSource = (Vec<u8>, crate::standalone::cabinet::CabAssetKind, String);

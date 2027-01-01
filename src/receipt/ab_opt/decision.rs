@@ -160,7 +160,74 @@ pub fn evaluate_ceremony(
 
     let pgo_gain = mean_topology_gains(&topology_evals, false);
     let bolt_gain = bolt_applied.then(|| mean_topology_gains(&topology_evals, true));
+    let flags = compute_promotion_flags(&topology_evals, bolt_applied);
 
+    let LedgerSummary {
+        ledger,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+    } = build_ledger(&plain_map, &pgo_map, &bolt_map, runs)?;
+
+    let (verdict, verdict_reason, rollback) = decide_verdict(&topology_evals, bolt_applied, &flags);
+
+    let effective_reproducible_gain = flags.all_pgo_promoted || flags.all_bolt_vs_plain_promoted;
+    let bolt_reproducible_gain =
+        flags.all_bolt_promoted || (!flags.all_pgo_promoted && flags.all_bolt_vs_plain_promoted);
+
+    let doc = build_receipt_doc(ReceiptDocInput {
+        runs,
+        bolt_applied,
+        verdict: &verdict,
+        verdict_reason: &verdict_reason,
+        topologies_doc,
+        variants,
+        pgo_gain: &pgo_gain,
+        pmu_pgo_gain: &pmu_pgo_gain,
+        bolt_gain: bolt_gain.as_ref(),
+        pmu_bolt_gain: pmu_bolt_gain.as_ref(),
+        ledger,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+        bolt_reproducible_gain,
+        effective_reproducible_gain,
+        bolt_cause,
+        provenance: provenance.as_ref(),
+        bolt_lbr: bolt_lbr.as_ref(),
+        rollback: &rollback,
+    });
+
+    Ok(AbOptDecision {
+        doc,
+        verdict,
+        verdict_reason,
+        rollback,
+        plain_p99,
+        plain_max,
+        pgo_p99,
+        pgo_max,
+        bolt_p99,
+        bolt_max,
+        pgo_gain,
+        pmu_pgo_gain,
+        bolt_gain,
+        pmu_bolt_gain,
+        min_bolt_gain_pct,
+        min_bolt_max_gain_pct,
+        effective_reproducible_gain,
+        bolt_reproducible_gain,
+        topologies: topology_evals,
+        provenance,
+        bolt_lbr,
+    })
+}
+
+struct PromotionFlags {
+    all_pgo_promoted: bool,
+    all_bolt_promoted: bool,
+    all_bolt_vs_plain_promoted: bool,
+}
+
+fn compute_promotion_flags(topology_evals: &[TopologyEval], bolt_applied: bool) -> PromotionFlags {
     let no_pgo_regression = topology_evals
         .iter()
         .all(|e| e.pgo_gain_pct_p99 <= MARGIN_EPSILON);
@@ -187,69 +254,19 @@ pub fn evaluate_ceremony(
         bolt_applied && topology_evals.iter().any(|e| e.bolt_vs_plain_promoted);
     let all_bolt_vs_plain_promoted = no_bolt_vs_plain_regression && any_bolt_vs_plain_promoted;
 
-    let LedgerSummary {
-        ledger,
-        min_bolt_gain_pct,
-        min_bolt_max_gain_pct,
-    } = build_ledger(&plain_map, &pgo_map, &bolt_map, runs)?;
-
-    let (verdict, verdict_reason, rollback) = decide_verdict(
-        &topology_evals,
-        bolt_applied,
+    PromotionFlags {
         all_pgo_promoted,
         all_bolt_promoted,
         all_bolt_vs_plain_promoted,
-    );
+    }
+}
 
-    let effective_reproducible_gain = all_pgo_promoted || all_bolt_vs_plain_promoted;
-    let bolt_reproducible_gain =
-        all_bolt_promoted || (!all_pgo_promoted && all_bolt_vs_plain_promoted);
+fn delta_pct(new: f64, old: f64) -> f64 {
+    (new - old) / old * 100.0
+}
 
-    let doc = build_receipt_doc(
-        runs,
-        bolt_applied,
-        &verdict,
-        &verdict_reason,
-        topologies_doc,
-        variants,
-        &pgo_gain,
-        &pmu_pgo_gain,
-        bolt_gain.as_ref(),
-        pmu_bolt_gain.as_ref(),
-        ledger,
-        min_bolt_gain_pct,
-        min_bolt_max_gain_pct,
-        bolt_reproducible_gain,
-        effective_reproducible_gain,
-        bolt_cause,
-        provenance.as_ref(),
-        bolt_lbr.as_ref(),
-        &rollback,
-    );
-
-    Ok(AbOptDecision {
-        doc,
-        verdict,
-        verdict_reason,
-        rollback,
-        plain_p99,
-        plain_max,
-        pgo_p99,
-        pgo_max,
-        bolt_p99,
-        bolt_max,
-        pgo_gain,
-        pmu_pgo_gain,
-        bolt_gain,
-        pmu_bolt_gain,
-        min_bolt_gain_pct,
-        min_bolt_max_gain_pct,
-        effective_reproducible_gain,
-        bolt_reproducible_gain,
-        topologies: topology_evals,
-        provenance,
-        bolt_lbr,
-    })
+fn improvement_pct(new: f64, old: f64) -> f64 {
+    (old - new) / old * 100.0
 }
 
 fn evaluate_topology(
@@ -286,12 +303,11 @@ fn evaluate_topology(
     // gain_pct = (new - old) / old * 100: negative means improvement
     // (fewer cycles). improvement_pct = (old - new) / old * 100 and must
     // reach PROMOTION_MARGIN_PCT on every topology to promote.
-    let pgo_gain_pct_p99 = (pg_p99 - pl_p99) / pl_p99 * 100.0;
-    let pgo_gain_pct_max = (pg_max - pl_max) / pl_max * 100.0;
-    let pgo_gain_pct_mean = (pg_mean - pl_mean) / pl_mean * 100.0;
+    let pgo_gain_pct_p99 = delta_pct(pg_p99, pl_p99);
+    let pgo_gain_pct_max = delta_pct(pg_max, pl_max);
+    let pgo_gain_pct_mean = delta_pct(pg_mean, pl_mean);
 
-    let pgo_improvement_p99 = (pl_p99 - pg_p99) / pl_p99 * 100.0;
-    let pgo_promoted = pgo_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+    let pgo_promoted = improvement_pct(pg_p99, pl_p99) >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
 
     let (
         bolt_gain_pct_p99,
@@ -302,53 +318,81 @@ fn evaluate_topology(
         bolt_vs_plain_gain_pct_max,
         bolt_vs_plain_promoted,
     ) = if let (Some(bp99), Some(bmax), Some(bmean)) = (bt_p99, bt_max, bt_mean) {
-        let gain_p99 = (bp99 - pg_p99) / pg_p99 * 100.0;
-        let gain_max = (bmax - pg_max) / pg_max * 100.0;
-        let gain_mean = (bmean - pg_mean) / pg_mean * 100.0;
-        let improvement_p99 = (pg_p99 - bp99) / pg_p99 * 100.0;
-        let promoted = improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
-        let vs_plain_gain_p99 = (bp99 - pl_p99) / pl_p99 * 100.0;
-        let vs_plain_gain_max = (bmax - pl_max) / pl_max * 100.0;
-        let vs_plain_improvement_p99 = (pl_p99 - bp99) / pl_p99 * 100.0;
-        let vs_plain_promoted = vs_plain_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+        let promoted = improvement_pct(bp99, pg_p99) >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
+        let vs_plain_promoted =
+            improvement_pct(bp99, pl_p99) >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
         (
-            Some(gain_p99),
-            Some(gain_max),
-            Some(gain_mean),
+            Some(delta_pct(bp99, pg_p99)),
+            Some(delta_pct(bmax, pg_max)),
+            Some(delta_pct(bmean, pg_mean)),
             promoted,
-            Some(vs_plain_gain_p99),
-            Some(vs_plain_gain_max),
+            Some(delta_pct(bp99, pl_p99)),
+            Some(delta_pct(bmax, pl_max)),
             vs_plain_promoted,
         )
     } else {
         (None, None, None, false, None, None, false)
     };
 
+    let eval = TopologyEval {
+        topology: topo.to_string(),
+        plain_p99: pl_p99,
+        plain_max: pl_max,
+        plain_mean: pl_mean,
+        pgo_p99: pg_p99,
+        pgo_max: pg_max,
+        pgo_mean: pg_mean,
+        bolt_p99: bt_p99,
+        bolt_max: bt_max,
+        bolt_mean: bt_mean,
+        pgo_gain_pct_p99,
+        pgo_gain_pct_max,
+        pgo_gain_pct_mean,
+        bolt_gain_pct_p99,
+        bolt_gain_pct_max,
+        bolt_gain_pct_mean,
+        bolt_vs_plain_gain_pct_p99,
+        bolt_vs_plain_gain_pct_max,
+        pgo_promoted,
+        bolt_promoted,
+        bolt_vs_plain_promoted,
+    };
+    let topo_entry = build_topology_entry(&eval, plain, pgo, bolt, bolt_applied);
+    Ok((topo_entry, eval))
+}
+
+fn build_topology_entry(
+    eval: &TopologyEval,
+    plain: &[Value],
+    pgo: &[Value],
+    bolt: &[Value],
+    bolt_applied: bool,
+) -> Value {
     let mut topo_entry = Map::new();
     let mut topo_vars = Map::new();
     topo_vars.insert(
         "plain".to_string(),
         json!({
-            "median_p99_cycles": pl_p99.round() as u64,
-            "median_max_cycles": pl_max.round() as u64,
-            "median_mean_cycles": pl_mean,
+            "median_p99_cycles": eval.plain_p99.round() as u64,
+            "median_max_cycles": eval.plain_max.round() as u64,
+            "median_mean_cycles": eval.plain_mean,
         }),
     );
     topo_vars.insert(
         "pgo".to_string(),
         json!({
-            "median_p99_cycles": pg_p99.round() as u64,
-            "median_max_cycles": pg_max.round() as u64,
-            "median_mean_cycles": pg_mean,
+            "median_p99_cycles": eval.pgo_p99.round() as u64,
+            "median_max_cycles": eval.pgo_max.round() as u64,
+            "median_mean_cycles": eval.pgo_mean,
         }),
     );
     if bolt_applied {
         topo_vars.insert(
             "pgo+bolt".to_string(),
             json!({
-                "median_p99_cycles": bt_p99.map(|v| v.round() as u64),
-                "median_max_cycles": bt_max.map(|v| v.round() as u64),
-                "median_mean_cycles": bt_mean,
+                "median_p99_cycles": eval.bolt_p99.map(|v| v.round() as u64),
+                "median_max_cycles": eval.bolt_max.map(|v| v.round() as u64),
+                "median_mean_cycles": eval.bolt_mean,
             }),
         );
     }
@@ -356,71 +400,45 @@ fn evaluate_topology(
     topo_entry.insert(
         "pgo_gain_pct".to_string(),
         json!({
-            "p99": pgo_gain_pct_p99,
-            "max": pgo_gain_pct_max,
-            "mean": pgo_gain_pct_mean,
+            "p99": eval.pgo_gain_pct_p99,
+            "max": eval.pgo_gain_pct_max,
+            "mean": eval.pgo_gain_pct_mean,
         }),
     );
     topo_entry.insert(
         "pmu_pgo_gain_pct".to_string(),
-        Value::Object(pmu_gains_topology(plain, pgo, topo)),
+        Value::Object(pmu_gains_topology(plain, pgo, &eval.topology)),
     );
     if bolt_applied {
         topo_entry.insert(
             "bolt_gain_pct".to_string(),
             json!({
-                "p99": bolt_gain_pct_p99,
-                "max": bolt_gain_pct_max,
-                "mean": bolt_gain_pct_mean,
+                "p99": eval.bolt_gain_pct_p99,
+                "max": eval.bolt_gain_pct_max,
+                "mean": eval.bolt_gain_pct_mean,
             }),
         );
         topo_entry.insert(
             "pmu_bolt_gain_pct".to_string(),
-            Value::Object(pmu_gains_topology(pgo, bolt, topo)),
+            Value::Object(pmu_gains_topology(pgo, bolt, &eval.topology)),
         );
         topo_entry.insert(
             "bolt_vs_plain_gain_pct".to_string(),
             json!({
-                "p99": bolt_vs_plain_gain_pct_p99,
-                "max": bolt_vs_plain_gain_pct_max,
+                "p99": eval.bolt_vs_plain_gain_pct_p99,
+                "max": eval.bolt_vs_plain_gain_pct_max,
             }),
         );
     }
-    topo_entry.insert("pgo_promoted".to_string(), json!(pgo_promoted));
-    topo_entry.insert("bolt_promoted".to_string(), json!(bolt_promoted));
+    topo_entry.insert("pgo_promoted".to_string(), json!(eval.pgo_promoted));
+    topo_entry.insert("bolt_promoted".to_string(), json!(eval.bolt_promoted));
     if bolt_applied {
         topo_entry.insert(
             "bolt_vs_plain_promoted".to_string(),
-            json!(bolt_vs_plain_promoted),
+            json!(eval.bolt_vs_plain_promoted),
         );
     }
-
-    Ok((
-        Value::Object(topo_entry),
-        TopologyEval {
-            topology: topo.to_string(),
-            plain_p99: pl_p99,
-            plain_max: pl_max,
-            plain_mean: pl_mean,
-            pgo_p99: pg_p99,
-            pgo_max: pg_max,
-            pgo_mean: pg_mean,
-            bolt_p99: bt_p99,
-            bolt_max: bt_max,
-            bolt_mean: bt_mean,
-            pgo_gain_pct_p99,
-            pgo_gain_pct_max,
-            pgo_gain_pct_mean,
-            bolt_gain_pct_p99,
-            bolt_gain_pct_max,
-            bolt_gain_pct_mean,
-            bolt_vs_plain_gain_pct_p99,
-            bolt_vs_plain_gain_pct_max,
-            pgo_promoted,
-            bolt_promoted,
-            bolt_vs_plain_promoted,
-        },
-    ))
+    Value::Object(topo_entry)
 }
 
 struct LedgerSummary {
@@ -532,12 +550,10 @@ fn build_ledger(
 fn decide_verdict(
     topology_evals: &[TopologyEval],
     bolt_applied: bool,
-    all_pgo_promoted: bool,
-    all_bolt_promoted: bool,
-    all_bolt_vs_plain_promoted: bool,
+    flags: &PromotionFlags,
 ) -> (String, String, String) {
-    if !all_pgo_promoted {
-        if all_bolt_vs_plain_promoted {
+    if !flags.all_pgo_promoted {
+        if flags.all_bolt_vs_plain_promoted {
             return (
                 "PGO+BOLT".to_string(),
                 "bolt_promoted_over_plain".to_string(),
@@ -574,7 +590,7 @@ fn decide_verdict(
         );
     }
 
-    if all_bolt_promoted {
+    if flags.all_bolt_promoted {
         return (
             "PGO+BOLT".to_string(),
             "bolt_promoted".to_string(),
@@ -637,50 +653,54 @@ fn decide_verdict(
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Serializes pre-computed ceremony metrics into the versioned JSON receipt schema"
-)]
-fn build_receipt_doc(
+struct ReceiptDocInput<'a> {
     runs: u64,
     bolt_applied: bool,
-    verdict: &str,
-    verdict_reason: &str,
+    verdict: &'a str,
+    verdict_reason: &'a str,
     topologies_doc: Map<String, Value>,
     variants: Map<String, Value>,
-    pgo_gain: &Map<String, Value>,
-    pmu_pgo_gain: &Map<String, Value>,
-    bolt_gain: Option<&Map<String, Value>>,
-    pmu_bolt_gain: Option<&Map<String, Value>>,
+    pgo_gain: &'a Map<String, Value>,
+    pmu_pgo_gain: &'a Map<String, Value>,
+    bolt_gain: Option<&'a Map<String, Value>>,
+    pmu_bolt_gain: Option<&'a Map<String, Value>>,
     ledger: Vec<Value>,
     min_bolt_gain_pct: Option<f64>,
     min_bolt_max_gain_pct: Option<f64>,
     bolt_reproducible_gain: bool,
     effective_reproducible_gain: bool,
-    bolt_cause: Option<&str>,
-    provenance: Option<&CeremonyProvenance>,
-    bolt_lbr: Option<&CeremonyBoltLbr>,
-    rollback: &str,
-) -> Map<String, Value> {
+    bolt_cause: Option<&'a str>,
+    provenance: Option<&'a CeremonyProvenance>,
+    bolt_lbr: Option<&'a CeremonyBoltLbr>,
+    rollback: &'a str,
+}
+
+fn build_receipt_doc(input: ReceiptDocInput<'_>) -> Map<String, Value> {
     let mut doc = Map::new();
     doc.insert("schema_version".to_string(), json!(2));
     doc.insert("tool".to_string(), json!("ab-opt-ceremony"));
-    doc.insert("runs".to_string(), json!(runs));
-    doc.insert("bolt_applied".to_string(), json!(bolt_applied));
+    doc.insert("runs".to_string(), json!(input.runs));
+    doc.insert("bolt_applied".to_string(), json!(input.bolt_applied));
     doc.insert(
         "promotion_margin_pct".to_string(),
         json!(PROMOTION_MARGIN_PCT),
     );
-    doc.insert("verdict".to_string(), json!(verdict));
-    doc.insert("verdict_reason".to_string(), json!(verdict_reason));
-    doc.insert("topologies".to_string(), Value::Object(topologies_doc));
-    doc.insert("variants".to_string(), Value::Object(variants));
-    doc.insert("pgo_gain_pct".to_string(), Value::Object(pgo_gain.clone()));
+    doc.insert("verdict".to_string(), json!(input.verdict));
+    doc.insert("verdict_reason".to_string(), json!(input.verdict_reason));
+    doc.insert(
+        "topologies".to_string(),
+        Value::Object(input.topologies_doc),
+    );
+    doc.insert("variants".to_string(), Value::Object(input.variants));
+    doc.insert(
+        "pgo_gain_pct".to_string(),
+        Value::Object(input.pgo_gain.clone()),
+    );
     doc.insert(
         "pmu_pgo_gain_pct".to_string(),
-        Value::Object(pmu_pgo_gain.clone()),
+        Value::Object(input.pmu_pgo_gain.clone()),
     );
-    if let (Some(gain), Some(pmu_gain)) = (bolt_gain, pmu_bolt_gain) {
+    if let (Some(gain), Some(pmu_gain)) = (input.bolt_gain, input.pmu_bolt_gain) {
         doc.insert("bolt_gain_pct".to_string(), Value::Object(gain.clone()));
         doc.insert(
             "pmu_bolt_gain_pct".to_string(),
@@ -688,32 +708,35 @@ fn build_receipt_doc(
         );
     }
 
-    doc.insert("ledger".to_string(), Value::Array(ledger));
-    doc.insert("min_bolt_gain_pct".to_string(), json!(min_bolt_gain_pct));
+    doc.insert("ledger".to_string(), Value::Array(input.ledger));
+    doc.insert(
+        "min_bolt_gain_pct".to_string(),
+        json!(input.min_bolt_gain_pct),
+    );
     doc.insert(
         "min_bolt_max_gain_pct".to_string(),
-        json!(min_bolt_max_gain_pct),
+        json!(input.min_bolt_max_gain_pct),
     );
     doc.insert(
         "bolt_reproducible_gain".to_string(),
-        json!(bolt_reproducible_gain),
+        json!(input.bolt_reproducible_gain),
     );
     doc.insert(
         "effective_reproducible_gain".to_string(),
-        json!(effective_reproducible_gain),
+        json!(input.effective_reproducible_gain),
     );
-    if bolt_cause.is_some() || !bolt_applied {
+    if input.bolt_cause.is_some() || !input.bolt_applied {
         doc.insert(
             "bolt_cause".to_string(),
-            json!(bolt_cause.unwrap_or("BOLT not requested")),
+            json!(input.bolt_cause.unwrap_or("BOLT not requested")),
         );
     }
-    if let Some(p) = provenance {
+    if let Some(p) = input.provenance {
         doc.insert("provenance".to_string(), p.to_json());
     }
-    if let Some(l) = bolt_lbr {
+    if let Some(l) = input.bolt_lbr {
         doc.insert("bolt_lbr".to_string(), l.to_json());
     }
-    doc.insert("rollback".to_string(), json!(rollback));
+    doc.insert("rollback".to_string(), json!(input.rollback));
     doc
 }
