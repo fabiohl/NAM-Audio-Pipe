@@ -399,6 +399,7 @@ pub fn parse_pgo_workload_receipt<P: AsRef<Path>>(path: P) -> Option<PgoWorkload
 const MIN_TOTAL_BLOCKS: u64 = 1000;
 const MIN_CELL_BLOCKS: u64 = 4;
 const TOPOLOGIES: [&str; 3] = ["wavenet_a1", "wavenet_a2", "lstm"];
+const OPTIONAL_TOPOLOGIES: [&str; 1] = ["other"];
 const DSP_GROUPS: [&str; 6] = [
     "resampler",
     "inference",
@@ -439,6 +440,39 @@ fn cell_str<'a>(cell: &'a serde_json::Value, key: &str, idx: usize) -> Result<&'
         .ok_or_else(|| format!("PGO cell[{idx}] is missing valid string field '{key}'"))
 }
 
+fn check_known_topology_keys(
+    doc: &serde_json::Value,
+    path: &[&str],
+    label: &str,
+    present_optional: &[&str],
+) -> Result<(), String> {
+    let mut node = doc;
+    for key in path {
+        node = match node.get(*key) {
+            Some(v) => v,
+            None => return Ok(()),
+        };
+    }
+    let obj = node
+        .as_object()
+        .ok_or_else(|| format!("PGO {label} must be a JSON object"))?;
+    for key in obj.keys() {
+        if TOPOLOGIES.contains(&key.as_str()) {
+            continue;
+        }
+        if OPTIONAL_TOPOLOGIES.contains(&key.as_str()) {
+            if !present_optional.contains(&key.as_str()) {
+                return Err(format!(
+                    "PGO {label} declares topology '{key}' with no matching cells"
+                ));
+            }
+            continue;
+        }
+        return Err(format!("PGO {label} declares unknown topology '{key}'"));
+    }
+    Ok(())
+}
+
 fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
     use std::collections::BTreeMap;
 
@@ -450,9 +484,21 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
         return Err("PGO receipt 'cells' array is empty".to_string());
     }
 
-    let mut topo_blocks: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, 0)).collect();
-    let mut min_blocks: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, u64::MAX)).collect();
-    let mut min_frames: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, u64::MAX)).collect();
+    let mut topo_blocks: BTreeMap<&str, u64> = TOPOLOGIES
+        .iter()
+        .chain(OPTIONAL_TOPOLOGIES.iter())
+        .map(|&t| (t, 0))
+        .collect();
+    let mut min_blocks: BTreeMap<&str, u64> = TOPOLOGIES
+        .iter()
+        .chain(OPTIONAL_TOPOLOGIES.iter())
+        .map(|&t| (t, u64::MAX))
+        .collect();
+    let mut min_frames: BTreeMap<&str, u64> = TOPOLOGIES
+        .iter()
+        .chain(OPTIONAL_TOPOLOGIES.iter())
+        .map(|&t| (t, u64::MAX))
+        .collect();
     let mut group_min_frames: BTreeMap<(&str, &str), u64> = BTreeMap::new();
     let mut cov: BTreeMap<&str, BTreeMap<String, u64>> = MATRIX_DIMENSIONS
         .iter()
@@ -468,7 +514,11 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
 
     for (idx, cell) in cells.iter().enumerate() {
         let topology = cell_str(cell, "topology", idx)?;
-        let Some(&canonical_topo) = TOPOLOGIES.iter().find(|&&t| t == topology) else {
+        let Some(&canonical_topo) = TOPOLOGIES
+            .iter()
+            .chain(OPTIONAL_TOPOLOGIES.iter())
+            .find(|&&t| t == topology)
+        else {
             return Err(format!(
                 "PGO cell[{idx}] declares unknown topology '{topology}'"
             ));
@@ -541,7 +591,46 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
         }
     }
 
-    for topology in TOPOLOGIES {
+    let present_optional: Vec<&str> = OPTIONAL_TOPOLOGIES
+        .iter()
+        .copied()
+        .filter(|&t| min_blocks[t] != u64::MAX)
+        .collect();
+
+    check_known_topology_keys(
+        doc,
+        &["topology_blocks"],
+        "topology_blocks",
+        &present_optional,
+    )?;
+    check_known_topology_keys(
+        doc,
+        &["coverage", "topologies"],
+        "coverage.topologies",
+        &present_optional,
+    )?;
+    check_known_topology_keys(
+        doc,
+        &["progress", "min_blocks_per_topology"],
+        "progress.min_blocks_per_topology",
+        &present_optional,
+    )?;
+    check_known_topology_keys(
+        doc,
+        &["progress", "min_frames_per_topology"],
+        "progress.min_frames_per_topology",
+        &present_optional,
+    )?;
+    for group in DSP_GROUPS {
+        check_known_topology_keys(
+            doc,
+            &["progress", "groups", group, "min_frames_per_topology"],
+            &format!("progress.groups.{group}.min_frames_per_topology"),
+            &present_optional,
+        )?;
+    }
+
+    for topology in TOPOLOGIES.iter().chain(present_optional.iter()) {
         let actual_total = topo_blocks[topology];
         let declared_total = get_u64(doc, &["topology_blocks", topology]);
         if declared_total != actual_total {
@@ -549,10 +638,27 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
                 "PGO topology_blocks['{topology}'] mismatch: declared {declared_total}, cells sum {actual_total}"
             ));
         }
+        if doc
+            .get("coverage")
+            .and_then(|c| c.get("topologies"))
+            .is_some()
+        {
+            let declared_cov = get_u64(doc, &["coverage", "topologies", topology]);
+            if declared_cov != actual_total {
+                return Err(format!(
+                    "PGO coverage.topologies['{topology}'] mismatch: declared {declared_cov}, cells sum {actual_total}"
+                ));
+            }
+        }
         let actual_min_blocks = min_blocks[topology];
         if actual_min_blocks == u64::MAX {
             return Err(format!(
                 "PGO receipt has no cells for topology '{topology}'"
+            ));
+        }
+        if actual_min_blocks < MIN_CELL_BLOCKS {
+            return Err(format!(
+                "topology '{topology}' min cell blocks = {actual_min_blocks} (required >= {MIN_CELL_BLOCKS})"
             ));
         }
         let declared_min_blocks = get_u64(doc, &["progress", "min_blocks_per_topology", topology]);
@@ -562,6 +668,9 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
             ));
         }
         let actual_min_frames = min_frames[topology];
+        if actual_min_frames == 0 {
+            return Err(format!("topology '{topology}' advanced 0 frames"));
+        }
         let declared_min_frames = get_u64(doc, &["progress", "min_frames_per_topology", topology]);
         if declared_min_frames != actual_min_frames {
             return Err(format!(
@@ -570,9 +679,14 @@ fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
         }
         for group in DSP_GROUPS {
             let actual_group = group_min_frames
-                .get(&(group, topology))
+                .get(&(group, *topology))
                 .copied()
                 .unwrap_or(0);
+            if actual_group == 0 {
+                return Err(format!(
+                    "DSP group '{group}' advanced 0 frames for topology '{topology}'"
+                ));
+            }
             let declared_group = get_u64(
                 doc,
                 &[

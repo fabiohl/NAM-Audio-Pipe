@@ -236,7 +236,7 @@ phase_fuzz() {
     local args=("$t" "fuzz/corpus/$t")
     seed_dir="fuzz/seeds/$t"
     [ -d "$seed_dir" ] && args+=("$seed_dir")
-    local fuzzer_args=("-max_total_time=$FUZZ_SECONDS" "-max_len=65536" "-rss_limit_mb=2048" "-timeout=10")
+    local fuzzer_args=("-max_total_time=$FUZZ_SECONDS" "-max_len=65536" "-rss_limit_mb=2048" "-timeout=10" "-print_final_stats=1")
     [ -n "$dict_file" ] && [ -f "fuzz/dict/$dict_file" ] && fuzzer_args+=("-dict=fuzz/dict/$dict_file")
     log="$LOG_DIR/dynamic-audit-fuzz-${t}.log"
     PHASE_NAME="fuzz-$t"; CUR_LOG="$log"; emit "PHASE: fuzz-$t"
