@@ -53,6 +53,7 @@ pub fn playback_dsp_cycle(
     // The epoch is read through a seqlock: it is `None` while a mute/unmute or
     // active transition is in progress, so no block can be accepted across it.
     let Some(required_epoch) = stream_status.stable_unmuted_epoch() else {
+        output_limiter.reset();
         deliver_silence_block(stream, rt_status, stream_status, SilenceReason::Muted);
         return;
     };
@@ -133,6 +134,7 @@ pub fn playback_dsp_cycle(
             value,
         }) => Some((generation, capture_tsc, value)),
         Some(BridgeRead::StaleEpoch { .. }) => {
+            output_limiter.reset();
             stream_status
                 .playback_last_capture_tsc
                 .store(0, Ordering::Relaxed);
@@ -145,6 +147,7 @@ pub fn playback_dsp_cycle(
             return;
         }
         Some(_) => {
+            output_limiter.reset();
             stream_status
                 .playback_last_capture_tsc
                 .store(0, Ordering::Relaxed);

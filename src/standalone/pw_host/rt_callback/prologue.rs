@@ -306,10 +306,14 @@ pub fn rt_quantum_prologue(
                 };
             } else if failed_gen < requested_gen {
                 // Stale failure from an obsolete request that was superseded:
-                // clear the stale marker and keep waiting for requested_gen.
-                rt_status
-                    .resampler_failed_generation
-                    .store(0, Ordering::Release);
+                // clear only if unchanged so a concurrent newer failure is not
+                // overwritten.
+                let _ = rt_status.resampler_failed_generation.compare_exchange(
+                    failed_gen,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
                 return PrologueOutcome::Skip {
                     current_host_rate,
                     structural_applied: budget.used(),

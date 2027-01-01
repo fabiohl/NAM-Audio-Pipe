@@ -6,6 +6,7 @@
 use anyhow::{Context, Result};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::recording::guard::panic_payload_message;
@@ -199,13 +200,28 @@ pub fn spawn_recording_worker(
                 log::error!("🛑 {reason}");
                 Err(anyhow::anyhow!(reason))
             } else {
-                tokio_uring::start(async move {
-                    let result = disk_writer_loop(receiver, init).await;
-                    if let Err(e) = &result {
-                        log::error!("🛑 Disk writer error: {e:#}");
+                let status = Arc::clone(&init.status);
+                let failed_flag = Arc::clone(&init.failed_flag);
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    tokio_uring::start(async move {
+                        let result = disk_writer_loop(receiver, init).await;
+                        if let Err(e) = &result {
+                            log::error!("🛑 Disk writer error: {e:#}");
+                        }
+                        result
+                    })
+                }));
+                match outcome {
+                    Ok(result) => result,
+                    Err(payload) => {
+                        let message = panic_payload_message(&*payload);
+                        let err = anyhow::anyhow!("recording runtime panicked: {message}");
+                        let res = Err(anyhow::anyhow!("{err:#}"));
+                        publish_worker_result(&res, &status, &failed_flag);
+                        log::error!("🛑 {err:#}");
+                        res
                     }
-                    result
-                })
+                }
             }
         })
 }

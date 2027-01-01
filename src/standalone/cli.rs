@@ -13,7 +13,7 @@ const GAIN_MAX_DB: f32 = 30.0;
 
 pub use super::calibration::{
     CalibrationConfig, INPUT_CALIBRATION_LEVEL_DEFAULT_DBU, OutputMode, parse_calibrate_input,
-    parse_input_calibration_level, parse_output_mode,
+    parse_input_calibration_level, parse_on_off_flag, parse_output_mode,
 };
 pub use super::cli_domain::{
     BUFFER_SIZE_AUTO, BUFFER_SIZE_MAX, BUFFER_SIZE_MIN, BufferSizeError, CABSIM_PARTITION_ALLOWED,
@@ -410,7 +410,7 @@ pub fn try_parse_args_from(mut parser: lexopt::Parser) -> Result<CliOutcome, Cli
             }
             Long("dc-blocker") => {
                 let val_str = next_string(&mut parser, "Invalid --dc-blocker value.")?;
-                dc_blocker = parse_calibrate_input(&val_str)?;
+                dc_blocker = parse_on_off_flag("--dc-blocker", &val_str)?;
             }
             Long("calibrate-input") => {
                 let val_str = next_string(&mut parser, "Invalid --calibrate-input value.")?;

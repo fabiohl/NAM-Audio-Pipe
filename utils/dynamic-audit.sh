@@ -221,7 +221,7 @@ phase_tsan() {
 assert_fuzz_ran() {
   local log="$1" clean
   clean="$(sed -E 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
-  grep -qE 'stat::number_of_executed_units: [1-9]|\bDONE\b' <<<"$clean"
+  grep -qE 'stat::number_of_executed_units: [1-9][0-9]*' <<<"$clean"
 }
 
 phase_fuzz() {

@@ -322,6 +322,8 @@ fn amp_geometry_setup_and_callback_containment() {
             ));
             std::fs::write(&namb_path, &namb_bytes).unwrap();
             formats.push(("namb", namb_path));
+        } else if let Err(e) = namb_res {
+            eprintln!("TEST_RESULT[setup_geom_namb_{name}]=GAP:encode_namb_failed ({e})");
         }
 
         for (fmt, path) in &formats {
@@ -533,4 +535,127 @@ fn standalone_1to2_amp_sums_l_plus_r_and_matches_f64_oracle() {
             oracle[1][i]
         );
     }
+}
+
+#[test]
+fn t11_2_v32_bounded_cabinet_read_rejects_oversized_sparse_and_fifo() {
+    use crate::standalone::setup::cabsim::{MAX_CAB_MODEL_BYTES, read_bounded_regular_file};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nam_t11_2_v32_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create isolated temp dir");
+
+    // Oversized sparse file: logically exceeds MAX_CAB_MODEL_BYTES with near-zero disk usage.
+    let sparse_path = tmp_dir.join("oversized.nam");
+    {
+        let file = std::fs::File::create(&sparse_path).expect("create sparse file");
+        file.set_len(MAX_CAB_MODEL_BYTES + 1)
+            .expect("extend sparse length");
+    }
+    let sparse_err = read_bounded_regular_file(&sparse_path, MAX_CAB_MODEL_BYTES)
+        .expect_err("oversized sparse file must be rejected");
+    assert!(
+        sparse_err.to_string().contains("exceeds the maximum"),
+        "unexpected sparse error: {sparse_err}"
+    );
+
+    // FIFO without writer: must fail quickly without blocking.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        let fifo_path = tmp_dir.join("cab.wav");
+        let c_path = CString::new(fifo_path.to_string_lossy().as_bytes()).expect("fifo cstring");
+        // SAFETY: valid NUL-terminated path created inside our unique temp dir.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+        let start = Instant::now();
+        let fifo_err =
+            read_bounded_regular_file(&fifo_path, MAX_CAB_MODEL_BYTES).expect_err("FIFO rejected");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "FIFO check must not block"
+        );
+        assert!(
+            fifo_err.to_string().contains("regular file"),
+            "unexpected FIFO error: {fifo_err}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn t11_1_v33_load_initial_model_rejects_full_queue_without_publishing_globals() {
+    use crate::standalone::calibration::CalibrationConfig;
+    use neural_amp_modeler_rs::common::diagnostics::{
+        ACTIVE_MODEL_MEMORY_BYTES, ACTIVE_MODEL_NAME,
+    };
+    use neural_amp_modeler_rs::common::spsc::ParamPayload;
+    use std::sync::atomic::Ordering;
+
+    let _guard = GLOBAL_MODEL_STATE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let sys = SystemSnapshot::capture();
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "nam_t11_1_v33_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).expect("create isolated temp dir");
+    let model_path = tmp_dir.join("linear_mono.nam");
+    std::fs::write(
+        &model_path,
+        r#"{"version":"0.6.0","architecture":"Linear","sample_rate":48000,"config":{"receptive_field":2,"bias":true,"in_channels":1,"out_channels":1},"weights":[1.0,0.0,0.0]}"#,
+    )
+    .expect("write temp model");
+
+    let (mut param_producer, _param_consumer) = rtrb::RingBuffer::<ParamPayload>::new(4);
+
+    // Establish baseline globals from a known model name.
+    let baseline_name = "baseline-model-sentinel.nam".to_string();
+    if let Ok(mut name) = ACTIVE_MODEL_NAME.write() {
+        *name = baseline_name.clone();
+    }
+    ACTIVE_MODEL_MEMORY_BYTES.store(12_345, Ordering::Relaxed);
+
+    // Fill the parameter command queue completely.
+    while param_producer.push(ParamPayload::InputGain(1.0)).is_ok() {}
+
+    let err = try_load_initial_model(
+        Some(model_path.as_path()),
+        &sys,
+        CalibrationConfig::default(),
+        false,
+        false,
+        &mut param_producer,
+    )
+    .err()
+    .expect("full parameter queue must fail");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        err.contains("queue is full"),
+        "unexpected queue-full error: {err}"
+    );
+    assert_eq!(
+        *ACTIVE_MODEL_NAME.read().unwrap(),
+        baseline_name,
+        "failed enqueue must not overwrite ACTIVE_MODEL_NAME"
+    );
+    assert_eq!(
+        ACTIVE_MODEL_MEMORY_BYTES.load(Ordering::Relaxed),
+        12_345,
+        "failed enqueue must not overwrite ACTIVE_MODEL_MEMORY_BYTES"
+    );
 }

@@ -562,36 +562,45 @@ fn rt_deadline_full() {
         let cap_chunk_l_ptr = &raw mut cap_chunk_l;
         let cap_chunk_r_ptr = &raw mut cap_chunk_r;
 
-        let win_l = resolve_capture_chunk_window(
-            cap_chunk_l_ptr,
-            cap_ptr_l,
-            max_bytes,
-            cap_ptr_r,
-            max_bytes,
-            &rt_status,
-        );
-        let win_r = resolve_capture_chunk_window(
-            cap_chunk_r_ptr,
-            cap_ptr_l,
-            max_bytes,
-            cap_ptr_r,
-            max_bytes,
-            &rt_status,
-        );
-        if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
-            let _ = handle_spa_pair_fail_closed(
+        // SAFETY: `cap_chunk_*` and `cap_ptr_*` point to live owned local buffers.
+        let win_l = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_l_ptr,
                 cap_ptr_l,
                 max_bytes,
-                cap_chunk_l_ptr,
-                off_l,
-                sz_l,
                 cap_ptr_r,
                 max_bytes,
-                cap_chunk_r_ptr,
-                off_r,
-                sz_r,
                 &rt_status,
-            );
+            )
+        };
+        // SAFETY: same live owned local buffers.
+        let win_r = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_r_ptr,
+                cap_ptr_l,
+                max_bytes,
+                cap_ptr_r,
+                max_bytes,
+                &rt_status,
+            )
+        };
+        if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
+            // SAFETY: same live owned local buffers.
+            let _ = unsafe {
+                handle_spa_pair_fail_closed(
+                    cap_ptr_l,
+                    max_bytes,
+                    cap_chunk_l_ptr,
+                    off_l,
+                    sz_l,
+                    cap_ptr_r,
+                    max_bytes,
+                    cap_chunk_r_ptr,
+                    off_r,
+                    sz_r,
+                    &rt_status,
+                )
+            };
         }
 
         h.run_callback(&mut cap_l, &mut cap_r, BLOCK);
@@ -670,36 +679,45 @@ fn rt_deadline_full() {
 
         // Stage 1: Capture / SPA validation
         let t0 = now_ns();
-        let win_l = resolve_capture_chunk_window(
-            cap_chunk_l_ptr,
-            cap_ptr_l,
-            max_bytes,
-            cap_ptr_r,
-            max_bytes,
-            &rt_status,
-        );
-        let win_r = resolve_capture_chunk_window(
-            cap_chunk_r_ptr,
-            cap_ptr_l,
-            max_bytes,
-            cap_ptr_r,
-            max_bytes,
-            &rt_status,
-        );
-        let spa_pair = if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
-            handle_spa_pair_fail_closed(
+        // SAFETY: `cap_chunk_*` and `cap_ptr_*` point to live owned local buffers.
+        let win_l = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_l_ptr,
                 cap_ptr_l,
                 max_bytes,
-                cap_chunk_l_ptr,
-                off_l,
-                sz_l,
                 cap_ptr_r,
                 max_bytes,
-                cap_chunk_r_ptr,
-                off_r,
-                sz_r,
                 &rt_status,
             )
+        };
+        // SAFETY: same live owned local buffers.
+        let win_r = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_r_ptr,
+                cap_ptr_l,
+                max_bytes,
+                cap_ptr_r,
+                max_bytes,
+                &rt_status,
+            )
+        };
+        let spa_pair = if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
+            // SAFETY: same live owned local buffers.
+            unsafe {
+                handle_spa_pair_fail_closed(
+                    cap_ptr_l,
+                    max_bytes,
+                    cap_chunk_l_ptr,
+                    off_l,
+                    sz_l,
+                    cap_ptr_r,
+                    max_bytes,
+                    cap_chunk_r_ptr,
+                    off_r,
+                    sz_r,
+                    &rt_status,
+                )
+            }
         } else {
             None
         };
@@ -937,6 +955,14 @@ fn rt_deadline_artifact_binary() {
                 "pipewire binary is required for rt_deadline_artifact_binary in --strict mode"
             );
             eprintln!("TEST_RESULT[rt_deadline_binary]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            assert!(
+                !env.strict,
+                "wireplumber binary is required for rt_deadline_artifact_binary in --strict mode"
+            );
+            eprintln!("TEST_RESULT[rt_deadline_binary]=GAP:wireplumber_missing");
             return;
         }
         Err(e) => panic!("failed to start PrivatePipewire for rt_deadline_artifact_binary: {e:?}"),

@@ -122,10 +122,14 @@ impl SharedBackendStatus {
     }
 
     /// Transitions to [`BackendState::Failed`] for `stream` and records the
-    /// sticky failure detail.
+    /// sticky failure detail. Preserves the first terminal failure cause if
+    /// the backend has already failed.
     pub fn mark_failed(&self, stream: &'static str, reason: impl Into<String>) {
-        let reason = reason.into();
         let mut guard = self.lock_state();
+        if self.failed.load(Ordering::Acquire) {
+            return;
+        }
+        let reason = reason.into();
         self.set_state_locked(
             &mut guard,
             BackendState::Failed {

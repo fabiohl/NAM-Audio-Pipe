@@ -444,6 +444,10 @@ fn sigterm_subprocess_finalizes_wav_gracefully() {
             println!("TEST_RESULT[sigterm_acceptance]=GAP:pipewire_binary_missing");
             return;
         }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[sigterm_acceptance]=GAP:wireplumber_missing");
+            return;
+        }
         Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),
     };
     assert!(
@@ -519,6 +523,10 @@ fn sigterm_subprocess_finalizes_wav_gracefully_gate_off() {
         Ok(pw) => pw,
         Err(common::private_pw::PrivatePwError::BinaryMissing) => {
             println!("TEST_RESULT[sigterm_acceptance]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[sigterm_acceptance]=GAP:wireplumber_missing");
             return;
         }
         Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),
@@ -608,6 +616,10 @@ fn double_signal_burst_within_grace_window_stays_graceful() {
         Ok(pw) => pw,
         Err(common::private_pw::PrivatePwError::BinaryMissing) => {
             println!("TEST_RESULT[double_signal]=GAP:pipewire_binary_missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[double_signal]=GAP:wireplumber_missing");
             return;
         }
         Err(e) => panic!("failed to start PrivatePipewire: {e:?}"),

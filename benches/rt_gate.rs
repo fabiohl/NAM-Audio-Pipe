@@ -274,10 +274,14 @@ fn bench_spa_capture(c: &mut Criterion) {
     let ptr_r = r.as_ptr() as usize;
     let rt_status = RtStatusFlags::default();
 
-    let win_l =
-        resolve_capture_chunk_window(chunk_l_ptr, ptr_l, n_bytes, ptr_r, n_bytes, &rt_status);
-    let win_r =
-        resolve_capture_chunk_window(chunk_r_ptr, ptr_l, n_bytes, ptr_r, n_bytes, &rt_status);
+    // SAFETY: local live aligned buffers and initialized `spa_chunk` descriptors.
+    let win_l = unsafe {
+        resolve_capture_chunk_window(chunk_l_ptr, ptr_l, n_bytes, ptr_r, n_bytes, &rt_status)
+    };
+    // SAFETY: same local live aligned buffers and initialized `spa_chunk` descriptors.
+    let win_r = unsafe {
+        resolve_capture_chunk_window(chunk_r_ptr, ptr_l, n_bytes, ptr_r, n_bytes, &rt_status)
+    };
     assert!(
         matches!((win_l, win_r), (Some(_), Some(_))),
         "SPA_Capture_Validate_64: valid descriptors must resolve"
@@ -293,38 +297,47 @@ fn bench_spa_capture(c: &mut Criterion) {
             for _ in 0..iters {
                 let start = Instant::now();
                 for _ in 0..MICRO_BATCH {
-                    let win_l = resolve_capture_chunk_window(
-                        chunk_l_ptr,
-                        ptr_l,
-                        n_bytes,
-                        ptr_r,
-                        n_bytes,
-                        &rt_status,
-                    );
-                    let win_r = resolve_capture_chunk_window(
-                        chunk_r_ptr,
-                        ptr_l,
-                        n_bytes,
-                        ptr_r,
-                        n_bytes,
-                        &rt_status,
-                    );
+                    // SAFETY: local live aligned buffers and initialized `spa_chunk` descriptors.
+                    let win_l = unsafe {
+                        resolve_capture_chunk_window(
+                            chunk_l_ptr,
+                            ptr_l,
+                            n_bytes,
+                            ptr_r,
+                            n_bytes,
+                            &rt_status,
+                        )
+                    };
+                    // SAFETY: same local live aligned buffers and initialized `spa_chunk` descriptors.
+                    let win_r = unsafe {
+                        resolve_capture_chunk_window(
+                            chunk_r_ptr,
+                            ptr_l,
+                            n_bytes,
+                            ptr_r,
+                            n_bytes,
+                            &rt_status,
+                        )
+                    };
                     let pair = if let (Some((offset_l, size_l)), Some((offset_r, size_r))) =
                         (win_l, win_r)
                     {
-                        handle_spa_pair_fail_closed(
-                            ptr_l,
-                            n_bytes,
-                            chunk_l_ptr,
-                            offset_l,
-                            size_l,
-                            ptr_r,
-                            n_bytes,
-                            chunk_r_ptr,
-                            offset_r,
-                            size_r,
-                            &rt_status,
-                        )
+                        // SAFETY: same local live aligned buffers and initialized `spa_chunk` descriptors.
+                        unsafe {
+                            handle_spa_pair_fail_closed(
+                                ptr_l,
+                                n_bytes,
+                                chunk_l_ptr,
+                                offset_l,
+                                size_l,
+                                ptr_r,
+                                n_bytes,
+                                chunk_r_ptr,
+                                offset_r,
+                                size_r,
+                                &rt_status,
+                            )
+                        }
                     } else {
                         None
                     };
@@ -881,37 +894,46 @@ impl FullCycle {
         let chunk_l_ptr = &raw const self.cap_chunk_l;
         let chunk_r_ptr = &raw const self.cap_chunk_r;
 
-        let win_l = resolve_capture_chunk_window(
-            chunk_l_ptr,
-            cap_l_ptr,
-            n_bytes,
-            cap_r_ptr,
-            n_bytes,
-            &self.rt_status,
-        );
-        let win_r = resolve_capture_chunk_window(
-            chunk_r_ptr,
-            cap_l_ptr,
-            n_bytes,
-            cap_r_ptr,
-            n_bytes,
-            &self.rt_status,
-        );
+        // SAFETY: `l`/`r` and `self.cap_chunk_*` are live aligned local/owned buffers.
+        let win_l = unsafe {
+            resolve_capture_chunk_window(
+                chunk_l_ptr,
+                cap_l_ptr,
+                n_bytes,
+                cap_r_ptr,
+                n_bytes,
+                &self.rt_status,
+            )
+        };
+        // SAFETY: same live aligned local/owned buffers.
+        let win_r = unsafe {
+            resolve_capture_chunk_window(
+                chunk_r_ptr,
+                cap_l_ptr,
+                n_bytes,
+                cap_r_ptr,
+                n_bytes,
+                &self.rt_status,
+            )
+        };
         let capture_ok =
             if let (Some((offset_l, size_l)), Some((offset_r, size_r))) = (win_l, win_r) {
-                handle_spa_pair_fail_closed(
-                    cap_l_ptr,
-                    n_bytes,
-                    chunk_l_ptr,
-                    offset_l,
-                    size_l,
-                    cap_r_ptr,
-                    n_bytes,
-                    chunk_r_ptr,
-                    offset_r,
-                    size_r,
-                    &self.rt_status,
-                )
+                // SAFETY: same live aligned local/owned buffers.
+                unsafe {
+                    handle_spa_pair_fail_closed(
+                        cap_l_ptr,
+                        n_bytes,
+                        chunk_l_ptr,
+                        offset_l,
+                        size_l,
+                        cap_r_ptr,
+                        n_bytes,
+                        chunk_r_ptr,
+                        offset_r,
+                        size_r,
+                        &self.rt_status,
+                    )
+                }
                 .is_some()
             } else {
                 false

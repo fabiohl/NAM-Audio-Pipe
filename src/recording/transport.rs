@@ -24,12 +24,14 @@ use rtrb::{Consumer, Producer};
 use std::sync::atomic::Ordering;
 
 use super::buffer::{
-    AudioMetadata, ControlPayload, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT, create_control_ring_buffer,
+    AudioMetadata, ControlPayload, MAX_BLOCK_SIZE, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT,
+    RecordingLossCounters, create_control_ring_buffer,
 };
 use super::pool::{
     MAX_SILENCE_FRAMES, MAX_SILENCE_MARKERS_PER_CALL, POOL_CAPACITY, PoolConsumer, PoolProducer,
     RecordingPool,
 };
+use std::sync::Arc;
 
 /// Producer half of the recording transport, held by
 /// [`crate::recording::guard::RecordingWorkerGuard`] (RAII custody) and reached
@@ -65,6 +67,8 @@ pub struct RecordingSender {
     /// so would attribute a segment to the wrong timebase and change its
     /// duration. `0` means no deferred batch is active.
     deferred_silence_rate: u32,
+    /// Per-session loss counters shared with the receiver and worker guard.
+    loss: Option<Arc<RecordingLossCounters>>,
 }
 
 /// Consumer half of the recording transport, moved to the `nam-recording-io`
@@ -72,6 +76,7 @@ pub struct RecordingSender {
 pub struct RecordingReceiver {
     pub(crate) control: Consumer<ControlPayload>,
     pub(crate) pool: PoolConsumer<POOL_CAPACITY>,
+    pub(crate) loss: Arc<RecordingLossCounters>,
 }
 
 impl RecordingSender {
@@ -115,6 +120,7 @@ impl RecordingSender {
             pending_silence_frames: 0,
             deferred_silence_frames: 0,
             deferred_silence_rate: 0,
+            loss: None,
         }
     }
 
@@ -133,7 +139,25 @@ impl RecordingSender {
             pending_silence_frames: 0,
             deferred_silence_frames: 0,
             deferred_silence_rate: 0,
+            loss: Some(Arc::new(RecordingLossCounters::new())),
         }
+    }
+
+    /// Shared per-session loss counters (`None` when recording is disabled).
+    #[must_use]
+    pub fn loss_counters(&self) -> Option<Arc<RecordingLossCounters>> {
+        self.loss.as_ref().map(Arc::clone)
+    }
+
+    /// RT-safe: credits one dropped recording block (`frames` stereo frames) to
+    /// this session's counters and the cumulative process-wide telemetry.
+    #[inline]
+    pub fn record_overrun(&self, frames: u64) {
+        if let Some(loss) = &self.loss {
+            loss.record(1, frames);
+        }
+        OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
+        OVERRUN_FRAMES_COUNT.fetch_add(frames, Ordering::Relaxed);
     }
 
     /// Whether any producer channel is present (recording enabled).
@@ -237,8 +261,7 @@ impl RecordingSender {
         self.deferred_silence_frames = 0;
         self.deferred_silence_rate = 0;
         if frames > 0 {
-            OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
-            OVERRUN_FRAMES_COUNT.fetch_add(frames, Ordering::Relaxed);
+            self.record_overrun(frames);
         }
     }
 
@@ -294,10 +317,13 @@ impl RecordingSender {
     /// RT-safe: publishes one stereo audio block into the pool —
     /// `try_acquire` → `fill_planar` in place → `publish`. Zero heap
     /// allocations on the RT thread. Returns whether the block was accepted
-    /// (`false` = pool exhausted / no channel — the caller accounts it as an
-    /// overrun).
+    /// (`false` = mismatched/oversized channel geometry, pool exhausted, or no
+    /// channel — the caller accounts it as an overrun).
     #[inline]
     pub fn try_push_audio(&mut self, left: &[f32], right: &[f32]) -> bool {
+        if left.len() != right.len() || left.len() > MAX_BLOCK_SIZE / 2 {
+            return false;
+        }
         let Some(producer) = self.pool.as_mut() else {
             return false;
         };
@@ -375,14 +401,22 @@ impl RecordingSender {
         self.pending_silence_frames = 0;
         self.deferred_silence_frames = 0;
         if frames > 0 {
-            OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
-            OVERRUN_FRAMES_COUNT.fetch_add(frames, Ordering::Relaxed);
+            self.record_overrun(frames);
         }
     }
 
     /// Total slots lost by dropping an `AcquiredSlot` without publishing.
     pub fn leaked_slots(&self) -> u64 {
         self.pool.as_ref().map_or(0, |p| p.leaked_slots())
+    }
+}
+
+impl Drop for RecordingSender {
+    fn drop(&mut self) {
+        // Ensure any pending or deferred intentional silence that was never
+        // flushed via `try_push_stream_stop` is accounted in overrun telemetry
+        // rather than silently disappearing when the sender is abandoned.
+        self.account_unpublished_silence();
     }
 }
 
@@ -418,6 +452,12 @@ impl RecordingReceiver {
     pub fn leaked_slots(&self) -> u64 {
         self.pool.leaked_slots()
     }
+
+    /// Shared per-session loss counters for this recording worker.
+    #[must_use]
+    pub fn loss_counters(&self) -> Arc<RecordingLossCounters> {
+        Arc::clone(&self.loss)
+    }
 }
 
 /// Builds a fresh recording transport pair (sender → RT / guard, receiver →
@@ -429,6 +469,7 @@ pub fn create_recording_transport() -> (RecordingSender, RecordingReceiver) {
     let (control, control_consumer) = create_control_ring_buffer(super::buffer::CONTROL_CAPACITY);
     let pool = RecordingPool::<POOL_CAPACITY>::new();
     let (pool_producer, pool_consumer) = pool.split();
+    let loss = Arc::new(RecordingLossCounters::new());
     let sender = RecordingSender {
         control: Some(control),
         pool: Some(pool_producer),
@@ -437,10 +478,12 @@ pub fn create_recording_transport() -> (RecordingSender, RecordingReceiver) {
         pending_silence_frames: 0,
         deferred_silence_frames: 0,
         deferred_silence_rate: 0,
+        loss: Some(Arc::clone(&loss)),
     };
     let receiver = RecordingReceiver {
         control: control_consumer,
         pool: pool_consumer,
+        loss,
     };
     (sender, receiver)
 }

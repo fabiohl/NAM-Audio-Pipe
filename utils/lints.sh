@@ -123,7 +123,7 @@ run_step policies phase_policies
 
 # Static RT-path allocation scan (source level). The binary-level half is the
 # disassembly gate in build-release.sh (codegen-profile.json).
-run_step rt_alloc_scan utils/verify_no_rt_alloc.sh
+run_step rt_alloc_scan env lib_quiet=1 utils/verify_no_rt_alloc.sh
 
 # Product metadata is validated by the official AppStream/desktop tools; the
 # crate/product tests additionally enforce well-formedness and version sync.

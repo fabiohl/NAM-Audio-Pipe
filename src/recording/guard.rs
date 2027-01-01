@@ -26,7 +26,7 @@
 //!   propagates into the process exit code: recording failures can no longer
 //!   masquerade as a successful run.
 
-use crate::recording::buffer::{OVERRUN_COUNT, OVERRUN_FRAMES_COUNT};
+use crate::recording::buffer::RecordingLossCounters;
 use crate::recording::transport::RecordingSender;
 use crate::standalone::exit::ExitKind;
 use std::sync::Arc;
@@ -170,6 +170,9 @@ pub struct RecordingWorkerGuard {
     /// the worker already exited and the `StreamStop` push is skipped (the
     /// ring would never drain).
     failed: Option<Arc<AtomicBool>>,
+    /// Per-session loss counters captured from `sender` so classification never
+    /// mixes losses from concurrent or prior recording sessions.
+    loss: Option<Arc<RecordingLossCounters>>,
     /// Set once the ordered teardown ran, so a consumed guard never tears down
     /// twice (the `Drop` of a guard finished by [`RecordingWorkerGuard::shutdown`]
     /// must be a no-op).
@@ -187,10 +190,12 @@ impl RecordingWorkerGuard {
         sender: Option<RecordingSender>,
         failed: Option<Arc<AtomicBool>>,
     ) -> Self {
+        let loss = sender.as_ref().and_then(RecordingSender::loss_counters);
         Self {
             handle: Some(handle),
             sender,
             failed,
+            loss,
             teardown_done: false,
         }
     }
@@ -242,7 +247,7 @@ impl RecordingWorkerGuard {
         let (outcome, leaked) =
             teardown(&mut self.handle, &mut self.sender, self.failed.as_deref());
         self.teardown_done = true;
-        classify_loss(outcome, leaked)
+        classify_loss(outcome, leaked, self.loss.as_deref())
     }
 }
 
@@ -259,7 +264,7 @@ impl Drop for RecordingWorkerGuard {
         // non-clean teardown is logged for the diagnostics trace.
         let (outcome, leaked) =
             teardown(&mut self.handle, &mut self.sender, self.failed.as_deref());
-        let outcome = classify_loss(outcome, leaked);
+        let outcome = classify_loss(outcome, leaked, self.loss.as_deref());
         self.teardown_done = true;
         if !matches!(outcome, RecordingWorkerOutcome::Success) {
             log::warn!(
@@ -308,11 +313,14 @@ fn teardown(
 /// them at zero, so a plain [`RecordingWorkerOutcome::Success`] is preserved.
 /// Any other outcome (failure, panic, timeout) is passed through unchanged —
 /// loss classification is only relevant on an otherwise-clean join.
-fn classify_loss(outcome: RecordingWorkerOutcome, leaked_slots: u64) -> RecordingWorkerOutcome {
+fn classify_loss(
+    outcome: RecordingWorkerOutcome,
+    leaked_slots: u64,
+    loss: Option<&RecordingLossCounters>,
+) -> RecordingWorkerOutcome {
     match outcome {
         RecordingWorkerOutcome::Success => {
-            let overrun_blocks = OVERRUN_COUNT.load(Ordering::Relaxed);
-            let frames = OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed);
+            let (overrun_blocks, frames) = loss.map_or((0, 0), RecordingLossCounters::snapshot);
             let blocks = overrun_blocks.max(leaked_slots);
             if blocks > 0 || frames > 0 {
                 RecordingWorkerOutcome::SuccessWithLoss { blocks, frames }

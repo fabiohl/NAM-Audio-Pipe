@@ -167,7 +167,7 @@ if [ "$DO_CERTIFY" = 1 ]; then
     rm -f "$RELEASE_RECEIPT"
     phase certify
     CERT_LOG="$LOG_DIR/build-release-certify.log"
-    if [ -f "$LOG_DIR/tests-long-status.tsv" ] && grep -q 'scope=partial' "$LOG_DIR/tests-long-status.tsv"; then
+    if [ -f "$LOG_DIR/tests-long-status.tsv" ] && awk -F'\t' '$5 == "scope=partial" { found=1 } END { exit !found }' "$LOG_DIR/tests-long-status.tsv"; then
         fail_phase certify 1 "$CERT_LOG (tests-long ran with partial scope)"
         finish || true
         exit 1
@@ -401,7 +401,8 @@ BOLT_PROOF=none
 CEREMONY_VERDICT=""
 CEREMONY_REJECTION="no ceremony receipt"
 if [ -f "$CEREMONY_RECEIPT" ]; then
-    CEREMONY_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" 2>"$LOG_DIR/build-release-ceremony_proof.err" || true)
+    CARGO_LOCK_SHA=$(sha256sum Cargo.lock | awk '{print $1}')
+    CEREMONY_VERDICT=$("$RECEIPT_BIN" ceremony-proof --receipt "$CEREMONY_RECEIPT" --git-sha "$GIT_COMMIT" --lock-sha "$CARGO_LOCK_SHA" 2>"$LOG_DIR/build-release-ceremony_proof.err" || true)
     CEREMONY_REJECTION=$(cat "$LOG_DIR/build-release-ceremony_proof.err")
     cat "$LOG_DIR/build-release-ceremony_proof.err" >> "$BOLT_LOG"
 fi

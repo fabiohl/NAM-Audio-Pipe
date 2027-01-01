@@ -91,7 +91,9 @@ fn print_help() {
     println!("  pipe_long_receipt summary [--out <file>]");
     println!("  pipe_long_receipt validate [--out <file>] [--strict]");
     println!("  pipe_long_receipt pgo-check --receipt <file>");
-    println!("  pipe_long_receipt ceremony-proof --receipt <file> [--git-sha <sha>]");
+    println!(
+        "  pipe_long_receipt ceremony-proof --receipt <file> [--git-sha <sha>] [--lock-sha <sha>]"
+    );
     println!(
         "  pipe_long_receipt build-receipt --artifact <path> [--out <file>] [--strict] [options...]"
     );
@@ -538,8 +540,9 @@ fn cmd_ceremony_proof(args: &[String]) {
         Err(e) => die_usage("ceremony-proof", &e),
     };
     let git_sha = flags.get("git-sha").map(|s| s.as_str());
+    let lock_sha = flags.get("lock-sha").map(|s| s.as_str());
 
-    match validate_ab_opt_ceremony_receipt(&receipt, git_sha, None) {
+    match validate_ab_opt_ceremony_receipt(&receipt, git_sha, lock_sha) {
         Ok((_proof_id, _samples, _fdata_sha, verdict)) => {
             println!("{verdict}");
             exit(0);

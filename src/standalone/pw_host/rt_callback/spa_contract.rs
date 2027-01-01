@@ -11,6 +11,43 @@ use neural_amp_modeler_rs::common::spsc::{RT_STATUS_HOST_CONTRACT_VIOLATION, RtS
 use neural_amp_modeler_rs::dsp::pipeline::MAX_BRIDGE_BUF;
 use pipewire as pw;
 
+/// Pure arithmetic FFI contract validation for a single raw PipeWire buffer channel.
+///
+/// Does not dereference `ptr` or create any slice reference — it checks only
+/// base/offset alignment, byte cardinality, `offset + size <= max_len` against
+/// the full host-declared buffer length (without falsely rejecting valid
+/// offsets beyond `MAX_BRIDGE_BUF * sizeof(f32)` on larger buffers), and the
+/// separate `n_samples <= MAX_BRIDGE_BUF` quantum cap.
+#[inline(always)]
+pub(crate) fn check_ffi_contract_raw(
+    ptr: usize,
+    max_len: usize,
+    offset: usize,
+    size: usize,
+) -> Option<(usize, usize)> {
+    let align = std::mem::align_of::<f32>();
+    let stride = std::mem::size_of::<f32>();
+    if ptr == 0 || !ptr.is_multiple_of(align) || !offset.is_multiple_of(align) {
+        core::hint::cold_path();
+        return None;
+    }
+    if !size.is_multiple_of(stride) {
+        core::hint::cold_path();
+        return None;
+    }
+    let end = offset.checked_add(size)?;
+    if end > max_len {
+        core::hint::cold_path();
+        return None;
+    }
+    let n_samples = size / stride;
+    if n_samples > MAX_BRIDGE_BUF {
+        core::hint::cold_path();
+        return None;
+    }
+    Some((size, n_samples))
+}
+
 /// Runtime FFI contract validation for a single PipeWire buffer channel.
 ///
 /// Returns `(n_bytes, n_samples)` if the contract is satisfied, or `None` if
@@ -24,29 +61,52 @@ use pipewire as pw;
 /// quantum is rejected here — before any access to the fixed-capacity `DspBuffers` —
 /// so `capture_dsp_pipeline` can never panic on an out-of-bounds copy inside
 /// the RT callback.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn check_ffi_contract(raw: &[u8], offset: usize, size: usize) -> Option<(usize, usize)> {
-    let align = std::mem::align_of::<f32>();
-    let stride = std::mem::size_of::<f32>();
-    if !(raw.as_ptr() as usize).is_multiple_of(align) || !offset.is_multiple_of(align) {
+    check_ffi_contract_raw(raw.as_ptr() as usize, raw.len(), offset, size)
+}
+
+/// Pure arithmetic stereo FFI contract validation for raw `(ptr, max_len, offset, size)` pairs.
+///
+/// Proves per-channel alignment, bounds against `max_len`, quantum cap
+/// (`<= MAX_BRIDGE_BUF`), frame symmetry, and strict pointer disjunction
+/// without constructing any intermediate slice references.
+#[inline(always)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Raw SPA descriptor fields required by the FFI contract; signature avoids forming intermediate slices"
+)]
+pub(crate) fn check_spa_buffer_pair_raw(
+    ptr_l: usize,
+    max_l: usize,
+    offset_l: usize,
+    size_l: usize,
+    ptr_r: usize,
+    max_r: usize,
+    offset_r: usize,
+    size_r: usize,
+) -> Option<(usize, usize)> {
+    let (n_bytes_l, n_samples_l) = check_ffi_contract_raw(ptr_l, max_l, offset_l, size_l)?;
+    let (n_bytes_r, n_samples_r) = check_ffi_contract_raw(ptr_r, max_r, offset_r, size_r)?;
+
+    if n_samples_l != n_samples_r {
         core::hint::cold_path();
         return None;
     }
-    if !size.is_multiple_of(stride) {
+
+    let p_l = ptr_l.checked_add(offset_l)?;
+    let p_r = ptr_r.checked_add(offset_r)?;
+    let end_l = p_l.checked_add(n_bytes_l)?;
+    let end_r = p_r.checked_add(n_bytes_r)?;
+
+    if (p_l < end_r) && (p_r < end_l) {
+        // Overlap detected (aliasing of mutable buffers) -> reject.
         core::hint::cold_path();
         return None;
     }
-    let end = offset.checked_add(size)?;
-    if end > raw.len() {
-        core::hint::cold_path();
-        return None;
-    }
-    let n_samples = size / stride;
-    if n_samples > MAX_BRIDGE_BUF {
-        core::hint::cold_path();
-        return None;
-    }
-    Some((size, n_samples))
+
+    Some((n_bytes_l, n_samples_l))
 }
 
 /// Consolidated stereo FFI contract validation for a pair of SPA audio
@@ -61,6 +121,7 @@ pub(crate) fn check_ffi_contract(raw: &[u8], offset: usize, size: usize) -> Opti
 /// hands us identical or partially overlapping descriptors.
 ///
 /// Returns `(n_bytes, n_samples)` (identical for both channels) on success.
+#[cfg(test)]
 #[inline(always)]
 pub(crate) fn check_spa_buffer_pair(
     raw_l: &[u8],
@@ -70,26 +131,16 @@ pub(crate) fn check_spa_buffer_pair(
     offset_r: usize,
     size_r: usize,
 ) -> Option<(usize, usize)> {
-    let (n_bytes_l, n_samples_l) = check_ffi_contract(raw_l, offset_l, size_l)?;
-    let (n_bytes_r, n_samples_r) = check_ffi_contract(raw_r, offset_r, size_r)?;
-
-    if n_samples_l != n_samples_r {
-        core::hint::cold_path();
-        return None;
-    }
-
-    let p_l = raw_l.as_ptr() as usize + offset_l;
-    let p_r = raw_r.as_ptr() as usize + offset_r;
-    let end_l = p_l.checked_add(n_bytes_l)?;
-    let end_r = p_r.checked_add(n_bytes_r)?;
-
-    if (p_l < end_r) && (p_r < end_l) {
-        // Overlap detected (aliasing of mutable buffers) -> reject.
-        core::hint::cold_path();
-        return None;
-    }
-
-    Some((n_bytes_l, n_samples_l))
+    check_spa_buffer_pair_raw(
+        raw_l.as_ptr() as usize,
+        raw_l.len(),
+        offset_l,
+        size_l,
+        raw_r.as_ptr() as usize,
+        raw_r.len(),
+        offset_r,
+        size_r,
+    )
 }
 
 /// Central low-level zeroing kernel shared by every fail-closed silence path
@@ -293,8 +344,17 @@ pub(crate) fn read_chunk_meta(chunk: *const pw::spa::sys::spa_chunk) -> ChunkWin
 ///   silently to `(0, 0)` with clean telemetry.
 ///
 /// Zero allocations, zero panics, zero locks (RT-safe).
+///
+/// # Safety
+///
+/// - If `chunk` is non-null and aligned to `align_of::<spa_chunk>()`, it must
+///   point to a live, initialized `spa_chunk` owned by the SPA buffer for the
+///   duration of this call.
+/// - On the `Malformed` fail-closed path, any non-null, `f32`-aligned
+///   `ptr_l`/`ptr_r` with non-zero cardinal `max_l`/`max_r` must be writable
+///   for up to `min(max_*, MAX_BRIDGE_BUF * size_of::<f32>())` bytes.
 #[inline(always)]
-pub fn resolve_capture_chunk_window(
+pub unsafe fn resolve_capture_chunk_window(
     chunk: *const pw::spa::sys::spa_chunk,
     ptr_l: usize,
     max_l: usize,
@@ -336,10 +396,11 @@ pub(crate) fn report_ffi_contract_violation(
 ///
 /// Proves — for both channels — that the data pointer is non-null, the base
 /// pointer and intra-buffer offset are `f32`-aligned, the byte count is
-/// cardinal, the region is in-bounds, the frame counts are symmetric and the
-/// two mutable intervals are strictly disjoint. Returns `(n_bytes, n_samples)`
-/// (identical for both channels) or `None` for any malformed descriptor
-/// (fail-closed).
+/// cardinal, the region is in-bounds against the full host-declared `max_*`,
+/// the quantum fits within `MAX_BRIDGE_BUF`, the frame counts are symmetric,
+/// and the two mutable intervals are strictly disjoint. Returns
+/// `(n_bytes, n_samples)` (identical for both channels) or `None` for any
+/// malformed descriptor (fail-closed).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
@@ -355,26 +416,9 @@ fn validate_spa_channel_pair(
     offset_r: usize,
     size_r: usize,
 ) -> Option<(usize, usize)> {
-    if ptr_l == 0 || ptr_r == 0 {
-        core::hint::cold_path();
-        return None;
-    }
-    // SAFETY: `data` pointers were validated non-null; `maxsize` is bounded
-    // to MAX_BRIDGE_BUF * sizeof(f32) so `from_raw_parts` never forms an unbounded
-    // slice even on malformed or huge host descriptors.
-    // Shared `&[u8]` views are sound even when the channels alias; they only
-    // feed the pure validator below and are dead before any mutable `f32` slice is formed.
-    let max_cap = MAX_BRIDGE_BUF * std::mem::size_of::<f32>();
-    let bound_l = max_l.min(max_cap);
-    let bound_r = max_r.min(max_cap);
-    // SAFETY: `ptr_l` is a validated non-null buffer data pointer and `bound_l` is
-    // clamped to `MAX_BRIDGE_BUF * sizeof(f32)`; the shared `&[u8]` view only feeds
-    // the pure validator and is dead before any mutable `f32` slice is formed.
-    let raw_l: &[u8] = unsafe { std::slice::from_raw_parts(ptr_l as *const u8, bound_l) };
-    // SAFETY: same validated non-null pointer and clamped bound contract for the
-    // right channel.
-    let raw_r: &[u8] = unsafe { std::slice::from_raw_parts(ptr_r as *const u8, bound_r) };
-    check_spa_buffer_pair(raw_l, offset_l, size_l, raw_r, offset_r, size_r)
+    check_spa_buffer_pair_raw(
+        ptr_l, max_l, offset_l, size_l, ptr_r, max_r, offset_r, size_r,
+    )
 }
 
 /// Consolidated fail-closed FFI/SPA descriptor handling shared by the RT
@@ -389,12 +433,20 @@ fn validate_spa_channel_pair(
 /// overlapping intervals — it raises `RT_STATUS_HOST_CONTRACT_VIOLATION` on
 /// `rt_status`, silences both SPA data regions and returns `None`. Only after a
 /// `Some` may the caller form the two `&mut [f32]` slices over host memory.
+///
+/// # Safety
+///
+/// On any contract violation, any non-null, `f32`-aligned `ptr_l`/`ptr_r` with
+/// non-zero cardinal `max_l`/`max_r` must point to live, writable memory for at
+/// least `min(max_*, MAX_BRIDGE_BUF * size_of::<f32>())` bytes (even when the
+/// two regions overlap, since silencing uses raw `write_bytes` without forming
+/// `&mut` slices).
 #[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "Raw SPA descriptor fields required by the FFI contract; signature is stable and shared verbatim by the RT callbacks and the harness tests"
 )]
-pub fn handle_spa_pair_fail_closed(
+pub unsafe fn handle_spa_pair_fail_closed(
     ptr_l: usize,
     max_l: usize,
     chunk_l: *const pw::spa::sys::spa_chunk,

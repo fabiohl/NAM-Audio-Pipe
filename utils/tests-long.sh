@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights reserved.
 # tests-long.sh — long audit suite: soak, RT, live PipeWire, io_uring, offline parity and artifact certification. Classe B.
 # Uso: utils/tests-long.sh [--strict] [--artifact] [--only <nome>[,<nome>]] [-h|--help]
-# Orçamento: 430  # extração de evidências env + staging run-scoped, execução real do artefato em rt-deadline e PrivatePipewire em pw-live/recording
+# Orçamento: 485  # extração de evidências env + staging run-scoped, identidade LONG_RUN_ID/JSONL_SHA256, promoção reversível dos dois recibos, execução real do artefato em rt-deadline e PrivatePipewire em pw-live/recording
 # AI AGENTS MUST NEVER EXECUTE THIS SCRIPT DIRECTLY: execution is reserved for the human operator.
 # Structural validation is limited to --help.
 set -x; PS4='+ ${BASH_SOURCE##*/}:${LINENO}: '
@@ -130,8 +130,10 @@ is_phase_selected() {
 if [ "$STRICT" = 1 ]; then export NAM_RT_STRICT=1; fi
 # Staging is run-scoped: phase appends never touch the canonical receipts. Only
 # a full run whose summary+validate succeed promotes the staging files.
-RECEIPT="$LOG_DIR/long-audit-receipt.${NAM_RUN_ID}.partial.jsonl"
-TEXT_RECEIPT="$LOG_DIR/long-receipt.${NAM_RUN_ID}.partial.txt"
+# Each invocation gets a distinct LONG_RUN_ID while keeping NAM_RUN_ID bound to the build.
+LONG_RUN_ID="${NAM_RUN_ID}-long-${SECONDS}-$$-$(basename "$(mktemp -u XXXXXXXX)")"
+RECEIPT="$LOG_DIR/long-audit-receipt.${LONG_RUN_ID}.partial.jsonl"
+TEXT_RECEIPT="$LOG_DIR/long-receipt.${LONG_RUN_ID}.partial.txt"
 [ ${#ONLY_PHASES[@]} -gt 0 ] && SCOPE="partial"
 if [ ${#ONLY_PHASES[@]} -eq 0 ] && [ "$LONG_TARGET_DIR" = "target/long" ]; then rm -rf target/long; fi
 rm -f "$RECEIPT" "$TEXT_RECEIPT"
@@ -234,13 +236,7 @@ run_phase() {
 }
 # ── Phase bodies (return 0 when the commands succeeded, 1 otherwise) ─────────
 body_catch_all() {
-    # The four non-ignored pw_integration tests run once in pw-resilience (below),
-    # not here, so they are not executed twice (~19 s saved).
-    run_cmd "$1" cargo test --locked --features testing --release --no-fail-fast -- \
-        --skip private_pw_starts_and_dies_cleanly \
-        --skip test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart \
-        --skip test_pipewire_reconnect_exhaustion_terminates_with_error \
-        --skip test_pipewire_fail_fast_stream_error_terminates_within_sla
+    run_cmd "$1" cargo test --locked --features testing --release --no-fail-fast
 }
 body_soak() {
     local to="$1" rc=0
@@ -372,6 +368,8 @@ body_offline_parity() {
 }
 ensure_receipt_bin || { echo "ERRO: pipe_long_receipt indisponível" >&2; LONG_RECEIPT_FAILED=1; FAILS+=("receipt-bin"); }
 emit_text "SUITE: tests-long"
+emit_text "RUN_ID: $NAM_RUN_ID"
+emit_text "LONG_RUN_ID: $LONG_RUN_ID"
 emit_text "STRICT: $STRICT"
 emit_text "NAM_RT_STRICT: ${NAM_RT_STRICT:-0}"
 MODE="full"
@@ -413,17 +411,54 @@ elif [ ${#ONLY_PHASES[@]} -gt 0 ]; then emit_text "OVERALL: PARTIAL (--only: rec
 elif [ ${#GAPS[@]} -gt 0 ]; then emit_text "OVERALL: COMPLETED_WITH_GAPS"
 else emit_text "OVERALL: PASSED"; fi
 if [ ${#ONLY_PHASES[@]} -eq 0 ] && [ "$LONG_RECEIPT_FAILED" -eq 0 ] && [ ${#FAILS[@]} -eq 0 ]; then
-    # Promote the derived text view first and the canonical JSONL last: a
-    # failed move never replaces the previous certifiable receipt.
-    if mv -f "$TEXT_RECEIPT" "$TEXT_RECEIPT_FINAL"; then
-        emit "PHASE: text-receipt-publish PASS log=$TEXT_RECEIPT_FINAL"
-    else
-        FAILS+=(text_receipt_publish); emit "PHASE: text-receipt-publish FAIL"
+    # Bind the text view to the exact finalized JSONL payload before promotion
+    # so mixed pairs across distinct runs of the same build are rejected.
+    _jsonl_hash_line=$(sha256sum "$RECEIPT") || {
+        FAILS+=(receipt_publish); emit "PHASE: receipt-publish FAIL (sha256sum failed)"
+    }
+    if [ ${#FAILS[@]} -eq 0 ]; then
+        emit_text "LONG_JSONL_SHA256: ${_jsonl_hash_line%% *}"
     fi
-    if mv -f "$RECEIPT" "$RECEIPT_FINAL"; then
-        emit "PHASE: receipt-publish PASS log=$RECEIPT_FINAL"
-    else
-        FAILS+=(receipt_publish); emit "PHASE: receipt-publish FAIL"
+    # Snapshot both prior canonical receipts before replacing either. Two
+    # renames are not a single crash-atomic filesystem transaction.
+    prev_text_bak=""
+    prev_jsonl_bak=""
+    if [ ${#FAILS[@]} -eq 0 ] && [ -e "$TEXT_RECEIPT_FINAL" ]; then
+        prev_text_bak="$LOG_DIR/.long-receipt.prev.${LONG_RUN_ID}.txt"
+        cp -fp "$TEXT_RECEIPT_FINAL" "$prev_text_bak" || {
+            FAILS+=(text_receipt_publish); emit "PHASE: text-receipt-publish FAIL (backup failed)"
+        }
+    fi
+    if [ ${#FAILS[@]} -eq 0 ] && [ -e "$RECEIPT_FINAL" ]; then
+        prev_jsonl_bak="$LOG_DIR/.long-audit-receipt.prev.${LONG_RUN_ID}.jsonl"
+        cp -fp "$RECEIPT_FINAL" "$prev_jsonl_bak" || {
+            FAILS+=(receipt_publish); emit "PHASE: receipt-publish FAIL (backup failed)"
+            [ -n "$prev_text_bak" ] && rm -f "$prev_text_bak"
+        }
+    fi
+    if [ ${#FAILS[@]} -eq 0 ]; then
+        if mv -f "$TEXT_RECEIPT" "$TEXT_RECEIPT_FINAL"; then
+            emit "PHASE: text-receipt-publish PASS log=$TEXT_RECEIPT_FINAL"
+            if mv -f "$RECEIPT" "$RECEIPT_FINAL"; then
+                emit "PHASE: receipt-publish PASS log=$RECEIPT_FINAL"
+                [ -n "$prev_text_bak" ] && rm -f "$prev_text_bak"
+                [ -n "$prev_jsonl_bak" ] && rm -f "$prev_jsonl_bak"
+            else
+                FAILS+=(receipt_publish); emit "PHASE: receipt-publish FAIL"
+                if [ -n "$prev_text_bak" ]; then
+                    mv -f "$prev_text_bak" "$TEXT_RECEIPT_FINAL" || emit "PHASE: text-receipt-rollback FAIL"
+                else
+                    rm -f "$TEXT_RECEIPT_FINAL" || true
+                fi
+                if [ -n "$prev_jsonl_bak" ]; then
+                    mv -f "$prev_jsonl_bak" "$RECEIPT_FINAL" || emit "PHASE: jsonl-receipt-rollback FAIL"
+                fi
+            fi
+        else
+            FAILS+=(text_receipt_publish); emit "PHASE: text-receipt-publish FAIL"
+            [ -n "$prev_text_bak" ] && rm -f "$prev_text_bak"
+            [ -n "$prev_jsonl_bak" ] && rm -f "$prev_jsonl_bak"
+        fi
     fi
 fi
 finish

@@ -615,3 +615,27 @@ fn pop_cap_truncation_flags_and_preserves_remaining_payload() {
     assert_eq!(s1.retired + s2.retired, 10);
     while gc_c.pop().is_ok() {}
 }
+
+#[test]
+fn validate_cab_nam_data_enforces_structural_node_budget() {
+    let leaf = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "Linear",
+        "config": { "receptive_field": 1, "bias": false, "in_channels": 1, "out_channels": 1 },
+        "weights": [1.0]
+    });
+    let wide_seq = serde_json::json!({
+        "version": "0.5.4",
+        "architecture": "Sequential",
+        "config": { "models": [leaf.clone()] },
+        "weights": []
+    });
+    let mut data: neural_amp_modeler_rs::loader::nam_json::NamModelData =
+        serde_json::from_value(wide_seq).expect("parses as outer model data");
+    data.config.models = Some(vec![leaf; 65]);
+    let err = crate::standalone::cabinet::validate_cab_nam_data(&data).unwrap_err();
+    assert!(
+        err.to_string().contains("budget"),
+        "expected budget rejection, got: {err}"
+    );
+}

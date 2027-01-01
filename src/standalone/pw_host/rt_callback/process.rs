@@ -225,11 +225,13 @@ pub fn process_dsp_buffer(
     // dequeued buffer is recycled via drop and the bridge publishes no new
     // block — the playback side delivers deterministic silence.
     if stream_status.capture_format_ok.load(Ordering::Relaxed) == 0 {
+        stream_status.invalidate_bridge_epoch();
         return;
     }
 
     let datas = _buf.datas_mut();
     if datas.len() < 2 {
+        stream_status.invalidate_bridge_epoch();
         rt_status_for_process.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
         silence_available_datas(datas);
         return;
@@ -238,6 +240,7 @@ pub fn process_dsp_buffer(
     let (d_l, d_r) = match (left_datas.first_mut(), right_datas.first_mut()) {
         (Some(l), Some(r)) => (l, r),
         _ => {
+            stream_status.invalidate_bridge_epoch();
             rt_status_for_process.set_flag(RT_STATUS_HOST_CONTRACT_VIOLATION);
             silence_available_datas(datas);
             return;
@@ -259,16 +262,21 @@ pub fn process_dsp_buffer(
     // here instead of silently degrading to `(0, 0)` — no reference is ever
     // formed from a null chunk, no panic reaches the C trampoline, and no
     // malformed path produces "silence with clean telemetry".
-    let Some((offset_l, size_l)) =
+    // SAFETY: `chunk_l`/`chunk_r` and `ptr_l`/`ptr_r` come from the dequeued live
+    // PipeWire buffer owned by this callback for the duration of `process_dsp_buffer`.
+    let Some((offset_l, size_l)) = (unsafe {
         resolve_capture_chunk_window(chunk_l, ptr_l, max_l, ptr_r, max_r, rt_status_for_process)
-    else {
+    }) else {
+        stream_status.invalidate_bridge_epoch();
         stamp_chunk(chunk_l, 0);
         stamp_chunk(chunk_r, 0);
         return;
     };
-    let Some((offset_r, size_r)) =
+    // SAFETY: same live dequeued SPA buffer contract for the right channel.
+    let Some((offset_r, size_r)) = (unsafe {
         resolve_capture_chunk_window(chunk_r, ptr_l, max_l, ptr_r, max_r, rt_status_for_process)
-    else {
+    }) else {
+        stream_status.invalidate_bridge_epoch();
         stamp_chunk(chunk_l, 0);
         stamp_chunk(chunk_r, 0);
         return;
@@ -278,19 +286,24 @@ pub fn process_dsp_buffer(
     // alignment, bounds, cardinality, frame symmetry and strict pointer
     // disjunction before any mutable `f32` slice is formed. On any violation it
     // raises `RT_STATUS_HOST_CONTRACT_VIOLATION` and silences both channels.
-    let Some((_n_bytes, n_samples)) = handle_spa_pair_fail_closed(
-        ptr_l,
-        max_l,
-        chunk_l,
-        offset_l,
-        size_l,
-        ptr_r,
-        max_r,
-        chunk_r,
-        offset_r,
-        size_r,
-        rt_status_for_process,
-    ) else {
+    // SAFETY: descriptors belong to the live dequeued SPA buffer owned by this
+    // callback; any writable fail-closed silencing stays within `max_*` and `MAX_BRIDGE_BUF`.
+    let Some((_n_bytes, n_samples)) = (unsafe {
+        handle_spa_pair_fail_closed(
+            ptr_l,
+            max_l,
+            chunk_l,
+            offset_l,
+            size_l,
+            ptr_r,
+            max_r,
+            chunk_r,
+            offset_r,
+            size_r,
+            rt_status_for_process,
+        )
+    }) else {
+        stream_status.invalidate_bridge_epoch();
         // Both chunks are stamped even when no region could be zeroed: a valid
         // descriptor gets `size = 0` (no stale data replayed), and an invalid
         // descriptor is left untouched because its validity is not established.

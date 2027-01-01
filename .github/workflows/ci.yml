@@ -68,7 +68,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libclang-dev \
             libpipewire-0.3-dev libspa-0.2-dev pipewire pipewire-bin \
-            appstream desktop-file-utils ${{ matrix.cross_toolchain }}
+            wireplumber appstream desktop-file-utils ${{ matrix.cross_toolchain }}
       # Runner images can ship an older preinstalled stable; the crate needs rust-version 1.99.
       - name: Update Rust toolchain
         run: rustup update --no-self-update stable && rustc --version
@@ -97,6 +97,8 @@ jobs:
           retention-days: 14
 
   # x86_64 and linux-arm64 native test execution are blocking CI gates.
+  # Explicitly install `wireplumber` alongside `pipewire` and `pipewire-bin` so
+  # private-daemon integration tests never depend on transitive apt resolution.
   quick:
     name: ${{ matrix.label }}
     runs-on: ${{ matrix.runner }}
@@ -128,7 +130,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential pkg-config clang libclang-dev \
             libpipewire-0.3-dev libspa-0.2-dev pipewire pipewire-bin \
-            appstream desktop-file-utils
+            wireplumber appstream desktop-file-utils
       - name: Update Rust toolchain
         run: rustup update --no-self-update stable && rustc --version
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

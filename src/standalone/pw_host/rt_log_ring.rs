@@ -205,20 +205,16 @@ pub(crate) unsafe fn try_offload_unformatted(
     let Some(producer) = producer_for_current_thread() else {
         return false;
     };
-    // SAFETY: the decode helpers' contracts are forwarded from this function's
-    // safety section; the copies happen inside their scoped closures.
+    // SAFETY: pointer preconditions are forwarded from this function's safety
+    // section; bounded byte copies happen inside `capture_unformatted_ptrs`
+    // without unbounded `CStr::from_ptr` or UTF-8 validation on the RT thread.
     unsafe {
-        decode_with_topic(topic, |topic_str| {
-            decode_with_file(file, |file_str| {
-                let Some(record) =
-                    RtLogRecord::capture_unformatted(level, line, file_str, topic_str, fmt)
-                else {
-                    return false;
-                };
-                push_or_count(producer, record);
-                true
-            })
-        })
+        let Some(record) = RtLogRecord::capture_unformatted_ptrs(level, line, topic, file, fmt)
+        else {
+            return false;
+        };
+        push_or_count(producer, record);
+        true
     }
 }
 
@@ -335,8 +331,10 @@ pub fn is_ring_routing_active() -> bool {
 
 /// Cold-path install for the PW log ring; idempotent across re-init cycles.
 ///
-/// Fail-closed: a failed drainer spawn keeps the synchronous path for every
-/// event (the ring is never enabled without a consumer).
+/// Fail-closed: an involuntary drainer spawn failure leaves `RING_MODE` enabled
+/// without a producer seat so marked RT threads discard and count events in
+/// `pw_log_dropped` instead of falling back to synchronous formatting/logging.
+/// Explicit synchronous rollback remains available via `NAM_PW_LOG_SYNC=1`.
 pub fn install() {
     if matches!(
         std::env::var(SYNC_ROLLBACK_ENV)
@@ -365,11 +363,13 @@ pub fn install() {
         .name("nam-pw-log-drain".to_owned())
         .spawn(move || drain_loop(consumer));
     if let Err(error) = drainer {
-        // Fail closed: no consumer → keep today's synchronous behavior.
+        // Fail closed on involuntary spawn error: enable ring mode with no
+        // producer seat so marked RT threads discard + count via
+        // `discard_if_marked_without_seat()` instead of formatting in RT.
         RT_RING_INSTALLED.store(false, Ordering::Release);
-        RING_MODE.store(false, Ordering::Release);
+        RING_MODE.store(true, Ordering::Release);
         log::error!(
-            "[PW log] ring install failed to spawn drainer ({error}) — synchronous path kept"
+            "[PW log] ring install failed to spawn drainer ({error}) — RT records are discarded and counted in pw_log_dropped (set {SYNC_ROLLBACK_ENV}=1 for synchronous rollback)"
         );
         return;
     }
@@ -379,8 +379,10 @@ pub fn install() {
     {
         // Unreachable under the install latch; fail closed if it happened.
         RT_RING_INSTALLED.store(false, Ordering::Release);
-        RING_MODE.store(false, Ordering::Release);
-        log::error!("[PW log] ring producer already set — synchronous path kept");
+        RING_MODE.store(true, Ordering::Release);
+        log::error!(
+            "[PW log] ring producer already set — RT records are discarded and counted in pw_log_dropped (set {SYNC_ROLLBACK_ENV}=1 for synchronous rollback)"
+        );
         return;
     }
     spawn_playback_drainer();

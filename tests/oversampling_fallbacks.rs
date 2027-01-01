@@ -59,14 +59,19 @@ fn os_factor_cycle_off_2x_4x_off_installs_each_step() {
         // One callback installs the pushed pair (the RT side drains the swap
         // queue at the start of the block).
         harness.run_callback(&mut in_l, &mut in_r, BLOCK_SIZE);
+        let (_resamp, _cab, os_native) = harness.stream_status().read_applied_latencies();
+        if factor == OversampleFactor::Off {
+            assert_eq!(
+                os_native, 0,
+                "factor {factor:?} must apply zero oversampling latency"
+            );
+        } else {
+            assert!(
+                os_native > 0,
+                "factor {factor:?} must apply positive oversampling latency"
+            );
+        }
     }
-
-    // The cycle ends on `Off`: the applied oversampling latency must be zero.
-    let (_resamp, _cab, os_native) = harness.stream_status().read_applied_latencies();
-    assert_eq!(
-        os_native, 0,
-        "the cycle must end on Off, so the applied oversampling latency is 0 spl"
-    );
 }
 
 /// The RT callback must not allocate heap while the oversampling factor

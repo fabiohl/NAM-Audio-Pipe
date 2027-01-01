@@ -30,6 +30,7 @@ unsafe fn copy_playback_channel(src: *const f32, dst: &mut [f32], n_out: usize) 
 ///
 /// # Safety
 /// - `src_l` and `src_r` must point to valid contiguous slices of at least `n_bytes / size_of::<f32>()` floats.
+/// - `src_l` and `src_r` must be disjoint (non-overlapping) from the writable `ptr_l` / `ptr_r` buffers.
 /// - If `ptr_l` / `ptr_r` are valid, they must point to writable memory of size `max_l` / `max_r`.
 /// - `chunk_l` and `chunk_r`, if non-null, must point to valid `spa_chunk` memory.
 #[cfg(any(test, feature = "testing"))]
@@ -76,6 +77,7 @@ pub unsafe fn deliver_playback_pair_fail_closed(
 ///
 /// # Safety
 /// - `src_l` and `src_r` must point to valid contiguous slices of at least `n_bytes / size_of::<f32>()` floats.
+/// - `src_l` and `src_r` must be disjoint (non-overlapping) from the writable `ptr_l` / `ptr_r` buffers.
 /// - If `ptr_l` / `ptr_r` are valid, they must point to writable memory of size `max_l` / `max_r`.
 /// - `chunk_l` and `chunk_r`, if non-null, must point to valid `spa_chunk` memory.
 #[inline(always)]
@@ -96,9 +98,12 @@ pub unsafe fn deliver_playback_pair_fail_closed_with_limit(
     rt_status: &RtStatusFlags,
     output_limiter: &mut neural_amp_modeler_rs::dsp::limiter::OutputLimiter,
 ) -> Option<usize> {
-    let (_n_bytes, n_out) = match handle_spa_pair_fail_closed(
-        ptr_l, max_l, chunk_l, 0, n_bytes, ptr_r, max_r, chunk_r, 0, n_bytes, rt_status,
-    ) {
+    // SAFETY: caller guarantees `ptr_*`/`max_*`/`chunk_*` belong to live writable SPA buffers.
+    let (_n_bytes, n_out) = match unsafe {
+        handle_spa_pair_fail_closed(
+            ptr_l, max_l, chunk_l, 0, n_bytes, ptr_r, max_r, chunk_r, 0, n_bytes, rt_status,
+        )
+    } {
         Some(v) => v,
         None => {
             stamp_chunk(chunk_l, 0);

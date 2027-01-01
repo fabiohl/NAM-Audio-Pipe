@@ -37,9 +37,12 @@ pub fn state_changed_handler(
 ///
 /// Enforces the strict SPA format contract through the canonical
 /// [`validate_audio_raw_format`] gate: only `F32P` planar stereo is accepted.
-/// A diverging renegotiation (mono, interleaved, S16, surround) is rejected
-/// fail-closed — `RT_STATUS_HOST_CONTRACT_VIOLATION` is raised on `rt_status`,
-/// the structured diagnostic is emitted, the backend is marked
+/// A valid format whose sample rate is omitted or `0` is accepted without
+/// failing the layout contract: `capture_negotiated_rate` becomes `0`
+/// (unknown) while `last_known_rate` and any pending positive `rate_for_param`
+/// are preserved. A diverging renegotiation (mono, interleaved, S16, surround)
+/// is rejected fail-closed — `RT_STATUS_HOST_CONTRACT_VIOLATION` is raised on
+/// `rt_status`, the structured diagnostic is emitted, the backend is marked
 /// `BackendState::Degraded` (audio muted), and the one-shot rate cell is left
 /// untouched so the DSP keeps the previously applied rate. A subsequent valid
 /// renegotiation restores the backend to `Running`.
@@ -47,6 +50,21 @@ pub fn state_changed_handler(
 /// Note: this handler executes on the PipeWire `ThreadLoop` thread (cold
 /// path), never on the RT data thread. The rate store pairs with the `Acquire`
 /// swap in `sync_rate` (`rt_callback/rate_sync.rs`).
+#[inline]
+fn record_capture_negotiated_rate(
+    rate: u32,
+    rate_for_param: &AtomicU32,
+    stream_status: &crate::standalone::pw_host::StreamStatusFlags,
+) {
+    if rate != 0 {
+        rate_for_param.store(rate, Ordering::Release); // Pairs with Acquire swap in sync_rate (rt_callback/rate_sync.rs)
+        stream_status.last_known_rate.store(rate, Ordering::Relaxed);
+    }
+    stream_status
+        .capture_negotiated_rate
+        .store(rate, Ordering::Release);
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "PipeWire listener callback forwards stream, params and shared state"
@@ -78,12 +96,7 @@ pub fn param_changed_handler(
 
     match validate_audio_raw_format(param) {
         Ok(rate) => {
-            rate_for_param.store(rate, Ordering::Release); // Pairs with Acquire swap in sync_rate (rt_callback/rate_sync.rs)
-            let stream_status = backend.stream_status();
-            stream_status.last_known_rate.store(rate, Ordering::Relaxed);
-            stream_status
-                .capture_negotiated_rate
-                .store(rate, Ordering::Release);
+            record_capture_negotiated_rate(rate, rate_for_param, backend.stream_status());
             backend.mark_format_ok("capture");
             check_negotiated_rate_mismatch(backend.stream_status());
             backend.notify_wakeup();
@@ -100,5 +113,83 @@ pub fn param_changed_handler(
                 "SPA format contract violated on the capture stream: {violation_msg}"
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::standalone::pw_host::StreamStatusFlags;
+    use crate::standalone::pw_host::spa_format::negotiated_rate_mismatch;
+
+    #[test]
+    fn capture_zero_rate_preserves_pending_and_last_known_rate() {
+        let rate_for_param = AtomicU32::new(0);
+        let stream_status = StreamStatusFlags::new();
+
+        record_capture_negotiated_rate(44_100, &rate_for_param, &stream_status);
+        record_capture_negotiated_rate(0, &rate_for_param, &stream_status);
+
+        assert_eq!(
+            stream_status
+                .capture_negotiated_rate
+                .load(Ordering::Acquire),
+            0,
+            "zero/omitted SPA rate must mark capture_negotiated_rate as unknown"
+        );
+        assert_eq!(
+            stream_status.last_known_rate.load(Ordering::Relaxed),
+            44_100,
+            "zero/omitted SPA rate must not clobber last_known_rate"
+        );
+        assert_eq!(
+            rate_for_param.load(Ordering::Acquire),
+            44_100,
+            "zero/omitted SPA rate must not clobber a pending positive rate update"
+        );
+    }
+
+    #[test]
+    fn capture_rate_positive_zero_positive_roundtrip() {
+        let rate_for_param = AtomicU32::new(0);
+        let stream_status = StreamStatusFlags::new();
+        stream_status
+            .playback_negotiated_rate
+            .store(96_000, Ordering::Release);
+
+        record_capture_negotiated_rate(48_000, &rate_for_param, &stream_status);
+        assert_eq!(rate_for_param.swap(0, Ordering::Acquire), 48_000);
+        assert_eq!(
+            negotiated_rate_mismatch(&stream_status),
+            Some((48_000, 96_000))
+        );
+
+        record_capture_negotiated_rate(0, &rate_for_param, &stream_status);
+        assert_eq!(
+            stream_status
+                .capture_negotiated_rate
+                .load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            stream_status.last_known_rate.load(Ordering::Relaxed),
+            48_000
+        );
+        assert_eq!(rate_for_param.load(Ordering::Acquire), 0);
+        assert_eq!(negotiated_rate_mismatch(&stream_status), None);
+
+        record_capture_negotiated_rate(96_000, &rate_for_param, &stream_status);
+        assert_eq!(
+            stream_status
+                .capture_negotiated_rate
+                .load(Ordering::Acquire),
+            96_000
+        );
+        assert_eq!(
+            stream_status.last_known_rate.load(Ordering::Relaxed),
+            96_000
+        );
+        assert_eq!(rate_for_param.load(Ordering::Acquire), 96_000);
+        assert_eq!(negotiated_rate_mismatch(&stream_status), None);
     }
 }

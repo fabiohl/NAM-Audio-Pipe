@@ -209,6 +209,10 @@ fn run_concurrent_soak(total_swaps: usize, callbacks: usize) {
         );
     }
 
+    assert!(
+        saw_channel_swaps,
+        "swap storm must have observed paired active L/R models"
+    );
     // GC cascade must have received retired models (swaps actually applied).
     let retired = {
         let mut g = harness.lock().expect("harness lock");

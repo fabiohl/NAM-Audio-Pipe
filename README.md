@@ -11,7 +11,7 @@ Copyright (c) 2026 Fábio Henrique de Lima Silva (fhl.bsb@gmail.com) All rights 
 
 Turn your Linux machine into a world-class, instantaneous guitar amplifier or studio rig. Powered directly by the cutting-edge [`NeuralAmpModeler-rs`](https://github.com/fabiohl/NeuralAmpModeler-rs) engine (v5.0.0, pinned to `ENGINE_COMMIT` in `variables.env` / resolved in `Cargo.lock`), NAM-Audio-Pipe connects directly to your native PipeWire audio graph without requiring heavyweight digital audio workstations (DAWs), complex JACK bridging, or Wine emulation layers.
 
-Whether practicing at home, tracking live in the studio, or performing on stage, NAM-Audio-Pipe delivers studio-grade tone with **analog-like responsiveness**, **sub-millisecond buffer sizes**, **zero dropouts**, and **one-touch lock-free WAV recording**.
+Whether practicing at home, tracking live in the studio, or performing on stage, NAM-Audio-Pipe is designed for studio-grade tone with **low-latency responsiveness**, **sub-millisecond buffer sizes** (no universal zero-xrun guarantee; depends on host scheduling and audio graph), and **one-touch lock-free WAV recording**.
 
 ---
 
@@ -332,7 +332,11 @@ NAM-Audio-Pipe is packaged as an autonomous desktop Flatpak (`io.github.fabiohl.
 #### Install Local Bundle
 
 ```bash
+# Latest published stable release:
 flatpak install --user --reinstall target/dist/nam-audio-pipe-v1.3.0-linux-x86_64-v3.flatpak
+
+# Local build from this development tree (Cargo.toml version 1.4.0, unreleased):
+flatpak install --user --reinstall target/dist/nam-audio-pipe-v<version>-linux-x86_64-v3.flatpak
 ```
 
 #### Run via Flatpak

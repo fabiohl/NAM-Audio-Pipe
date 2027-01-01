@@ -6,7 +6,7 @@
 //! retries.
 
 use super::*;
-use crate::recording::buffer::CONTROL_CAPACITY;
+use crate::recording::buffer::{CONTROL_CAPACITY, MAX_BLOCK_SIZE};
 
 /// The `none()` sender must never accept any payload and must not claim a
 /// producer (the RT closure dereferences it unconditionally when recording
@@ -38,7 +38,7 @@ fn pool_transport_is_the_production_wiring() {
 #[test]
 fn pool_sender_audio_round_trip() {
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     assert!(sender.try_push_metadata(AudioMetadata {
         sample_rate: 44100.0,
@@ -116,7 +116,7 @@ fn pool_sender_exhaustion_reports_false() {
 #[test]
 fn pool_sender_pending_barrier_retry_deduplicates_metadata() {
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     // Fill the work ring completely: POOL_CAPACITY audio blocks +
     // CONTROL_CAPACITY barriers + the reserved silence-marker headroom.
@@ -229,7 +229,7 @@ fn silence_is_coalesced_and_flushed_before_audio() {
 #[test]
 fn long_silence_is_split_into_maximal_markers() {
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     let total = MAX_SILENCE_FRAMES as usize + 4_465;
     assert!(sender.try_push_silence(total));
@@ -261,7 +261,7 @@ fn deferred_silence_without_confirmed_header_is_counted_as_loss_on_stop() {
     OVERRUN_FRAMES_COUNT.store(0, std::sync::atomic::Ordering::Relaxed);
 
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     assert!(sender.try_defer_silence(300, 44100));
     assert!(sender.try_push_stream_stop());
@@ -291,6 +291,7 @@ fn silence_flush_is_bounded_per_call_under_concurrent_release() {
     let RecordingReceiver {
         control: _control,
         mut pool,
+        ..
     } = receiver;
     let done = std::sync::Arc::new(AtomicBool::new(false));
     let done_c = std::sync::Arc::clone(&done);
@@ -343,7 +344,7 @@ fn silence_flush_is_bounded_per_call_under_concurrent_release() {
 #[test]
 fn deferred_silence_same_rate_is_promoted_behind_barrier() {
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     assert!(sender.try_push_metadata(AudioMetadata {
         sample_rate: 44100.0,
@@ -393,7 +394,7 @@ fn deferred_silence_across_rate_change_is_counted_as_loss() {
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
 
     let (mut sender, mut receiver) = create_recording_transport();
-    let RecordingReceiver { control, pool } = &mut receiver;
+    let RecordingReceiver { control, pool, .. } = &mut receiver;
 
     assert!(sender.try_push_metadata(AudioMetadata {
         sample_rate: 44100.0,
@@ -463,6 +464,43 @@ fn deferred_silence_rate_change_keeps_new_batch() {
         sender.pending_silence_frames, 100,
         "the 48 kHz batch must be promoted behind the 48 kHz barrier"
     );
+
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+}
+
+#[test]
+fn t11_2_v23_try_push_audio_rejects_mismatched_and_oversized_channels() {
+    let (mut sender, mut receiver) = create_recording_transport();
+    assert!(!sender.try_push_audio(&[0.1, 0.2], &[0.1]));
+    let oversized = vec![0.0f32; MAX_BLOCK_SIZE / 2 + 1];
+    assert!(!sender.try_push_audio(&oversized, &oversized));
+    assert!(
+        receiver.pool_consumer_mut().work_is_empty(),
+        "rejected geometry must not publish a partial/truncated block"
+    );
+}
+
+#[test]
+fn t11_2_v23_1_dropping_sender_accounts_unpublished_silence() {
+    use std::sync::atomic::Ordering;
+
+    let _guard = crate::recording::buffer::overrun_count_lock();
+    OVERRUN_COUNT.store(0, Ordering::Relaxed);
+    OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);
+
+    let (mut sender, _receiver) = create_recording_transport();
+    assert!(sender.try_push_metadata(AudioMetadata {
+        sample_rate: 48000.0,
+        bit_depth: 32,
+        channels: 2,
+    }));
+    // Below MAX_SILENCE_FRAMES coalescing threshold so it stays pending on drop.
+    assert!(sender.try_push_silence(77));
+    drop(sender);
+
+    assert_eq!(OVERRUN_COUNT.load(Ordering::Relaxed), 1);
+    assert_eq!(OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed), 77);
 
     OVERRUN_COUNT.store(0, Ordering::Relaxed);
     OVERRUN_FRAMES_COUNT.store(0, Ordering::Relaxed);

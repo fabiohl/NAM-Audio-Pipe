@@ -102,6 +102,14 @@ fn impulse_peak_matches_published_latency_identical_rate_48k() {
         let (peak_idx, published, resamp_lat, cab_lat, os_host, _) =
             measure_impulse_peak(MODEL_RATE, MODEL_RATE, factor);
 
+        if factor == OversampleFactor::Off {
+            assert_eq!(os_host, 0, "Rate 48k, factor Off must add 0 latency");
+        } else {
+            assert!(
+                os_host > 0,
+                "Rate 48k, factor {factor:?} must apply positive oversampling latency"
+            );
+        }
         let diff = (peak_idx as isize - published as isize).abs();
         assert!(
             diff <= 1,
@@ -131,6 +139,10 @@ fn impulse_peak_matches_published_latency_integer_ratio_96k() {
         if factor == OversampleFactor::Off {
             off_peak = peak_idx;
         } else {
+            assert!(
+                os_host > 0,
+                "Rate 96k, factor {factor:?} must apply positive oversampling latency"
+            );
             let measured_os_shift = peak_idx.saturating_sub(off_peak);
             let diff = (measured_os_shift as isize - os_host as isize).abs();
             assert!(
@@ -163,6 +175,10 @@ fn impulse_peak_matches_published_latency_fractional_ratio_44k1() {
         if factor == OversampleFactor::Off {
             off_peak = peak_idx;
         } else {
+            assert!(
+                os_host > 0,
+                "Rate 44.1k, factor {factor:?} must apply positive oversampling latency"
+            );
             let measured_os_shift = peak_idx.saturating_sub(off_peak);
             let diff = (measured_os_shift as isize - os_host as isize).abs();
             assert!(

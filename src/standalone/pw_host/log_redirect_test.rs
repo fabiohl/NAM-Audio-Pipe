@@ -270,3 +270,32 @@ fn stack_msg_to_str_is_zero_alloc_on_valid_invalid_and_corrupt_buffers() {
     assert_eq!(deallocs, 0, "deallocation in the log formatter");
     assert_eq!(reallocs, 0, "reallocations in the log formatter");
 }
+
+#[test]
+fn t11_1_v52_concurrent_init_and_restore_pipewire_logging_is_serialized() {
+    let _ring_lock = crate::standalone::PW_LOG_REDIR_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    pipewire::init();
+
+    let handles: Vec<_> = (0..4)
+        .map(|id| {
+            std::thread::spawn(move || {
+                for i in 0..8 {
+                    let level = if (id + i) % 2 == 0 {
+                        log::LevelFilter::Debug
+                    } else {
+                        log::LevelFilter::Warn
+                    };
+                    init_pipewire_logging(level);
+                    restore_pipewire_logging();
+                }
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("logging lifecycle thread panicked");
+    }
+    assert!(!is_pipewire_logging_installed());
+}

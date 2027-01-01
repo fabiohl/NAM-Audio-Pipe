@@ -56,6 +56,9 @@
 //! in-process f64 oracle has no external artifact, so `ORACLE_SHA256` is
 //! emitted only for the provisioned C++ render binary.
 
+#[path = "common/temp_dir.rs"]
+mod temp_dir;
+
 use nam_audio_pipe::standalone::cli::GateConfig;
 use nam_audio_pipe::standalone::pw_host::RtSwapHarness;
 use neural_amp_modeler_rs::common::diagnostics::SystemSnapshot;
@@ -640,10 +643,17 @@ fn run_case(
     let gates = (esr_gate, snr_gate);
     let mut f64_cells = Vec::with_capacity(2);
     let mut cpp_cells = Vec::with_capacity(2);
-    let tmp_dir = std::env::temp_dir().join("nam_pipe_offline_parity");
-    if cpp_bin.is_some() {
-        std::fs::create_dir_all(&tmp_dir).ok();
-    }
+    let _tmp_dir_guard = if cpp_bin.is_some() {
+        Some(
+            crate::temp_dir::UniqueTempDir::new("nam_pipe_offline_parity")
+                .expect("create unique offline parity temp dir"),
+        )
+    } else {
+        None
+    };
+    let tmp_dir = _tmp_dir_guard
+        .as_ref()
+        .map_or_else(std::env::temp_dir, |g| g.path().to_path_buf());
     for (idx, channel) in ["L", "R"].into_iter().enumerate() {
         let (expected, oracle_input) = f64_expected(
             &oracle_data,

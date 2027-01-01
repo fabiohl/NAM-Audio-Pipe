@@ -101,36 +101,45 @@ impl PipeRun {
         let cap_chunk_l_ptr = &raw mut self.cap_chunk_l;
         let cap_chunk_r_ptr = &raw mut self.cap_chunk_r;
         let rt_status = self.harness.rt_status();
-        let win_l = resolve_capture_chunk_window(
-            cap_chunk_l_ptr,
-            self.cap_ptr_l,
-            self.max_bytes,
-            self.cap_ptr_r,
-            self.max_bytes,
-            rt_status,
-        );
-        let win_r = resolve_capture_chunk_window(
-            cap_chunk_r_ptr,
-            self.cap_ptr_l,
-            self.max_bytes,
-            self.cap_ptr_r,
-            self.max_bytes,
-            rt_status,
-        );
-        let capture_ok = if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
-            handle_spa_pair_fail_closed(
+        // SAFETY: `self.cap_chunk_*` and `self.cap_ptr_*` point to live owned buffers of `self`.
+        let win_l = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_l_ptr,
                 self.cap_ptr_l,
                 self.max_bytes,
-                cap_chunk_l_ptr,
-                off_l,
-                sz_l,
                 self.cap_ptr_r,
                 self.max_bytes,
-                cap_chunk_r_ptr,
-                off_r,
-                sz_r,
                 rt_status,
             )
+        };
+        // SAFETY: same live owned buffers of `self`.
+        let win_r = unsafe {
+            resolve_capture_chunk_window(
+                cap_chunk_r_ptr,
+                self.cap_ptr_l,
+                self.max_bytes,
+                self.cap_ptr_r,
+                self.max_bytes,
+                rt_status,
+            )
+        };
+        let capture_ok = if let (Some((off_l, sz_l)), Some((off_r, sz_r))) = (win_l, win_r) {
+            // SAFETY: same live owned buffers of `self`.
+            unsafe {
+                handle_spa_pair_fail_closed(
+                    self.cap_ptr_l,
+                    self.max_bytes,
+                    cap_chunk_l_ptr,
+                    off_l,
+                    sz_l,
+                    self.cap_ptr_r,
+                    self.max_bytes,
+                    cap_chunk_r_ptr,
+                    off_r,
+                    sz_r,
+                    rt_status,
+                )
+            }
             .is_some()
         } else {
             false

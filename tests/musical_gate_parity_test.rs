@@ -446,3 +446,70 @@ fn t05_runtime_gate_command_and_rt_zero_alloc_audit() {
         );
     }
 }
+
+#[test]
+fn t06_musical_mode_attenuates_noise_and_passes_signal_without_trimming() {
+    let mut musical = RtSwapHarness::new_with_gate_config_and_mode(
+        48_000,
+        48_000,
+        GateConfig::from_open_db(-52.0),
+        GateMode::Musical,
+    )
+    .expect("musical harness init");
+    assert_eq!(musical.gate_mode(), GateMode::Musical);
+    load_model_into_harness(&mut musical, "lstm.nam", CalibrationConfig::default());
+
+    let mut legacy = RtSwapHarness::new_with_gate_config_and_mode(
+        48_000,
+        48_000,
+        GateConfig::from_open_db(-52.0),
+        GateMode::Legacy,
+    )
+    .expect("legacy harness init");
+    assert_eq!(legacy.gate_mode(), GateMode::Legacy);
+    load_model_into_harness(&mut legacy, "lstm.nam", CalibrationConfig::default());
+
+    let run_phase = |h: &mut RtSwapHarness, amp: f32, blocks: usize| -> (f64, usize) {
+        let mut energy = 0.0f64;
+        let mut frames = 0usize;
+        for b in 0..blocks {
+            let mut in_l: Vec<f32> = (0..BLOCK)
+                .map(|i| {
+                    let t = (b * BLOCK + i) as f64 / 48_000.0;
+                    amp * (2.0 * std::f64::consts::PI * 196.0 * t).sin() as f32
+                })
+                .collect();
+            let mut in_r = in_l.clone();
+            let n = h.run_callback(&mut in_l, &mut in_r, BLOCK);
+            assert_eq!(n, BLOCK, "gate mode must not trim blocks");
+            let out = &h.out_l()[..n];
+            assert!(out.iter().all(|s| s.is_finite()), "output must be finite");
+            energy += out.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+            frames += n;
+        }
+        (energy, frames)
+    };
+
+    // Settle on very low-level noise below -52 dB open threshold.
+    let (quiet_m_e, quiet_m_n) = run_phase(&mut musical, 0.0001, 120);
+    let _ = run_phase(&mut legacy, 0.0001, 120);
+    assert_eq!(quiet_m_n, 120 * BLOCK);
+    assert!(
+        musical.musical_gate_attenuating(),
+        "Musical gate must enter attenuation on sustained sub-threshold input"
+    );
+    assert!(!musical.rt_status().check_flag(RT_STATUS_IS_SILENT));
+
+    // Active guitar-level tone must open the Musical gate and produce far more energy.
+    let (loud_m_e, loud_m_n) = run_phase(&mut musical, 0.35, 60);
+    let (loud_l_e, _) = run_phase(&mut legacy, 0.35, 60);
+    assert_eq!(loud_m_n, 60 * BLOCK);
+    assert!(
+        loud_m_e > quiet_m_e * 100.0,
+        "Musical gate must pass loud signal (loud={loud_m_e:.3e}, quiet={quiet_m_e:.3e})"
+    );
+    assert!(
+        loud_l_e > 0.0,
+        "Legacy control must also pass loud signal (loud_l={loud_l_e:.3e})"
+    );
+}

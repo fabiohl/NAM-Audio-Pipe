@@ -345,6 +345,7 @@ pub fn run_pipewire_host_with_cabinet(
             initial_latency_samples,
             playback_trigger,
             mut limiter_control,
+            props_guards,
         ) = match setup::create_streams(
             &core,
             bridge_ptr,
@@ -479,6 +480,7 @@ pub fn run_pipewire_host_with_cabinet(
                 &mut gc_consumer,
                 &gc_overflow,
                 &mut control_parking_lot,
+                &props_guards,
             );
 
             wakeup.wait_timeout(Duration::from_millis(100));

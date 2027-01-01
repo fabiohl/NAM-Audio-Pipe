@@ -49,6 +49,8 @@ pub struct TopologyEval {
     pub bolt_gain_pct_mean: Option<f64>,
     /// Relative p99 change for PGO+BOLT vs plain: `(new - old) / old * 100` (negative is faster).
     pub bolt_vs_plain_gain_pct_p99: Option<f64>,
+    /// Relative max change for PGO+BOLT vs plain: `(new - old) / old * 100` (negative is faster).
+    pub bolt_vs_plain_gain_pct_max: Option<f64>,
     /// Whether PGO beat plain by at least `PROMOTION_MARGIN_PCT` on p99.
     pub pgo_promoted: bool,
     /// Whether PGO+BOLT beat PGO by at least `PROMOTION_MARGIN_PCT` on p99.
@@ -178,6 +180,8 @@ pub fn evaluate_ceremony(
         && topology_evals.iter().all(|e| {
             e.bolt_vs_plain_gain_pct_p99
                 .is_some_and(|g| g <= MARGIN_EPSILON)
+                && e.bolt_vs_plain_gain_pct_max
+                    .is_some_and(|g| g <= BOLT_MAX_TAIL_REGRESSION_PCT)
         });
     let any_bolt_vs_plain_promoted =
         bolt_applied && topology_evals.iter().any(|e| e.bolt_vs_plain_promoted);
@@ -295,6 +299,7 @@ fn evaluate_topology(
         bolt_gain_pct_mean,
         bolt_promoted,
         bolt_vs_plain_gain_pct_p99,
+        bolt_vs_plain_gain_pct_max,
         bolt_vs_plain_promoted,
     ) = if let (Some(bp99), Some(bmax), Some(bmean)) = (bt_p99, bt_max, bt_mean) {
         let gain_p99 = (bp99 - pg_p99) / pg_p99 * 100.0;
@@ -303,6 +308,7 @@ fn evaluate_topology(
         let improvement_p99 = (pg_p99 - bp99) / pg_p99 * 100.0;
         let promoted = improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
         let vs_plain_gain_p99 = (bp99 - pl_p99) / pl_p99 * 100.0;
+        let vs_plain_gain_max = (bmax - pl_max) / pl_max * 100.0;
         let vs_plain_improvement_p99 = (pl_p99 - bp99) / pl_p99 * 100.0;
         let vs_plain_promoted = vs_plain_improvement_p99 >= (PROMOTION_MARGIN_PCT - MARGIN_EPSILON);
         (
@@ -311,10 +317,11 @@ fn evaluate_topology(
             Some(gain_mean),
             promoted,
             Some(vs_plain_gain_p99),
+            Some(vs_plain_gain_max),
             vs_plain_promoted,
         )
     } else {
-        (None, None, None, false, None, false)
+        (None, None, None, false, None, None, false)
     };
 
     let mut topo_entry = Map::new();
@@ -375,6 +382,7 @@ fn evaluate_topology(
             "bolt_vs_plain_gain_pct".to_string(),
             json!({
                 "p99": bolt_vs_plain_gain_pct_p99,
+                "max": bolt_vs_plain_gain_pct_max,
             }),
         );
     }
@@ -407,6 +415,7 @@ fn evaluate_topology(
             bolt_gain_pct_max,
             bolt_gain_pct_mean,
             bolt_vs_plain_gain_pct_p99,
+            bolt_vs_plain_gain_pct_max,
             pgo_promoted,
             bolt_promoted,
             bolt_vs_plain_promoted,

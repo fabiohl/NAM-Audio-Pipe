@@ -10,6 +10,7 @@ use crate::standalone::pw_host::{SharedBackendStatus, StreamStatusFlags};
 use crate::standalone::rt_setup;
 use neural_amp_modeler_rs::common::spsc::{GcItem, RtStatusFlags};
 use neural_amp_modeler_rs::dsp::pipeline::{BridgeRef, DspBridgeWriter};
+use std::sync::Mutex;
 
 use pipewire as pw;
 use std::sync::Arc;
@@ -57,6 +58,7 @@ pub fn setup_capture_stream<'c>(
     recording_failed: Option<Arc<AtomicBool>>,
     backend_status: Arc<SharedBackendStatus>,
     playback_trigger: Arc<PlaybackTriggerSlot>,
+    props_guard: Arc<Mutex<PropsGuardState>>,
 ) -> anyhow::Result<(pw::stream::StreamBox<'c>, pw::stream::StreamListener<()>)> {
     let capture_props = super::properties::create_capture_properties(buffer_size);
 
@@ -71,7 +73,6 @@ pub fn setup_capture_stream<'c>(
     let stream_status_for_process = backend_status.stream_status().clone();
     let backend_for_state = backend_status.clone();
     let backend_for_params = backend_status;
-    let mut props_guard = PropsGuardState::default();
 
     // Last callback counter observed by the adaptive cadence guard. Lives per
     // stream instance; a reconnect starts a fresh measurement window.
@@ -83,6 +84,7 @@ pub fn setup_capture_stream<'c>(
             super::super::listeners::state_changed_handler(old, new, &backend_for_state)
         })
         .param_changed(move |stream, user_data, id, param| {
+            let mut guard = props_guard.lock().unwrap_or_else(|e| e.into_inner());
             super::super::listeners::param_changed_handler(
                 stream,
                 user_data,
@@ -91,7 +93,7 @@ pub fn setup_capture_stream<'c>(
                 &rate_for_param,
                 &rt_status_for_listener,
                 &backend_for_params,
-                &mut props_guard,
+                &mut guard,
             )
         })
         .process(move |stream: &pw::stream::Stream, _info| {

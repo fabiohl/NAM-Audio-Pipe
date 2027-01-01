@@ -131,11 +131,167 @@ pub fn disambiguate_cab_path(path: &Path) -> String {
     }
 }
 
-const MAX_CAB_NESTING_DEPTH: usize = 16;
+use neural_amp_modeler_rs::loader::nam_json::{
+    MAX_SEQUENTIAL_DEPTH, MAX_SEQUENTIAL_TOTAL_CHILDREN,
+};
+
+const MAX_CAB_NESTING_DEPTH: usize = MAX_SEQUENTIAL_DEPTH;
+// Matches the engine's SlimmableContainer submodel cap (`validation::schema::budget::MAX_SUBMODELS`).
+const MAX_CAB_SUBMODELS: usize = 8;
+
+fn bump_cab_node_budget(total_nodes: &mut usize) -> anyhow::Result<()> {
+    *total_nodes = total_nodes.checked_add(1).ok_or_else(|| {
+        anyhow::anyhow!("Cabinet model structural node count overflowed the safety budget.")
+    })?;
+    if *total_nodes > MAX_SEQUENTIAL_TOTAL_CHILDREN {
+        bail!(
+            "Cabinet model exceeds maximum supported structural node budget ({MAX_SEQUENTIAL_TOTAL_CHILDREN})."
+        );
+    }
+    Ok(())
+}
+
+fn value_channel_count(
+    config: Option<&serde_json::Value>,
+    key: &str,
+) -> anyhow::Result<Option<usize>> {
+    let Some(val) = config.and_then(|c| c.get(key)) else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let ch = val
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .with_context(|| {
+            format!("Cabinet model field 'config.{key}' must be a non-negative integer")
+        })?;
+    Ok(Some(ch))
+}
+
+fn resolve_cab_value_geometry(
+    val: &serde_json::Value,
+    depth: usize,
+    total_nodes: &mut usize,
+) -> anyhow::Result<(usize, usize)> {
+    if depth > MAX_CAB_NESTING_DEPTH {
+        bail!(
+            "Cabinet model nesting depth exceeds maximum supported limit ({MAX_CAB_NESTING_DEPTH})."
+        );
+    }
+    let arch = val
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .context("Cabinet nested model is missing string 'architecture'")?;
+    let config = val.get("config");
+    match arch {
+        "Sequential" => {
+            let models = config
+                .and_then(|c| c.get("models"))
+                .and_then(|v| v.as_array())
+                .context("Cabinet Sequential model is missing 'config.models'.")?;
+            resolve_sequential_geometry(models, depth, total_nodes)
+        }
+        "SlimmableContainer" => {
+            let submodels = config
+                .and_then(|c| c.get("submodels"))
+                .and_then(|v| v.as_array())
+                .context("Cabinet SlimmableContainer model is missing 'config.submodels'.")?;
+            let root_in = value_channel_count(config, "in_channels")?;
+            let root_out = value_channel_count(config, "out_channels")?;
+            resolve_container_geometry(submodels, root_in, root_out, depth, total_nodes)
+        }
+        _ => Ok((
+            value_channel_count(config, "in_channels")?.unwrap_or(1),
+            value_channel_count(config, "out_channels")?.unwrap_or(1),
+        )),
+    }
+}
+
+fn resolve_sequential_geometry(
+    models: &[serde_json::Value],
+    depth: usize,
+    total_nodes: &mut usize,
+) -> anyhow::Result<(usize, usize)> {
+    if models.is_empty() {
+        bail!("Cabinet Sequential model must declare at least one stage.");
+    }
+    if models.len() > MAX_SEQUENTIAL_TOTAL_CHILDREN {
+        bail!(
+            "Cabinet Sequential model declares {} stages, exceeding maximum budget ({MAX_SEQUENTIAL_TOTAL_CHILDREN}).",
+            models.len()
+        );
+    }
+    let mut first_in: Option<usize> = None;
+    let mut prev_out: Option<usize> = None;
+    for (idx, child) in models.iter().enumerate() {
+        bump_cab_node_budget(total_nodes)?;
+        let (child_in, child_out) = resolve_cab_value_geometry(child, depth + 1, total_nodes)
+            .with_context(|| format!("Cabinet Sequential stage[{idx}] is not a valid NAM model"))?;
+        if let Some(expected_in) = prev_out
+            && expected_in != child_in
+        {
+            bail!(
+                "Cabinet Sequential stage[{idx}] channel mismatch: expected {expected_in} in_channels, found {child_in}."
+            );
+        }
+        first_in.get_or_insert(child_in);
+        prev_out = Some(child_out);
+    }
+    Ok((first_in.unwrap_or(1), prev_out.unwrap_or(1)))
+}
+
+fn resolve_container_geometry(
+    submodels: &[serde_json::Value],
+    root_in: Option<usize>,
+    root_out: Option<usize>,
+    depth: usize,
+    total_nodes: &mut usize,
+) -> anyhow::Result<(usize, usize)> {
+    if submodels.is_empty() {
+        bail!("Cabinet SlimmableContainer model must declare at least one submodel.");
+    }
+    if submodels.len() > MAX_CAB_SUBMODELS {
+        bail!(
+            "Cabinet SlimmableContainer declares {} submodels, exceeding maximum supported limit ({MAX_CAB_SUBMODELS}).",
+            submodels.len()
+        );
+    }
+    let mut expected: Option<(usize, usize)> = match (root_in, root_out) {
+        (Some(ri), Some(ro)) => Some((ri, ro)),
+        _ => None,
+    };
+    for (idx, entry) in submodels.iter().enumerate() {
+        bump_cab_node_budget(total_nodes)?;
+        let model_val = entry.get("model").with_context(|| {
+            format!("Cabinet SlimmableContainer submodel[{idx}] is missing 'model'")
+        })?;
+        let (sub_in, sub_out) = resolve_cab_value_geometry(model_val, depth + 1, total_nodes)
+            .with_context(|| {
+                format!("Cabinet SlimmableContainer submodel[{idx}] is not a valid NAM model")
+            })?;
+        if let Some((exp_in, exp_out)) = expected {
+            if sub_in != exp_in || sub_out != exp_out {
+                bail!(
+                    "Cabinet neural container submodel[{idx}] geometry mismatch: expected {exp_in}x{exp_out}, found {sub_in}x{sub_out}."
+                );
+            }
+        } else {
+            expected = Some((sub_in, sub_out));
+        }
+    }
+    let (in_ch, out_ch) = expected.unwrap_or((1, 1));
+    if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
+        bail!("Cabinet neural models must be 1-in/1-out or 1-in/2-out (found {in_ch}x{out_ch}).");
+    }
+    Ok((in_ch, out_ch))
+}
 
 fn resolve_cab_channel_geometry(
     data: &NamModelData,
     depth: usize,
+    total_nodes: &mut usize,
 ) -> anyhow::Result<(usize, usize)> {
     if depth > MAX_CAB_NESTING_DEPTH {
         bail!(
@@ -148,70 +304,19 @@ fn resolve_cab_channel_geometry(
             let Some(models) = data.config.models.as_deref() else {
                 bail!("Cabinet Sequential model is missing 'config.models'.");
             };
-            if models.is_empty() {
-                bail!("Cabinet Sequential model must declare at least one stage.");
-            }
-            let mut first_in: Option<usize> = None;
-            let mut prev_out: Option<usize> = None;
-            for (idx, child) in models.iter().enumerate() {
-                let sub: NamModelData =
-                    serde_json::from_value(child.clone()).with_context(|| {
-                        format!("Cabinet Sequential stage[{idx}] is not a valid NAM model")
-                    })?;
-                let (child_in, child_out) = resolve_cab_channel_geometry(&sub, depth + 1)?;
-                if let Some(expected_in) = prev_out
-                    && expected_in != child_in
-                {
-                    bail!(
-                        "Cabinet Sequential stage[{idx}] channel mismatch: expected {expected_in} in_channels, found {child_in}."
-                    );
-                }
-                first_in.get_or_insert(child_in);
-                prev_out = Some(child_out);
-            }
-            Ok((first_in.unwrap_or(1), prev_out.unwrap_or(1)))
+            resolve_sequential_geometry(models, depth, total_nodes)
         }
         "SlimmableContainer" => {
             let Some(submodels) = data.config.submodels.as_deref() else {
                 bail!("Cabinet SlimmableContainer model is missing 'config.submodels'.");
             };
-            if submodels.is_empty() {
-                bail!("Cabinet SlimmableContainer model must declare at least one submodel.");
-            }
-            let root_in = data.config.in_channels;
-            let root_out = data.config.out_channels;
-            let mut expected: Option<(usize, usize)> = match (root_in, root_out) {
-                (Some(ri), Some(ro)) => Some((ri, ro)),
-                _ => None,
-            };
-            for (idx, entry) in submodels.iter().enumerate() {
-                let model_val = entry.get("model").with_context(|| {
-                    format!("Cabinet SlimmableContainer submodel[{idx}] is missing 'model'")
-                })?;
-                let sub: NamModelData =
-                    serde_json::from_value(model_val.clone()).with_context(|| {
-                        format!(
-                            "Cabinet SlimmableContainer submodel[{idx}] is not a valid NAM model"
-                        )
-                    })?;
-                let (sub_in, sub_out) = resolve_cab_channel_geometry(&sub, depth + 1)?;
-                if let Some((exp_in, exp_out)) = expected {
-                    if sub_in != exp_in || sub_out != exp_out {
-                        bail!(
-                            "Cabinet neural container submodel[{idx}] geometry mismatch: expected {exp_in}x{exp_out}, found {sub_in}x{sub_out}."
-                        );
-                    }
-                } else {
-                    expected = Some((sub_in, sub_out));
-                }
-            }
-            let (in_ch, out_ch) = expected.unwrap_or((1, 1));
-            if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
-                bail!(
-                    "Cabinet neural models must be 1-in/1-out or 1-in/2-out (found {in_ch}x{out_ch})."
-                );
-            }
-            Ok((in_ch, out_ch))
+            resolve_container_geometry(
+                submodels,
+                data.config.in_channels,
+                data.config.out_channels,
+                depth,
+                total_nodes,
+            )
         }
         _ => Ok((
             data.config.in_channels.unwrap_or(1),
@@ -232,7 +337,8 @@ fn resolve_cab_channel_geometry(
 /// the `PostStackHead` fail-closed, so the cabinet slot only enforces the
 /// channel contract.
 pub fn validate_cab_nam_data(data: &NamModelData) -> anyhow::Result<()> {
-    let (in_ch, out_ch) = resolve_cab_channel_geometry(data, 0)?;
+    let mut total_nodes = 0usize;
+    let (in_ch, out_ch) = resolve_cab_channel_geometry(data, 0, &mut total_nodes)?;
     if !matches!((in_ch, out_ch), (1, 1) | (1, 2)) {
         bail!("Cabinet neural models must be 1-in/1-out or 1-in/2-out (found {in_ch}x{out_ch}).");
     }

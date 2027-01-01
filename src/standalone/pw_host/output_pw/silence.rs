@@ -113,19 +113,22 @@ unsafe fn deliver_silence_pair_fail_closed_untracked(
     silence_bytes: usize,
     rt_status: &RtStatusFlags,
 ) -> Option<usize> {
-    let (_n_bytes, n_out) = match handle_spa_pair_fail_closed(
-        ptr_l,
-        max_l,
-        chunk_l,
-        0,
-        silence_bytes,
-        ptr_r,
-        max_r,
-        chunk_r,
-        0,
-        silence_bytes,
-        rt_status,
-    ) {
+    // SAFETY: caller guarantees `ptr_*`/`max_*`/`chunk_*` belong to live writable SPA buffers.
+    let (_n_bytes, n_out) = match unsafe {
+        handle_spa_pair_fail_closed(
+            ptr_l,
+            max_l,
+            chunk_l,
+            0,
+            silence_bytes,
+            ptr_r,
+            max_r,
+            chunk_r,
+            0,
+            silence_bytes,
+            rt_status,
+        )
+    } {
         Some(v) => v,
         None => {
             stamp_chunk(chunk_l, 0);

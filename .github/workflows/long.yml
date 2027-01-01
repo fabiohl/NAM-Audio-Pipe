@@ -135,12 +135,18 @@ jobs:
           esac
           pw=GAP:pw_cli_unavailable
           if command -v pw-cli >/dev/null 2>&1 && timeout 5 pw-cli info 0 >/dev/null 2>&1; then pw=ok; fi
+          wp=GAP:wireplumber_missing
+          if command -v wireplumber >/dev/null 2>&1 && wireplumber --version >/dev/null 2>&1; then wp=ok; fi
           play=GAP:pw_play_unavailable
           if command -v pw-play >/dev/null 2>&1 && pw-play --version >/dev/null 2>&1; then play=ok; fi
+          rec=GAP:pw_record_unavailable
+          if command -v pw-record >/dev/null 2>&1 && pw-record --version >/dev/null 2>&1; then rec=ok; fi
+          dump=GAP:pw_dump_unavailable
+          if command -v pw-dump >/dev/null 2>&1 && pw-dump --version >/dev/null 2>&1; then dump=ok; fi
           oracle=GAP:cpp_oracle_unavailable
           if [ -n "${NAM_CORE_RENDER_BIN:-}" ] && [ -x "$NAM_CORE_RENDER_BIN" ]; then oracle=ok; fi
-          printf 'PHASE: capabilities io_uring=%s pipewire=%s pw_play=%s cpp_oracle=%s\n' \
-            "$io" "$pw" "$play" "$oracle" | tee target/logs/ci-capabilities.log | tee -a target/logs/summary.txt
+          printf 'PHASE: capabilities io_uring=%s pipewire=%s wireplumber=%s pw_play=%s pw_record=%s pw_dump=%s cpp_oracle=%s\n' \
+            "$io" "$pw" "$wp" "$play" "$rec" "$dump" "$oracle" | tee target/logs/ci-capabilities.log | tee -a target/logs/summary.txt
           printf '%s\n' "$NAM_RUN_ID" > target/logs/.summary-run
           [ "$io_rc" -le 1 ] || exit 1
       - name: Build canonical artifact

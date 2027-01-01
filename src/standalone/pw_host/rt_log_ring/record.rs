@@ -68,20 +68,20 @@ impl RtLogRecord {
         record
     }
 
-    /// Captures a record whose message is the raw format literal from a marked
-    /// RT thread. No libc formatter and no `strlen` are involved: the literal
-    /// is copied with a bounded byte loop until the NUL terminator or the
-    /// field capacity.
+    /// Captures a record directly from raw SPA log pointers on a marked RT
+    /// thread using bounded byte loops (`copy_cstr_bounded`) for `topic`,
+    /// `file`, and `fmt`. Zero `strlen`, zero libc formatting, zero UTF-8 scan
+    /// on the audio thread (the off-RT drainer validates UTF-8 when rendering).
     ///
     /// # Safety
     ///
-    /// `fmt`, when non-null, must point at a valid NUL-terminated C string for
-    /// the duration of the call (PipeWire's SPA log contract).
-    pub(super) unsafe fn capture_unformatted(
+    /// When non-null, `topic`/`file`/`fmt` must point to valid NUL-terminated
+    /// C strings for the duration of the call (PipeWire's SPA log contract).
+    pub(super) unsafe fn capture_unformatted_ptrs(
         level: spa_log_level,
         line: i32,
-        file_str: &str,
-        topic_str: &str,
+        topic: *const pipewire::spa::sys::spa_log_topic,
+        file: *const c_char,
         fmt: *const c_char,
     ) -> Option<Self> {
         if fmt.is_null() {
@@ -98,8 +98,20 @@ impl RtLogRecord {
             msg: [0; MSG_CAP],
             rt_unformatted: true,
         };
-        record.file_len = copy_bounded(&mut record.file, file_str);
-        record.topic_len = copy_bounded(&mut record.topic, topic_str);
+        if !topic.is_null() {
+            // SAFETY: caller guarantees valid `spa_log_topic` pointer.
+            let topic_ptr = unsafe { (*topic).topic };
+            if !topic_ptr.is_null() {
+                // SAFETY: caller guarantees valid NUL-terminated string.
+                record.topic_len = unsafe { copy_cstr_bounded(topic_ptr, &mut record.topic) };
+            }
+        }
+        if file.is_null() {
+            record.file_len = copy_bounded(&mut record.file, "<pipewire>");
+        } else {
+            // SAFETY: caller guarantees valid NUL-terminated string.
+            record.file_len = unsafe { copy_cstr_bounded(file, &mut record.file) };
+        }
         // SAFETY: documented precondition (valid NUL-terminated string).
         record.msg_len = unsafe { copy_cstr_bounded(fmt, &mut record.msg) };
         Some(record)

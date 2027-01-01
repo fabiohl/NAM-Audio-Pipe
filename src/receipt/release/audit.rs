@@ -18,6 +18,7 @@ pub(super) fn summarize_long_audit(
     reasons: &mut Vec<String>,
 ) -> ReleaseLongAudit {
     let mut phases = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
     let mut status = "UNKNOWN".to_string();
     let mut tests_executed = 0u64;
     let mut duration_ms = 0u64;
@@ -64,9 +65,14 @@ pub(super) fn summarize_long_audit(
                 }
             }
         }
-        if let Some(expected) = expected_run_id
-            && phase_id != "overall"
-        {
+        if !phase_id.is_empty() && !seen_ids.insert(phase_id.clone()) {
+            fails.push(format!("long_phase_{phase_id}_duplicate"));
+            reasons.push(format!(
+                "long audit line {} duplicates phase_id '{phase_id}'",
+                idx + 1
+            ));
+        }
+        if let Some(expected) = expected_run_id {
             match value.get("run_id").and_then(|v| v.as_str()) {
                 Some(rid) if !rid.is_empty() && rid != expected => {
                     fails.push("run_id_mismatch_long".to_string());
@@ -155,6 +161,8 @@ pub(super) fn verify_declared_artifact(
 
 pub(super) fn verify_text_strict_evidence(
     path: &Path,
+    jsonl_path: &Path,
+    expected_run_id: Option<&str>,
     long_audit: &mut ReleaseLongAudit,
     fails: &mut Vec<String>,
     reasons: &mut Vec<String>,
@@ -168,7 +176,70 @@ pub(super) fn verify_text_strict_evidence(
         return;
     }
     match verify_release_certification_file(path) {
-        Ok(_) => long_audit.strict_evidence = "text-receipt:verified".to_string(),
+        Ok(receipt) => {
+            match (expected_run_id, receipt.run_id.as_deref()) {
+                (Some(exp), Some(actual)) if !exp.is_empty() && actual == exp => {}
+                (Some(exp), Some(actual)) => {
+                    fails.push("long_text_receipt_run_id_mismatch".to_string());
+                    reasons.push(format!(
+                        "strict long text receipt run_id ({actual}) != expected ({exp})"
+                    ));
+                    return;
+                }
+                (Some(_), None) => {
+                    fails.push("long_text_receipt_run_id_missing".to_string());
+                    reasons.push(
+                        "strict long text receipt is missing RUN_ID: to bind it to the JSONL run"
+                            .to_string(),
+                    );
+                    return;
+                }
+                (None, _) => {
+                    fails.push("build_run_id_missing".to_string());
+                    reasons
+                        .push("cannot reconcile strict text receipt without a build run_id".into());
+                    return;
+                }
+            }
+            if receipt
+                .long_run_id
+                .as_deref()
+                .is_none_or(|id| id.is_empty())
+            {
+                fails.push("long_text_receipt_long_run_id_missing".to_string());
+                reasons.push(
+                    "strict long text receipt is missing LONG_RUN_ID: to identify this long run"
+                        .to_string(),
+                );
+                return;
+            }
+            let Some(declared_jsonl_sha) = receipt.jsonl_sha256.as_deref() else {
+                fails.push("long_text_receipt_jsonl_sha_missing".to_string());
+                reasons.push(
+                    "strict long text receipt is missing LONG_JSONL_SHA256: binding it to the JSONL receipt"
+                        .to_string(),
+                );
+                return;
+            };
+            match hash_file(jsonl_path) {
+                Ok(actual_sha) if actual_sha.eq_ignore_ascii_case(declared_jsonl_sha) => {
+                    long_audit.strict_evidence = "text-receipt:verified".to_string();
+                }
+                Ok(actual_sha) => {
+                    fails.push("long_text_receipt_jsonl_sha_mismatch".to_string());
+                    reasons.push(format!(
+                        "strict long text receipt LONG_JSONL_SHA256 ({declared_jsonl_sha}) != JSONL on disk ({actual_sha})"
+                    ));
+                }
+                Err(e) => {
+                    fails.push("long_jsonl_unreadable".to_string());
+                    reasons.push(format!(
+                        "cannot hash long JSONL receipt {}: {e}",
+                        jsonl_path.display()
+                    ));
+                }
+            }
+        }
         Err(e) => {
             fails.push("long_text_receipt_not_strict".to_string());
             reasons.push(format!(

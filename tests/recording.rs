@@ -517,9 +517,9 @@ fn record_e2e_pipewire_wav_header_matches_bytes() {
 #[ignore = "requires io_uring support"]
 fn disk_writer_loop_fails_fast_on_missing_output_dir() {
     let _lock = TEST_MUTEX.lock().unwrap();
-    let missing =
-        std::env::temp_dir().join(format!("nam-recording-missing-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&missing);
+    let base = common::temp_dir::UniqueTempDir::new("nam-recording-missing")
+        .expect("create unique temp base");
+    let missing = base.path().join("does-not-exist");
 
     let (_sender, receiver) = create_recording_transport();
     let (init, init_rx, status, failed_flag) = recording_init_for(&missing);
@@ -560,7 +560,9 @@ fn disk_writer_loop_fails_fast_on_missing_output_dir() {
 #[ignore = "requires io_uring support"]
 fn disk_writer_loop_fails_fast_on_file_as_output_dir() {
     let _lock = TEST_MUTEX.lock().unwrap();
-    let file_dir = std::env::temp_dir().join(format!("nam-recording-file-{}", std::process::id()));
+    let base =
+        common::temp_dir::UniqueTempDir::new("nam-recording-file").expect("create unique base");
+    let file_dir = base.path().join("not_a_dir");
     std::fs::write(&file_dir, b"i am a file, not a directory").unwrap();
 
     let (_sender, receiver) = create_recording_transport();

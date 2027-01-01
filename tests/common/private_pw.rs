@@ -24,10 +24,21 @@ use std::time::{Duration, Instant};
 pub enum PrivatePwError {
     /// The `pipewire` binary was not found on the system (typed GAP).
     BinaryMissing,
+    /// The `wireplumber` session manager binary was not found on the system (typed GAP).
+    SessionManagerMissing,
     /// Timed out waiting for the daemon socket to appear or respond.
     Timeout(String),
     /// Standard I/O error during daemon management.
     Io(std::io::Error),
+}
+
+fn tool_available(tool: &str) -> bool {
+    Command::new(tool)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 impl From<std::io::Error> for PrivatePwError {
@@ -46,13 +57,11 @@ pub struct PrivatePipewire {
 impl PrivatePipewire {
     /// Starts a private, isolated PipeWire daemon in a fresh temp directory.
     pub fn start() -> Result<Self, PrivatePwError> {
-        let which = Command::new("pipewire")
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if which.is_err() || !which.unwrap().success() {
+        if !tool_available("pipewire") {
             return Err(PrivatePwError::BinaryMissing);
+        }
+        if !tool_available("wireplumber") {
+            return Err(PrivatePwError::SessionManagerMissing);
         }
 
         let dir = crate::common::temp_dir();
@@ -162,39 +171,43 @@ wireplumber.profiles = {
             std::thread::sleep(Duration::from_millis(20));
         }
         if !ready {
+            self.kill_hard();
             return Err(PrivatePwError::Timeout(
                 "private pipewire socket pipewire-0 did not appear within 5s".into(),
             ));
         }
 
-        if Command::new("wireplumber")
-            .arg("--version")
+        if !tool_available("wireplumber") {
+            self.kill_hard();
+            return Err(PrivatePwError::SessionManagerMissing);
+        }
+        let mut wp_cmd = Command::new("wireplumber");
+        self.apply_envs(&mut wp_cmd);
+        wp_cmd
+            .env("HOME", &self.dir)
+            .env("XDG_CONFIG_HOME", &self.dir)
+            .env("XDG_STATE_HOME", &self.dir)
+            .env("XDG_CACHE_HOME", &self.dir)
+            .env("DBUS_SESSION_BUS_ADDRESS", "")
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            let mut wp_cmd = Command::new("wireplumber");
-            self.apply_envs(&mut wp_cmd);
-            wp_cmd
-                .env("HOME", &self.dir)
-                .env("XDG_CONFIG_HOME", &self.dir)
-                .env("XDG_STATE_HOME", &self.dir)
-                .env("XDG_CACHE_HOME", &self.dir)
-                .env("DBUS_SESSION_BUS_ADDRESS", "")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let wp = wp_cmd.spawn()?;
-            self.wp_child = Some(wp);
-            if !self.wait_for_port(
-                "-i",
-                "Private-Null-Sink:playback_FL",
-                Duration::from_secs(5),
-            ) {
-                return Err(PrivatePwError::Timeout(
-                    "private wireplumber did not expose Private-Null-Sink ports within 5s".into(),
-                ));
+            .stderr(Stdio::null());
+        let wp = match wp_cmd.spawn() {
+            Ok(wp) => wp,
+            Err(e) => {
+                self.kill_hard();
+                return Err(PrivatePwError::Io(e));
             }
+        };
+        self.wp_child = Some(wp);
+        if !self.wait_for_port(
+            "-i",
+            "Private-Null-Sink:playback_FL",
+            Duration::from_secs(5),
+        ) {
+            self.kill_hard();
+            return Err(PrivatePwError::Timeout(
+                "private wireplumber did not expose Private-Null-Sink ports within 5s".into(),
+            ));
         }
 
         Ok(())
@@ -352,6 +365,13 @@ pub fn run_in_private_pw<F: FnOnce()>(test_name: &str, gap_marker: &str, f: F) {
             eprintln!("SKIP: pipewire binary is missing");
             return;
         }
+        Err(PrivatePwError::SessionManagerMissing) => {
+            if !gap_marker.is_empty() {
+                println!("TEST_RESULT[{gap_marker}]=GAP:wireplumber_missing");
+            }
+            eprintln!("SKIP: wireplumber binary is missing");
+            return;
+        }
         Err(e) => panic!("failed to start private pipewire for {test_name}: {e:?}"),
     };
 
@@ -366,7 +386,8 @@ pub fn run_in_private_pw<F: FnOnce()>(test_name: &str, gap_marker: &str, f: F) {
     ]);
     let output = cmd.output().expect("spawn isolated test child");
 
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
         if !is_libtest_noise(line) {
             println!("{line}");
         }
@@ -379,6 +400,16 @@ pub fn run_in_private_pw<F: FnOnce()>(test_name: &str, gap_marker: &str, f: F) {
         output.status.success(),
         "isolated PrivatePipewire child failed for {test_name} ({:?})",
         output.status
+    );
+    let ran_positive = stdout.lines().any(|line| {
+        line.strip_prefix("test result: ok. ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .and_then(|count| count.parse::<usize>().ok())
+            .is_some_and(|count| count > 0)
+    });
+    assert!(
+        ran_positive,
+        "isolated PrivatePipewire child ran 0 tests for {test_name}:\n{stdout}"
     );
 }
 

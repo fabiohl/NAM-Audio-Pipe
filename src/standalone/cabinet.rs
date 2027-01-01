@@ -20,7 +20,10 @@ pub use bypass::{
     CAB_BYPASS_CROSSFADE_SAMPLES, CAB_DRY_DELAY_MAX_EXTRA, CabBypassState, CabDryDelay,
 };
 pub use drain::{CabNamDrainStats, drain_cab_nam_payloads};
-pub use slot::{CabNamSlot, PipeCabNamPayload, active_cabinet_latency, build_cab_nam_slot};
+pub use slot::{
+    CabNamSlot, PipeCabNamPayload, active_cabinet_latency, build_cab_nam_slot,
+    build_cab_nam_slot_with_meta,
+};
 
 #[cfg(test)]
 #[path = "cabinet_test.rs"]

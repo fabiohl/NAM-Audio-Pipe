@@ -211,6 +211,10 @@ fn partition_below_quantum_never_violates_contract_and_drains_tail() {
         }
         let n = harness.current_n_pw();
         let out = &harness.out_l()[..n];
+        assert!(
+            out.iter().all(|s| s.is_finite()),
+            "ring-out drain output must be finite"
+        );
         ringout_samples += n;
         ringout_nonsilent |= out.iter().any(|&s| s.abs() > 1e-4);
     }

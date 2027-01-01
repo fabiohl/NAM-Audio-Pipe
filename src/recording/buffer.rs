@@ -7,7 +7,54 @@
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::mem::MaybeUninit;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Cache-line-isolated loss counters owned by a single recording session.
+///
+/// Shared between the session's [`super::transport::RecordingSender`],
+/// [`super::transport::RecordingReceiver`], and
+/// [`super::guard::RecordingWorkerGuard`] so concurrent or consecutive
+/// recordings never mix loss telemetry.
+#[repr(align(128))]
+#[derive(Debug, Default)]
+pub struct RecordingLossCounters {
+    /// Number of dropped audio blocks or unpublished silence flushes.
+    pub overrun_blocks: AtomicU64,
+    /// Number of dropped stereo frames.
+    pub overrun_frames: AtomicU64,
+}
+
+impl RecordingLossCounters {
+    /// Creates zeroed per-session loss counters.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            overrun_blocks: AtomicU64::new(0),
+            overrun_frames: AtomicU64::new(0),
+        }
+    }
+
+    /// Lock-free RT-safe loss increment for this session.
+    #[inline]
+    pub fn record(&self, blocks: u64, frames: u64) {
+        if blocks > 0 {
+            self.overrun_blocks.fetch_add(blocks, Ordering::Relaxed);
+        }
+        if frames > 0 {
+            self.overrun_frames.fetch_add(frames, Ordering::Relaxed);
+        }
+    }
+
+    /// Reads `(overrun_blocks, overrun_frames)` for this session.
+    #[inline]
+    #[must_use]
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.overrun_blocks.load(Ordering::Relaxed),
+            self.overrun_frames.load(Ordering::Relaxed),
+        )
+    }
+}
 
 /// Maximum number of interleaved f32 samples per audio block, defined at compile time.
 /// Sized for the maximum host quantum (8192 frames × 2 channels = 16384 samples).

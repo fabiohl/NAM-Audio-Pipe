@@ -3,19 +3,17 @@
 
 //! Real-time recording transport enqueueing (zero-alloc, lock-free).
 
-use crate::recording::buffer::{
-    AudioMetadata, MAX_BLOCK_SIZE, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT,
-};
+use crate::recording::buffer::{AudioMetadata, MAX_BLOCK_SIZE};
 use crate::recording::transport::RecordingSender;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Records one dropped recording block (`frames` stereo frames) in the atomic
-/// overrun counters without allocating or locking.
+/// Records one dropped recording block (`frames` stereo frames) on this
+/// session's atomic loss counters (and cumulative process-wide telemetry)
+/// without allocating or locking.
 #[inline(always)]
-pub(crate) fn record_overrun(frames: usize) {
+pub(crate) fn record_overrun(recording_sender: &RecordingSender, frames: usize) {
     core::hint::cold_path();
-    OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
-    OVERRUN_FRAMES_COUNT.fetch_add(frames as u64, Ordering::Relaxed);
+    recording_sender.record_overrun(frames as u64);
 }
 
 /// Attempts to send recording metadata for `current_host_rate`.
@@ -119,7 +117,7 @@ pub(crate) fn send_recording_quantum(
         return;
     }
     if recording_sender.has_producer() && n_pw > 0 {
-        record_overrun(n_pw);
+        record_overrun(recording_sender, n_pw);
     }
     recording_sender.try_defer_silence(silence_frames, current_host_rate);
 }
@@ -155,10 +153,10 @@ pub fn send_recording_audio(
         return;
     }
     if n_pw * 2 > MAX_BLOCK_SIZE {
-        record_overrun(n_pw);
+        record_overrun(recording_sender, n_pw);
         return;
     }
     if !recording_sender.try_push_audio(&resamp_out_l[..n_pw], &resamp_out_r[..n_pw]) {
-        record_overrun(n_pw);
+        record_overrun(recording_sender, n_pw);
     }
 }

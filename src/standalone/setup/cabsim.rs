@@ -7,7 +7,161 @@ use neural_amp_modeler_rs::dsp::cabsim::adapter::{CabSimAdapter, CabSimPair};
 use neural_amp_modeler_rs::dsp::cabsim::conv::ConvEngine;
 use neural_amp_modeler_rs::dsp::pipeline::MAX_RESAMP_BUF;
 use rtrb::Producer;
+use std::io::Read as _;
 use std::path::Path;
+
+/// Maximum WAV IR file size allowed before parsing (matches engine `MAX_IR_FILE_SIZE`).
+pub(crate) const MAX_CAB_WAV_BYTES: u64 = 1_073_741_824;
+
+/// Maximum neural cabinet model file size (`.nam` / `.namb`, matches engine `MAX_MODEL_BYTES`).
+pub(crate) const MAX_CAB_MODEL_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Opens `path` without blocking on FIFOs/devices and requires a regular file descriptor.
+fn open_regular_file_nonblocking(path: &Path) -> anyhow::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| anyhow::anyhow!("Failed to open '{}': {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("Failed to stat '{}': {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        anyhow::bail!(
+            "Cabinet path '{}' is not a regular file (FIFOs, devices, sockets, and directories are rejected).",
+            path.display()
+        );
+    }
+    Ok(file)
+}
+
+/// Reads a regular file up to `max_bytes` from an already-opened descriptor,
+/// rejecting oversized sparse or concurrently growing files without unbounded allocation.
+fn read_bounded_from_file(
+    file: std::fs::File,
+    path: &Path,
+    mut prefix: Vec<u8>,
+    max_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let meta_len = file
+        .metadata()
+        .map_err(|e| anyhow::anyhow!("Failed to stat '{}': {e}", path.display()))?
+        .len();
+    if meta_len > max_bytes {
+        anyhow::bail!(
+            "Cabinet file '{}' exceeds the maximum allowed size ({meta_len} > {max_bytes} bytes).",
+            path.display()
+        );
+    }
+    let remaining_cap = max_bytes.saturating_sub(prefix.len() as u64);
+    let mut tail = Vec::new();
+    file.take(remaining_cap.saturating_add(1))
+        .read_to_end(&mut tail)
+        .map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", path.display()))?;
+    if tail.len() as u64 > remaining_cap {
+        anyhow::bail!(
+            "Cabinet file '{}' grew beyond the maximum allowed size ({max_bytes} bytes) while reading.",
+            path.display()
+        );
+    }
+    prefix.extend_from_slice(&tail);
+    Ok(prefix)
+}
+
+/// Reads a regular file safely without blocking on FIFOs and enforcing `max_bytes`.
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> anyhow::Result<Vec<u8>> {
+    let file = open_regular_file_nonblocking(path)?;
+    read_bounded_from_file(file, path, Vec::new(), max_bytes)
+}
+
+/// Assembles and enqueues a [`CabSimPair`] from already-parsed WAV IR samples.
+fn build_and_enqueue_cabsim(
+    loaded: neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr,
+    cab_path: &Path,
+    cabsim_partition: u32,
+    ir_level_policy: crate::standalone::cli_domain::IrLevelPolicy,
+    cabsim_producer: &mut Producer<Box<neural_amp_modeler_rs::common::spsc::CabSimSwapPayload>>,
+) -> anyhow::Result<InitialCabSimIr> {
+    let partition_size = initial_cabsim_partition_size(cabsim_partition);
+    let source_rate = loaded.original_rate;
+    let raw_samples = loaded.samples_l;
+    let raw_samples_r = loaded.samples_r;
+    // Build policy-applied kernels from the preserved raw channels so
+    // later partition/rate rebuilds re-apply the policy exactly once.
+    let mut kernel_l = raw_samples.clone();
+    let mut kernel_r = raw_samples_r.clone();
+    let policy_gain_db = match kernel_r.as_mut() {
+        Some(right) => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy_stereo(
+            &mut kernel_l,
+            right,
+            ir_level_policy,
+            source_rate,
+        ),
+        None => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy(
+            &mut kernel_l,
+            ir_level_policy,
+            source_rate,
+        ),
+    };
+    let build_adapter = |samples: &[f32]| {
+        ConvEngine::new(samples, partition_size)
+            .map_err(|e| anyhow::anyhow!("Cab-sim engine init: {e}"))
+            .and_then(|engine| {
+                CabSimAdapter::new(Box::new(engine))
+                    .map_err(|e| anyhow::anyhow!("Cab-sim adapter init: {e:?}"))
+            })
+    };
+    let ir_is_mono = kernel_r.as_deref().is_none_or(|r| r == kernel_l.as_slice());
+    let l = build_adapter(&kernel_l)?;
+    let r = match kernel_r.as_deref() {
+        Some(right) => build_adapter(right)?,
+        None => build_adapter(&kernel_l)?,
+    };
+    log::info!(
+        "{} IR level policy {} applied: {:+.2} dB ({} channel{})",
+        "🎚️".cyan(),
+        ir_level_policy,
+        policy_gain_db,
+        if raw_samples_r.is_some() { 2 } else { 1 },
+        if raw_samples_r.is_some() { "s" } else { "" },
+    );
+    // Publish the exact real latency of the cab-sim stage: the UPOLS
+    // partition is causal, so the adapter stays silent for exactly
+    // `partition_size` samples (`CabSimAdapter::latency_samples`).
+    // The milliseconds figure uses the IR native rate as the
+    // reference; the pair is recalibrated to the host rate on the
+    // first rebuild, where the handler republishes the latency at the
+    // applied rate.
+    log::info!(
+        "{} Cab-sim IR loaded: {} ({} Hz, {} partitions, FFT={}, \
+         latency={} samples = {:.2} ms @ {} Hz)",
+        "🎛️".cyan(),
+        cab_path.display(),
+        source_rate,
+        l.num_partitions(),
+        l.engine().fft_size(),
+        l.latency_samples(),
+        l.latency_samples() as f64 * 1000.0 / f64::from(source_rate.max(1)),
+        source_rate,
+    );
+    let pair = CabSimPair::new(Box::new(l), Box::new(r), source_rate, ir_is_mono);
+    cabsim_producer
+        .push(Box::new(
+            neural_amp_modeler_rs::common::spsc::CabSimSwapPayload::new(0, Some(Box::new(pair))),
+        ))
+        .map_err(|_| anyhow::anyhow!("Cab-sim swap command queue is full."))?;
+    Ok(InitialCabSimIr {
+        raw_samples,
+        raw_samples_r,
+        policy_gain_db,
+        source_rate,
+    })
+}
 
 /// Preserved original cab-sim IR kept for rate-calibrated rebuilds:
 /// the raw samples and the rate they were recorded at.
@@ -67,88 +221,52 @@ pub fn load_initial_cabsim(
         return Ok(None);
     };
 
-    let partition_size = initial_cabsim_partition_size(cabsim_partition);
+    let _partition_size = initial_cabsim_partition_size(cabsim_partition);
 
-    match neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr::load_from_path(
-        cab_path,
+    let bytes = match read_bounded_regular_file(cab_path, MAX_CAB_WAV_BYTES) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if cab_optional {
+                log::warn!(
+                    "{} Cab-sim IR load failed: {} — continuing without cab-sim \
+                     (--cab-optional)",
+                    "⚠️".yellow(),
+                    e
+                );
+                return Ok(None);
+            }
+            return Err(anyhow::anyhow!("Cab-sim IR load failed: {e}"));
+        }
+    };
+
+    match neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr::load_from_memory(
+        &bytes,
         0,
         neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy::Preserved,
     ) {
         Ok(loaded) => {
-            let source_rate = loaded.original_rate;
-            let raw_samples = loaded.samples_l;
-            let raw_samples_r = loaded.samples_r;
-            // Build policy-applied kernels from the preserved raw channels so
-            // later partition/rate rebuilds re-apply the policy exactly once.
-            let mut kernel_l = raw_samples.clone();
-            let mut kernel_r = raw_samples_r.clone();
-            let policy_gain_db = match kernel_r.as_mut() {
-                Some(right) => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy_stereo(
-                    &mut kernel_l,
-                    right,
-                    ir_level_policy,
-                    source_rate,
-                ),
-                None => neural_amp_modeler_rs::dsp::cabsim::apply_ir_level_policy(
-                    &mut kernel_l,
-                    ir_level_policy,
-                    source_rate,
-                ),
-            };
-            let build_adapter = |samples: &[f32]| {
-                ConvEngine::new(samples, partition_size)
-                    .map_err(|e| anyhow::anyhow!("Cab-sim engine init: {e}"))
-                    .and_then(|engine| {
-                        CabSimAdapter::new(Box::new(engine))
-                            .map_err(|e| anyhow::anyhow!("Cab-sim adapter init: {e:?}"))
-                    })
-            };
-            let ir_is_mono = kernel_r.as_deref().is_none_or(|r| r == kernel_l.as_slice());
-            let l = build_adapter(&kernel_l)?;
-            let r = match kernel_r.as_deref() {
-                Some(right) => build_adapter(right)?,
-                None => build_adapter(&kernel_l)?,
-            };
-            log::info!(
-                "{} IR level policy {} applied: {:+.2} dB ({} channel{})",
-                "🎚️".cyan(),
+            match build_and_enqueue_cabsim(
+                loaded,
+                cab_path,
+                cabsim_partition,
                 ir_level_policy,
-                policy_gain_db,
-                if raw_samples_r.is_some() { 2 } else { 1 },
-                if raw_samples_r.is_some() { "s" } else { "" },
-            );
-            // Publish the exact real latency of the cab-sim stage: the UPOLS
-            // partition is causal, so the adapter stays silent for exactly
-            // `partition_size` samples (`CabSimAdapter::latency_samples`).
-            // The milliseconds figure uses the IR native rate as the
-            // reference; the pair is recalibrated to the host rate on the
-            // first rebuild, where the handler republishes the latency at the
-            // applied rate.
-            log::info!(
-                "{} Cab-sim IR loaded: {} ({} Hz, {} partitions, FFT={}, \
-                 latency={} samples = {:.2} ms @ {} Hz)",
-                "🎛️".cyan(),
-                cab_path.display(),
-                source_rate,
-                l.num_partitions(),
-                l.engine().fft_size(),
-                l.latency_samples(),
-                l.latency_samples() as f64 * 1000.0 / f64::from(source_rate.max(1)),
-                source_rate,
-            );
-            let pair = CabSimPair::new(Box::new(l), Box::new(r), source_rate, ir_is_mono);
-            let _ = cabsim_producer.push(Box::new(
-                neural_amp_modeler_rs::common::spsc::CabSimSwapPayload::new(
-                    0,
-                    Some(Box::new(pair)),
-                ),
-            ));
-            Ok(Some(InitialCabSimIr {
-                raw_samples,
-                raw_samples_r,
-                policy_gain_db,
-                source_rate,
-            }))
+                cabsim_producer,
+            ) {
+                Ok(ir) => Ok(Some(ir)),
+                Err(e) => {
+                    if cab_optional {
+                        log::warn!(
+                            "{} Cab-sim IR load failed: {} — continuing without cab-sim \
+                             (--cab-optional)",
+                            "⚠️".yellow(),
+                            e
+                        );
+                        Ok(None)
+                    } else {
+                        Err(anyhow::anyhow!("Cab-sim IR load failed: {e}"))
+                    }
+                }
+            }
         }
         Err(e) => {
             if cab_optional {
@@ -178,8 +296,7 @@ pub fn load_initial_cabinet(
     sys: &SystemSnapshot,
 ) -> anyhow::Result<Option<crate::standalone::cabinet::InitialCabSetup>> {
     use crate::standalone::cabinet::{
-        CabAssetKind, InitialCabSetup, PipeCabNamPayload, build_cab_nam_slot,
-        disambiguate_cab_path, parse_and_validate_cab_nam,
+        CabAssetKind, InitialCabSetup, PipeCabNamPayload, disambiguate_cab_path,
     };
 
     let Some(cab_path) = cab_path else {
@@ -188,20 +305,35 @@ pub fn load_initial_cabinet(
     let display_name = disambiguate_cab_path(cab_path);
 
     let result: anyhow::Result<InitialCabSetup> = (|| {
-        let bytes = std::fs::read(cab_path)
-            .map_err(|e| anyhow::anyhow!("Failed to read '{}': {e}", cab_path.display()))?;
-        let kind = CabAssetKind::detect(cab_path, &bytes)?;
+        let mut file = open_regular_file_nonblocking(cab_path)?;
+        let mut prefix = Vec::with_capacity(16);
+        file.by_ref()
+            .take(16)
+            .read_to_end(&mut prefix)
+            .map_err(|e| anyhow::anyhow!("Failed to probe '{}': {e}", cab_path.display()))?;
+        let kind = CabAssetKind::detect(cab_path, &prefix)?;
+        let max_bytes = match kind {
+            CabAssetKind::WavIr => MAX_CAB_WAV_BYTES,
+            CabAssetKind::NamModel | CabAssetKind::NambModel => MAX_CAB_MODEL_BYTES,
+        };
+        let bytes = read_bounded_from_file(file, cab_path, prefix, max_bytes)?;
         match kind {
             CabAssetKind::WavIr => {
-                // Delegate WAV loading through the canonical UPOLS path; we already checked readability.
-                let ir = load_initial_cabsim(
-                    Some(cab_path),
+                // Parse directly from the single bounded read (no double read / TOCTOU).
+                let loaded =
+                    neural_amp_modeler_rs::dsp::cabsim::loader::CabSimLoadedIr::load_from_memory(
+                        &bytes,
+                        0,
+                        neural_amp_modeler_rs::dsp::cabsim::IrLevelPolicy::Preserved,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Cab-sim IR load failed: {e}"))?;
+                let ir = build_and_enqueue_cabsim(
+                    loaded,
+                    cab_path,
                     cabsim_partition,
-                    false,
                     ir_level_policy,
                     cabsim_producer,
-                )?
-                .ok_or_else(|| anyhow::anyhow!("WAV IR load returned None"))?;
+                )?;
                 Ok(InitialCabSetup::WavIr {
                     raw_samples: ir.raw_samples,
                     raw_samples_r: ir.raw_samples_r,
@@ -211,8 +343,13 @@ pub fn load_initial_cabinet(
                 })
             }
             CabAssetKind::NamModel | CabAssetKind::NambModel => {
-                let (_, meta) = parse_and_validate_cab_nam(&bytes, kind)?;
-                let slot = build_cab_nam_slot(&bytes, kind, &display_name, 48_000, sys)?;
+                let (slot, meta) = crate::standalone::cabinet::build_cab_nam_slot_with_meta(
+                    &bytes,
+                    kind,
+                    &display_name,
+                    48_000,
+                    sys,
+                )?;
                 let lat = slot.latency_samples();
                 let source_rate = slot.source_rate;
                 log::info!(
@@ -224,7 +361,9 @@ pub fn load_initial_cabinet(
                     source_rate,
                     lat,
                 );
-                let _ = cab_nam_producer.push(PipeCabNamPayload::from_slot(0, slot));
+                cab_nam_producer
+                    .push(PipeCabNamPayload::from_slot(0, slot))
+                    .map_err(|_| anyhow::anyhow!("Neural cabinet swap command queue is full."))?;
                 Ok(InitialCabSetup::Nam {
                     raw_bytes: bytes,
                     kind,

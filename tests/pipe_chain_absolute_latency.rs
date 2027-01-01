@@ -42,8 +42,10 @@ const FIXTURES: [(&str, &str); 3] = [
 ];
 
 /// `(host_rate, block)`: 48 kHz native (resampler bypass) with two quantum sizes,
-/// and 44.1 kHz on the active resampler.
-const CASES: [(u32, usize); 3] = [(48_000, 128), (48_000, 32), (44_100, 128)];
+/// plus 44.1 kHz and 96 kHz on the active resampler.
+// Measured (shift=0, window=2048, gate=1e-6; worst ±1 control >= 1.419e-2):
+//   A1@96000/128: ESR=5.440e-12; A2@96000/128: ESR=1.073e-11; LSTM@96000/128: ESR=1.371e-9.
+const CASES: [(u32, usize); 4] = [(48_000, 128), (48_000, 32), (44_100, 128), (96_000, 128)];
 
 fn fixture_model(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))

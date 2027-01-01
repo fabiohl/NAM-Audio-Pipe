@@ -8,18 +8,29 @@ use crate::standalone::colors::Colorize;
 // `exit_with_error` are the canonical CLI surface and print unconditionally.
 // This is standard POSIX practice for command-line tools.
 
-/// Writes `text` to stdout, tolerating a closed pipe instead of panicking.
-///
-/// `println!` panics when the write fails with `BrokenPipe` (e.g.
-/// `nam-audio-pipe --help | head -1` closes the pipe after the first line).
-/// A `BrokenPipe` means the downstream consumer already stopped reading, so
-/// there is nothing left to do and the process must exit cleanly.
-pub fn write_stdout(text: &str) {
+/// Writes `text` to stdout, ignoring `BrokenPipe` (downstream closed) while
+/// returning any other I/O error (`EIO`, `ENOSPC`, etc.).
+pub fn try_write_stdout(text: &str) -> std::io::Result<()> {
     use std::io::Write as _;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    let _ = lock.write_all(text.as_bytes());
-    let _ = lock.flush();
+    match lock.write_all(text.as_bytes()).and_then(|()| lock.flush()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Writes `text` to stdout, tolerating a closed pipe (`BrokenPipe`) instead of
+/// panicking, and exiting non-zero on real output errors (`EIO`, `ENOSPC`).
+pub fn write_stdout(text: &str) {
+    if let Err(err) = try_write_stdout(text) {
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("Error writing to stdout: {err}\n"),
+        );
+        std::process::exit(crate::standalone::exit::EXIT_GENERIC);
+    }
 }
 
 /// Displays a styled *argument* error and exits with the usage code

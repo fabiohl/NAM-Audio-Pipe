@@ -66,7 +66,15 @@ pub fn evaluate_certification(
 
     let expected_run_id = build_receipt
         .as_ref()
-        .and_then(|receipt| receipt.provenance.run_id.as_deref());
+        .and_then(|receipt| receipt.provenance.run_id.as_deref())
+        .filter(|id| !id.is_empty());
+    if build_receipt.is_some() && expected_run_id.is_none() {
+        fails.push("build_run_id_missing".to_string());
+        reasons.push(
+            "build receipt provenance is missing run_id required for cross-receipt reconciliation"
+                .to_string(),
+        );
+    }
     let (consistency, mut long_audit) = validate_long_audit(
         long_receipt_path,
         artifact_path,
@@ -76,7 +84,14 @@ pub fn evaluate_certification(
         &mut reasons,
     );
 
-    verify_text_strict_evidence(text_receipt_path, &mut long_audit, &mut fails, &mut reasons);
+    verify_text_strict_evidence(
+        text_receipt_path,
+        long_receipt_path,
+        expected_run_id,
+        &mut long_audit,
+        &mut fails,
+        &mut reasons,
+    );
 
     fails.sort();
     fails.dedup();
@@ -226,6 +241,15 @@ fn validate_build_receipt(
         fails.push("build_verdict_mismatch".to_string());
         reasons.push(
             "build receipt has bolt_applied=true but bolt_proof=fallback_pgo_only".to_string(),
+        );
+    }
+    if (receipt.optimizations.pgo_applied || receipt.optimizations.bolt_applied)
+        && receipt.optimizations.bolt_proof == "fallback_plain"
+    {
+        fails.push("build_verdict_mismatch".to_string());
+        reasons.push(
+            "build receipt has pgo_applied/bolt_applied=true but bolt_proof=fallback_plain"
+                .to_string(),
         );
     }
     if !receipt.optimizations.pgo_applied && !is_proven_plain_only {
@@ -460,19 +484,45 @@ pub fn verify_release_receipt(
                 .unwrap_or_else(|| "declared SHA differs from artifact".to_string())
         )),
     }
+    if let Err(e) = verify_long_jsonl_strict(Path::new(&receipt.long_audit.receipt_path)) {
+        problems.push(format!("long audit strict verification failed: {e}"));
+    }
     let run_reconciled = match (
         receipt.provenance.run_id.as_deref(),
         fs::read_to_string(&receipt.long_audit.receipt_path),
     ) {
-        (Some(expected), Ok(content)) if !expected.is_empty() => content
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
-            .filter(|v| v.get("phase_id").and_then(|p| p.as_str()) != Some("overall"))
-            .all(|v| v.get("run_id").and_then(|r| r.as_str()) == Some(expected)),
+        (Some(expected), Ok(content)) if !expected.is_empty() => {
+            let mut count = 0usize;
+            let mut ok = true;
+            let mut seen_ids = BTreeSet::new();
+            for line in content.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                count += 1;
+                match serde_json::from_str::<serde_json::Value>(line) {
+                    Ok(v) => {
+                        let pid = v.get("phase_id").and_then(|p| p.as_str()).unwrap_or("");
+                        if pid.is_empty() || !seen_ids.insert(pid.to_string()) {
+                            ok = false;
+                            break;
+                        }
+                        if v.get("run_id").and_then(|r| r.as_str()) != Some(expected) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            ok && count > 0 && LONG_ROSTER.iter().all(|req| seen_ids.contains(*req))
+        }
         _ => false,
     };
     if !run_reconciled {
-        problems.push("long audit run_id does not reconcile with the release receipt".to_string());
+        problems.push(
+            "long audit run_id or roster does not reconcile with the release receipt".to_string(),
+        );
     }
 
     let mut fails = Vec::new();

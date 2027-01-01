@@ -68,6 +68,7 @@ pub(crate) fn run_control_housekeeping(
     gc_consumer: &mut Consumer<GcItem>,
     gc_overflow: &GcOverflowBuffer,
     control_parking_lot: &mut [Option<GcItem>; 16],
+    props_guards: &super::super::props_guard::PropsGuardPair,
 ) {
     let active = rt_status.active_rate.load(Ordering::Relaxed);
     if active != 0 {
@@ -156,20 +157,56 @@ pub(crate) fn run_control_housekeeping(
         host_rate,
     };
     let now = Instant::now();
-    if latency_tracker.needs_sync(latency_target, now) {
+    let cap_due = props_guards
+        .capture
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_due_retry(now);
+    let pb_due = props_guards
+        .playback
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .has_due_retry(now);
+    if latency_tracker.needs_sync(latency_target, now) || cap_due || pb_due {
         let _lock = thread_loop.lock();
-        let mut publisher = latency::PipewireLatencyPublisher::new(
-            &app_state.capture_stream,
-            &app_state.playback_stream,
-        );
-        let _ = latency_tracker.sync_at(
-            &mut publisher,
-            latency_target,
-            active_cabsim_latency,
-            active_resampler_latency,
-            active_os_latency,
-            now,
-        );
+        if latency_tracker.needs_sync(latency_target, now) {
+            let mut publisher = latency::PipewireLatencyPublisher::new(
+                &app_state.capture_stream,
+                &app_state.playback_stream,
+            );
+            let _ = latency_tracker.sync_at(
+                &mut publisher,
+                latency_target,
+                active_cabsim_latency,
+                active_resampler_latency,
+                active_os_latency,
+                now,
+            );
+        }
+        if cap_due {
+            let mut guard = props_guards
+                .capture
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::standalone::pw_host::props_guard::retry_props_if_due(
+                &app_state.capture_stream,
+                "capture",
+                &mut guard,
+                now,
+            );
+        }
+        if pb_due {
+            let mut guard = props_guards
+                .playback
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::standalone::pw_host::props_guard::retry_props_if_due(
+                &app_state.playback_stream,
+                "playback",
+                &mut guard,
+                now,
+            );
+        }
     }
 
     handlers::handle_slimmable_rebuild(

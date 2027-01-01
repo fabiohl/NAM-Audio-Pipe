@@ -1183,3 +1183,23 @@ fn failed_state_is_sticky_and_ignores_format_ok() {
     assert!(backend.is_failed());
     assert!(matches!(backend.state(), BackendState::Failed { .. }));
 }
+
+#[test]
+fn t11_1_v39_mark_failed_preserves_first_terminal_cause() {
+    let backend = SharedBackendStatus::new();
+    backend.mark_failed("capture", "primary failure");
+    backend.mark_failed("playback", "secondary late failure");
+
+    assert!(backend.is_failed());
+    assert_eq!(
+        backend.failure(),
+        Some(("capture", "primary failure".to_string()))
+    );
+    assert_eq!(
+        backend.state(),
+        BackendState::Failed {
+            stream: "capture",
+            reason: "primary failure".into(),
+        }
+    );
+}

@@ -885,8 +885,10 @@ fn spa_corrupted_chunk_raises_contract_violation() {
     chunk.flags = 1; // SPA_CHUNK_FLAG_CORRUPTED
 
     assert_eq!(read_chunk_meta(&chunk), ChunkWindow::Malformed);
-    let resolved =
-        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt);
+    // SAFETY: `chunk`, `l`, and `r` are live owned test descriptors/buffers.
+    let resolved = unsafe {
+        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt)
+    };
     assert_eq!(resolved, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -909,8 +911,10 @@ fn spa_bad_stride_raises_contract_violation() {
     chunk.stride = 2;
 
     assert_eq!(read_chunk_meta(&chunk), ChunkWindow::Malformed);
-    let resolved =
-        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt);
+    // SAFETY: `chunk`, `l`, and `r` are live owned test descriptors/buffers.
+    let resolved = unsafe {
+        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt)
+    };
     assert_eq!(resolved, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -931,24 +935,29 @@ fn spa_absent_chunk_stays_silent_no_violation() {
     let chunk = chunk_of(0, 0);
 
     assert_eq!(read_chunk_meta(&chunk), ChunkWindow::Valid(0, 0));
-    let resolved =
-        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt);
+    // SAFETY: `chunk`, `l`, and `r` are live owned test descriptors/buffers.
+    let resolved = unsafe {
+        resolve_capture_chunk_window(&chunk, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt)
+    };
     assert_eq!(resolved, Some((0, 0)));
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
 
-    let got = handle_spa_pair_fail_closed(
-        l.ptr(),
-        l.maxsize(),
-        &chunk,
-        0,
-        0,
-        r.ptr(),
-        r.maxsize(),
-        &chunk,
-        0,
-        0,
-        &rt,
-    );
+    // SAFETY: `chunk`, `l`, and `r` are live owned test descriptors/buffers.
+    let got = unsafe {
+        handle_spa_pair_fail_closed(
+            l.ptr(),
+            l.maxsize(),
+            &chunk,
+            0,
+            0,
+            r.ptr(),
+            r.maxsize(),
+            &chunk,
+            0,
+            0,
+            &rt,
+        )
+    };
     assert_eq!(got, Some((0, 0)));
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
 }
@@ -959,19 +968,22 @@ fn ffi_harness_accepts_valid_disjoint_pair() {
     let r = FfiHarnessBuf::new(16);
     let rt = RtStatusFlags::default();
     let chunk = chunk_of(0, 64);
-    let got = handle_spa_pair_fail_closed(
-        l.ptr(),
-        l.maxsize(),
-        &chunk,
-        0,
-        64,
-        r.ptr(),
-        r.maxsize(),
-        &chunk,
-        0,
-        64,
-        &rt,
-    );
+    // SAFETY: `chunk`, `l`, and `r` are live owned test descriptors/buffers.
+    let got = unsafe {
+        handle_spa_pair_fail_closed(
+            l.ptr(),
+            l.maxsize(),
+            &chunk,
+            0,
+            64,
+            r.ptr(),
+            r.maxsize(),
+            &chunk,
+            0,
+            64,
+            &rt,
+        )
+    };
     assert_eq!(got, Some((64, 16)));
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
 }
@@ -982,19 +994,22 @@ fn ffi_harness_rejects_null_data_pointer() {
     let rt = RtStatusFlags::default();
     let chunk = chunk_of(0, 64);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            0,
-            64,
-            &chunk,
-            0,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            64,
-            &rt,
-        ),
+        // SAFETY: left pointer is null (skipped); `r` and `chunk` are live owned buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                0,
+                64,
+                &chunk,
+                0,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                64,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1007,19 +1022,22 @@ fn ffi_harness_rejects_null_chunk_pointer() {
     let rt = RtStatusFlags::default();
     let null: *const pw::spa::sys::spa_chunk = std::ptr::null();
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            null,
-            0,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            null,
-            0,
-            64,
-            &rt,
-        ),
+        // SAFETY: `l` and `r` are live owned buffers; chunks are intentionally null.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                null,
+                0,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                null,
+                0,
+                64,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1034,19 +1052,22 @@ fn ffi_harness_rejects_one_side_null_chunk() {
     let null: *const pw::spa::sys::spa_chunk = std::ptr::null();
     // Left chunk valid, right chunk null -> the consolidated harness rejects.
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            null,
-            0,
-            64,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned buffers; right chunk is intentionally null.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                null,
+                0,
+                64,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1059,19 +1080,22 @@ fn ffi_harness_rejects_unaligned_base_pointer_1_2_3() {
         let r = FfiHarnessBuf::new(32);
         let rt = RtStatusFlags::default();
         let chunk = chunk_of(0, 64);
-        let res = handle_spa_pair_fail_closed(
-            l.base() + delta,
-            l.maxsize().saturating_sub(delta),
-            &chunk,
-            0,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            64,
-            &rt,
-        );
+        // SAFETY: unaligned left base is skipped by `try_zero_region`; `r` and `chunk` are live.
+        let res = unsafe {
+            handle_spa_pair_fail_closed(
+                l.base() + delta,
+                l.maxsize().saturating_sub(delta),
+                &chunk,
+                0,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                64,
+                &rt,
+            )
+        };
         assert_eq!(res, None, "delta={delta}: unaligned base must be rejected");
         assert!(
             rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION),
@@ -1087,19 +1111,22 @@ fn ffi_harness_rejects_unaligned_offset_1_2_3() {
         let r = FfiHarnessBuf::new(32);
         let rt = RtStatusFlags::default();
         let chunk = chunk_of(delta as u32, 64);
-        let res = handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            delta,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            64,
-            &rt,
-        );
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        let res = unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                delta,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                64,
+                &rt,
+            )
+        };
         assert_eq!(
             res, None,
             "delta={delta}: unaligned offset must be rejected"
@@ -1120,7 +1147,8 @@ fn ffi_harness_rejects_identical_intervals() {
     let p = l.ptr();
     let m = l.maxsize();
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 0, 128, &rt),
+        // SAFETY: `l` and `chunk` are live owned buffers; silencing uses raw `write_bytes`.
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 0, 128, &rt) },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1136,7 +1164,8 @@ fn ffi_harness_rejects_partial_overlap() {
     let chunk = chunk_of(0, 64);
     // L: [0, 64); R: [32, 96) inside the same 96-byte buffer -> partial overlap.
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt),
+        // SAFETY: `storage` and `chunk` are live owned buffers; silencing uses raw `write_bytes`.
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt) },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1151,7 +1180,8 @@ fn ffi_harness_rejects_contained_interval() {
     let chunk = chunk_of(0, 128);
     // L: [0, 128); R: [32, 96) fully contained in L.
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 32, 64, &rt),
+        // SAFETY: `storage` and `chunk` are live owned buffers; silencing uses raw `write_bytes`.
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 32, 64, &rt) },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1164,19 +1194,22 @@ fn ffi_harness_rejects_odd_size_not_multiple_of_4() {
     for size in [3usize, 6, 10, 62] {
         let rt = RtStatusFlags::default();
         let chunk = chunk_of(0, size as u32);
-        let res = handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            size,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            size,
-            &rt,
-        );
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        let res = unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                size,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                size,
+                &rt,
+            )
+        };
         assert_eq!(
             res, None,
             "size={size}: non-cardinal byte count must be rejected"
@@ -1196,19 +1229,22 @@ fn ffi_harness_rejects_size_overflow_beyond_maxsize() {
     let chunk = chunk_of(0, 64);
     // offset 48 + size 32 = 80 > 64 -> out of bounds (no silent clamp).
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            48,
-            32,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                48,
+                32,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1217,19 +1253,22 @@ fn ffi_harness_rejects_size_overflow_beyond_maxsize() {
     let rt = RtStatusFlags::default();
     let chunk = chunk_of(200, 64);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            200,
-            64,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            64,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                200,
+                64,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                64,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1242,19 +1281,22 @@ fn ffi_harness_rejects_asymmetric_frame_counts() {
     let rt = RtStatusFlags::default();
     let chunk = chunk_of(0, 0);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            l.maxsize(),
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            r.maxsize(),
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                l.maxsize(),
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                r.maxsize(),
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1271,7 +1313,9 @@ fn ffi_harness_callback_rejects_and_silences_fail_closed() {
     // Malformed partial-overlap pair: the callback must flag the host, silence
     // both channels and return without running DSP. Reaching the end of this
     // test also proves the fail-closed path is panic-free.
-    let res = handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt);
+    // SAFETY: `storage` and `chunk` are live owned buffers; silencing uses raw `write_bytes`.
+    let res =
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt) };
     assert_eq!(res, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -1293,26 +1337,33 @@ fn ffi_harness_capture_null_chunk_flagged_no_panic_no_reference() {
     // consolidated fail-closed harness below rejects the null pair via its own
     // chunk-null proof — E2304 raised, both channels silenced, no panic, and
     // no reference ever formed from the null chunk.
-    let meta_l =
-        resolve_capture_chunk_window(null, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt);
-    let meta_r =
-        resolve_capture_chunk_window(null, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt);
+    // SAFETY: `l` and `r` are live owned buffers; null chunk is handled safely as `Absent`.
+    let meta_l = unsafe {
+        resolve_capture_chunk_window(null, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt)
+    };
+    // SAFETY: same live owned buffers and null chunk.
+    let meta_r = unsafe {
+        resolve_capture_chunk_window(null, l.ptr(), l.maxsize(), r.ptr(), r.maxsize(), &rt)
+    };
     assert_eq!(meta_l, Some((0, 0)));
     assert_eq!(meta_r, Some((0, 0)));
 
-    let res = handle_spa_pair_fail_closed(
-        l.ptr(),
-        l.maxsize(),
-        null,
-        0,
-        0,
-        r.ptr(),
-        r.maxsize(),
-        null,
-        0,
-        0,
-        &rt,
-    );
+    // SAFETY: `l` and `r` are live owned buffers; null chunks trigger fail-closed silencing.
+    let res = unsafe {
+        handle_spa_pair_fail_closed(
+            l.ptr(),
+            l.maxsize(),
+            null,
+            0,
+            0,
+            r.ptr(),
+            r.maxsize(),
+            null,
+            0,
+            0,
+            &rt,
+        )
+    };
     assert_eq!(res, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -1347,19 +1398,22 @@ fn ffi_harness_rejects_quantum_exceeding_max_bridge_buf() {
     let chunk = chunk_of(0, size as u32);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            size,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            size,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                size,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                size,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1381,19 +1435,22 @@ fn ffi_harness_accepts_max_bridge_buf_quantum() {
     let chunk = chunk_of(0, size as u32);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            size,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            size,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                size,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                size,
+                &rt,
+            )
+        },
         Some((size, MAX_BRIDGE_BUF))
     );
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1413,19 +1470,22 @@ fn ffi_harness_recovers_after_oversized_quantum() {
     let big_chunk = chunk_of(0, big as u32);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            big_l.ptr(),
-            big_l.maxsize(),
-            &big_chunk,
-            0,
-            big,
-            big_r.ptr(),
-            big_r.maxsize(),
-            &big_chunk,
-            0,
-            big,
-            &rt,
-        ),
+        // SAFETY: `big_l`, `big_r`, and `big_chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                big_l.ptr(),
+                big_l.maxsize(),
+                &big_chunk,
+                0,
+                big,
+                big_r.ptr(),
+                big_r.maxsize(),
+                &big_chunk,
+                0,
+                big,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -1435,19 +1495,22 @@ fn ffi_harness_recovers_after_oversized_quantum() {
     let r = FfiHarnessBuf::new(128);
     let chunk = chunk_of(0, 512);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            512,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            512,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                512,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                512,
+                &rt,
+            )
+        },
         Some((512, 128))
     );
 }
@@ -1498,20 +1561,57 @@ fn ffi_harness_accepts_huge_maxsize_with_small_quantum() {
     let chunk = chunk_of(0, 256);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.ptr(),
-            l.maxsize(),
-            &chunk,
-            0,
-            256,
-            r.ptr(),
-            r.maxsize(),
-            &chunk,
-            0,
-            256,
-            &rt,
-        ),
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                0,
+                256,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                0,
+                256,
+                &rt,
+            )
+        },
         Some((256, 64))
+    );
+    assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
+}
+
+#[test]
+fn t11_1_v39_accepts_high_offset_within_large_host_buffer() {
+    // A valid quantum (64 frames = 256 bytes) starting at offset 32,768 inside
+    // a larger host buffer must be accepted: the quantum bound applies to
+    // `size`, not to `offset + size` clamped at `MAX_BRIDGE_BUF * 4`.
+    let l = FfiHarnessBuf::new(MAX_BRIDGE_BUF + 128);
+    let r = FfiHarnessBuf::new(MAX_BRIDGE_BUF + 128);
+    let rt = RtStatusFlags::default();
+    let offset = MAX_BRIDGE_BUF * 4;
+    let size = 256usize;
+    let chunk = chunk_of(offset as u32, size as u32);
+
+    assert_eq!(
+        // SAFETY: `l`, `r`, and `chunk` are live owned test descriptors/buffers.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.ptr(),
+                l.maxsize(),
+                &chunk,
+                offset,
+                size,
+                r.ptr(),
+                r.maxsize(),
+                &chunk,
+                offset,
+                size,
+                &rt,
+            )
+        },
+        Some((size, 64))
     );
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
 }

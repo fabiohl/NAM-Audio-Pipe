@@ -334,6 +334,7 @@ pub fn setup_playback_stream<'c>(
     backend_status: Arc<SharedBackendStatus>,
     output_limit: crate::standalone::cli_domain::OutputLimitPolicy,
     playback_owner_id: u64,
+    props_guard: Arc<std::sync::Mutex<PropsGuardState>>,
 ) -> anyhow::Result<(
     pw::stream::StreamBox<'c>,
     pw::stream::StreamListener<()>,
@@ -374,7 +375,6 @@ pub fn setup_playback_stream<'c>(
     let rt_status_for_params = rt_status_playback.clone();
     let backend_for_state = backend_status.clone();
     let backend_for_params = backend_status;
-    let mut props_guard = PropsGuardState::default();
 
     let playback_listener = playback_stream
         .add_local_listener::<()>()
@@ -382,6 +382,7 @@ pub fn setup_playback_stream<'c>(
             playback_state_changed_handler(old, new, &backend_for_state)
         })
         .param_changed(move |stream, user_data, id, param| {
+            let mut guard = props_guard.lock().unwrap_or_else(|e| e.into_inner());
             playback_param_changed_handler(
                 stream,
                 user_data,
@@ -389,7 +390,7 @@ pub fn setup_playback_stream<'c>(
                 param,
                 &rt_status_for_params,
                 &backend_for_params,
-                &mut props_guard,
+                &mut guard,
             )
         })
         .process(move |stream: &pw::stream::Stream, _info| {

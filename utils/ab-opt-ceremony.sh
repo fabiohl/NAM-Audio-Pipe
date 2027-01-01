@@ -50,12 +50,12 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-[ "$RUNS" -ge 3 ] 2>/dev/null || { echo "ERRO: --runs exige inteiro >= 3 (recebido: $RUNS)" >&2; exit 2; }
-[ "$BLOCKS" -ge 1 ] 2>/dev/null || { echo "ERRO: --blocks exige inteiro >= 1 (recebido: $BLOCKS)" >&2; exit 2; }
+[ "$RUNS" -ge 3 ] 2>/dev/null || usage_fail "ab-opt-ceremony.sh: --runs exige inteiro >= 3 (recebido: $RUNS)"
+[ "$BLOCKS" -ge 1 ] 2>/dev/null || usage_fail "ab-opt-ceremony.sh: --blocks exige inteiro >= 1 (recebido: $BLOCKS)"
 AB_BENCH_FLAGS=(--blocks "$BLOCKS" ${AB_BENCH_FLAGS[@]+"${AB_BENCH_FLAGS[@]}"})
-[[ "$COOLDOWN_S" =~ ^[0-9]+$ ]] || { echo "ERRO: NAM_THERMAL_COOLDOWN_S inválido: $COOLDOWN_S" >&2; exit 2; }
+[[ "$COOLDOWN_S" =~ ^[0-9]+$ ]] || usage_fail "ab-opt-ceremony.sh: NAM_THERMAL_COOLDOWN_S inválido: $COOLDOWN_S"
 
-need() { command -v "$1" >/dev/null 2>&1 || { echo "ERRO: '$1' não encontrado no PATH." >&2; exit 2; }; }
+need() { command -v "$1" >/dev/null 2>&1 || usage_fail "ab-opt-ceremony.sh: '$1' não encontrado no PATH."; }
 need rustc; need cargo; need timeout
 lib_init
 mkdir -p "$AB_DIR"
@@ -69,7 +69,15 @@ restore_paranoid() {
         fi
     fi
 }
-trap restore_paranoid EXIT
+on_exit() {
+    local rc=$?
+    restore_paranoid
+    if [ "${FINISHED:-0}" != 1 ]; then
+        [ "$rc" -eq 0 ] || FAILS+=("ab-opt-ceremony")
+        finish || true
+    fi
+}
+trap on_exit EXIT
 rm -f "$AB_DIR"/ab-opt-plain.json "$AB_DIR"/ab-opt-pgo.json "$AB_DIR"/ab-opt-pgo+bolt.json
 rm -f "$AB_DIR"/ab-opt-pgo-gen.json "$AB_DIR"/ab-opt-bolt-probe.json "$AB_DIR"/ab-opt-ceremony-receipt.json
 rm -rf "$AB_BUILD_DIR"

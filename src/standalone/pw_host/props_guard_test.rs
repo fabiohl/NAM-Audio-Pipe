@@ -245,3 +245,42 @@ fn apply_internal_volume_lock_properties_sets_all_guards() {
     assert_eq!(props.get("state.restore-props"), Some("false"));
     assert_eq!(props.get("state.default-volume"), Some("1.0"));
 }
+
+#[test]
+fn breaker_schedules_bounded_cooldown_retries_and_resets_on_stable() {
+    let t0 = Instant::now();
+    let mut guard = PropsGuardState::default();
+    let plan = RestorePlan {
+        volume: true,
+        mute: true,
+        soft_mute: false,
+        channel_volumes: Some(2),
+        soft_volumes: None,
+    };
+    for i in 0..MAX_BURST_RESTORES {
+        assert_eq!(
+            guard.on_deviation(t0 + Duration::from_millis(u64::from(i))),
+            GuardDecision::Restore
+        );
+    }
+    let trip_at = t0 + Duration::from_millis(100);
+    assert_eq!(guard.on_deviation(trip_at), GuardDecision::Tripped);
+    guard.record_pending_retry(plan);
+    assert!(!guard.has_due_retry(trip_at + Duration::from_millis(500)));
+
+    let mut now = trip_at;
+    for _ in 0..MAX_COOLDOWN_RETRIES {
+        now += BREAKER_COOLDOWN;
+        assert_eq!(guard.take_due_retry(now), RetryAction::Restore(plan));
+        // Simulate external client fighting back during cooldown.
+        guard.record_pending_retry(plan);
+    }
+    now += BREAKER_COOLDOWN;
+    assert_eq!(guard.take_due_retry(now), RetryAction::Exhausted);
+    now += BREAKER_COOLDOWN;
+    assert_eq!(guard.take_due_retry(now), RetryAction::None);
+
+    // Observing stable Props clears exhaustion and restores normal operation.
+    guard.on_stable();
+    assert_eq!(guard.on_deviation(now), GuardDecision::Restore);
+}

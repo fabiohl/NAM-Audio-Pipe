@@ -6,7 +6,9 @@
 use anyhow::{Context, Result};
 use std::time::Instant;
 
-use crate::recording::buffer::{AlignedBlock, MAX_BLOCK_SIZE, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT};
+use crate::recording::buffer::{
+    AlignedBlock, MAX_BLOCK_SIZE, OVERRUN_COUNT, OVERRUN_FRAMES_COUNT, RecordingLossCounters,
+};
 use crate::recording::space::low_space_warning;
 use crate::recording::status::{SharedRecordingStatus, publish_space_warning};
 use crate::recording::summary::CaptureSummary;
@@ -80,6 +82,7 @@ pub(super) async fn write_block_with_overflow_rollover<S: WavSink>(
     session: &mut DrainSession<S::Writer>,
     status: &SharedRecordingStatus,
     block: &AlignedBlock<MAX_BLOCK_SIZE>,
+    loss: &RecordingLossCounters,
 ) -> Result<()> {
     roll_over_if_needed(sink, session, status, block.valid_len()).await?;
 
@@ -93,6 +96,14 @@ pub(super) async fn write_block_with_overflow_rollover<S: WavSink>(
                 .await
                 .context("Periodic WAV header checkpoint failed")?;
         }
+    } else {
+        let frames = (block.valid_len() / 2) as u64;
+        loss.record(1, frames);
+        OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
+        OVERRUN_FRAMES_COUNT.fetch_add(frames, Ordering::Relaxed);
+        log::warn!(
+            "⚠️  Dropped {frames} audio frames received before WAV metadata initialized a writer."
+        );
     }
     Ok(())
 }
@@ -106,6 +117,7 @@ pub(super) async fn write_silence_frames<S: WavSink>(
     session: &mut DrainSession<S::Writer>,
     status: &SharedRecordingStatus,
     frames: usize,
+    loss: &RecordingLossCounters,
 ) -> Result<()> {
     let samples = frames.saturating_mul(2);
     roll_over_if_needed(sink, session, status, samples).await?;
@@ -119,14 +131,20 @@ pub(super) async fn write_silence_frames<S: WavSink>(
                 .await
                 .context("Periodic WAV header checkpoint failed")?;
         }
+    } else if frames > 0 {
+        loss.record(1, frames as u64);
+        OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
+        OVERRUN_FRAMES_COUNT.fetch_add(frames as u64, Ordering::Relaxed);
+        log::warn!(
+            "⚠️  Dropped {frames} silence frames received before WAV metadata initialized a writer."
+        );
     }
     Ok(())
 }
 
-/// Logs a warning if the RT producer reported ring overruns (audio loss).
-pub(super) fn report_overruns(leaked_slots: u64) {
-    let blocks = OVERRUN_COUNT.load(Ordering::Relaxed);
-    let frames = OVERRUN_FRAMES_COUNT.load(Ordering::Relaxed);
+/// Logs a warning if this session reported ring overruns (audio loss).
+pub(super) fn report_overruns(leaked_slots: u64, loss: &RecordingLossCounters) {
+    let (blocks, frames) = loss.snapshot();
     if blocks > 0 || frames > 0 || leaked_slots > 0 {
         log::warn!(
             "⚠️  lost blocks: {} (frames: {}, leaked pool slots: {}) — possible audio drop.",

@@ -198,10 +198,14 @@ pub fn try_load_initial_model(
             loaded.model_r = None;
         }
         if let Some(ref mut ml) = loaded.model_l {
-            let _ = ml.set_max_buffer_size(amp_max_frames);
+            ml.set_max_buffer_size(amp_max_frames).map_err(|e| {
+                format!("Failed to size left model buffer ({amp_max_frames} frames): {e}")
+            })?;
         }
         if let Some(ref mut mr) = loaded.model_r {
-            let _ = mr.set_max_buffer_size(amp_max_frames);
+            mr.set_max_buffer_size(amp_max_frames).map_err(|e| {
+                format!("Failed to size right model buffer ({amp_max_frames} frames): {e}")
+            })?;
         }
 
         let cal_meta = ModelCalibrationMeta {
@@ -224,38 +228,56 @@ pub fn try_load_initial_model(
             20.0 * f64::from(resolved_cal.output_mult).log10() as f32,
         );
 
+        let model_info = loaded.model_info(path);
+        let mem_bytes = loaded.model_memory_bytes().unwrap_or(0);
+        let next_architecture = loaded.architecture.clone();
+        let next_has_model_r = loaded.model_r.is_some();
+        let next_model_data = loaded.model_data.clone();
+        let next_sample_rate = loaded.sample_rate;
+
+        let next_full_wavenet_l = loaded.model_l.as_ref().and_then(|m| {
+            if let StaticModel::WavenetDyn(w) = m.as_ref() {
+                clone_wavenet_for_slimmable_storage(w).ok()
+            } else {
+                None
+            }
+        });
+        let next_full_wavenet_r = loaded.model_r.as_ref().and_then(|m| {
+            if let StaticModel::WavenetDyn(w) = m.as_ref() {
+                clone_wavenet_for_slimmable_storage(w).ok()
+            } else {
+                None
+            }
+        });
+
+        // Push the prepared model BEFORE mutating global diagnostics so a full
+        // command queue fails closed without publishing stale metadata.
+        producer
+            .push(ParamPayload::LoadModel {
+                model_l: loaded.model_l,
+                model_r: loaded.model_r,
+                input_mult_adj: resolved_cal.input_mult,
+                output_mult_adj: resolved_cal.output_mult,
+                sample_rate: next_sample_rate,
+            })
+            .map_err(|_| {
+                "Failed to enqueue initial model load: parameter command queue is full.".to_string()
+            })?;
+
         if let Ok(mut name) = ACTIVE_MODEL_NAME.write() {
             *name = path.to_string_lossy().into_owned();
         }
-        ACTIVE_SAMPLE_RATE.store(loaded.sample_rate, Ordering::Relaxed);
-
-        architecture = loaded.architecture.clone();
-
-        let model_info = loaded.model_info(path);
+        ACTIVE_SAMPLE_RATE.store(next_sample_rate, Ordering::Relaxed);
         if let Ok(mut info_guard) = ACTIVE_MODEL_INFO.write() {
             *info_guard = Some(model_info);
         }
-        let mem_bytes = loaded.model_memory_bytes().unwrap_or(0);
         ACTIVE_MODEL_MEMORY_BYTES.store(mem_bytes, Ordering::Relaxed);
 
-        has_model_r = loaded.model_r.is_some();
-        model_data = loaded.model_data.clone();
-
-        full_wavenet_model_l = loaded.model_l.as_ref().and_then(|m| {
-            if let StaticModel::WavenetDyn(w) = m.as_ref() {
-                clone_wavenet_for_slimmable_storage(w).ok()
-            } else {
-                None
-            }
-        });
-
-        full_wavenet_model_r = loaded.model_r.as_ref().and_then(|m| {
-            if let StaticModel::WavenetDyn(w) = m.as_ref() {
-                clone_wavenet_for_slimmable_storage(w).ok()
-            } else {
-                None
-            }
-        });
+        architecture = next_architecture;
+        has_model_r = next_has_model_r;
+        model_data = next_model_data;
+        full_wavenet_model_l = next_full_wavenet_l;
+        full_wavenet_model_r = next_full_wavenet_r;
 
         log::info!(
             "{} Calibration: calibrate_input={}, ref={:.1} dBu (in_mult={:.6}), output_mode={} (out_mult={:.6})",
@@ -270,14 +292,6 @@ pub fn try_load_initial_model(
             calibration.output_mode,
             resolved_cal.output_mult,
         );
-
-        let _ = producer.push(ParamPayload::LoadModel {
-            model_l: loaded.model_l,
-            model_r: loaded.model_r,
-            input_mult_adj: resolved_cal.input_mult,
-            output_mult_adj: resolved_cal.output_mult,
-            sample_rate: loaded.sample_rate,
-        });
     } else {
         ACTIVE_MODEL_MEMORY_BYTES.store(0, Ordering::Relaxed);
         log::warn!(

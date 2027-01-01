@@ -28,6 +28,7 @@ pub mod private_pw;
 pub mod proc;
 pub mod rt_env;
 pub mod swap;
+pub mod temp_dir;
 pub mod wav_ir;
 
 use nam_audio_pipe::recording::transport::RecordingReceiver;
@@ -258,6 +259,17 @@ pub fn pw_play_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `pw-record` (PipeWire's CLI recorder) is available.
+pub fn pw_record_available() -> bool {
+    std::process::Command::new("pw-record")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn apply_pw_dir(cmd: &mut std::process::Command, runtime_dir: Option<&Path>) {
     cmd.env("LC_ALL", "C");
     if let Some(dir) = runtime_dir {
@@ -329,17 +341,18 @@ pub fn link_nam_playback_to_null_in_dir(
     {
         return false;
     }
-    let _ = pw_link_ports_in_dir(
+    pw_link_ports_in_dir(
         runtime_dir,
         "NAM-Audio-Pipe-playback:output_FL",
         "Private-Null-Sink:playback_FL",
-    );
-    let _ = pw_link_ports_in_dir(
-        runtime_dir,
-        "NAM-Audio-Pipe-playback:output_FR",
-        "Private-Null-Sink:playback_FR",
-    );
-    true
+    )
+    .is_ok()
+        && pw_link_ports_in_dir(
+            runtime_dir,
+            "NAM-Audio-Pipe-playback:output_FR",
+            "Private-Null-Sink:playback_FR",
+        )
+        .is_ok()
 }
 
 /// Links `Private-Null-Sink` monitors into `NAM-Audio-Pipe-input`.

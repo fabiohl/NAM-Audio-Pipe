@@ -177,7 +177,7 @@ fn spawn_mock_recording_worker(
         .name("guard-mock-recording-io".into())
         .spawn(move || {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let RecordingReceiver { control, pool } = &mut receiver;
+            let RecordingReceiver { control, pool, .. } = &mut receiver;
             loop {
                 match control.pop() {
                     Ok(ControlPayload::StreamStop) => {
@@ -272,10 +272,10 @@ fn shutdown_reports_success_with_loss_when_overruns_were_counted() {
         let (sender, receiver) = create_recording_transport();
         let exit_reason = Arc::new(AtomicU8::new(0));
 
-        // Simulate the RT producer's fail-closed telemetry (process.rs
-        // increments these globals on pool exhaustion / oversize blocks).
-        OVERRUN_COUNT.store(7, Ordering::Relaxed);
-        OVERRUN_FRAMES_COUNT.store(2560, Ordering::Relaxed);
+        // Simulate the RT producer's per-session fail-closed telemetry.
+        if let Some(loss) = sender.loss_counters() {
+            loss.record(7, 2560);
+        }
 
         let worker = spawn_mock_recording_worker(receiver, Arc::clone(&exit_reason));
         let guard = RecordingWorkerGuard::new(worker, Some(sender), None);
@@ -299,6 +299,31 @@ fn shutdown_reports_success_with_loss_when_overruns_were_counted() {
             1,
             "worker must terminate on the StreamStop token"
         );
+    });
+}
+
+#[test]
+fn separate_recording_sessions_do_not_mix_loss_counters() {
+    with_zeroed_overruns(|| {
+        let (sender_a, receiver_a) = create_recording_transport();
+        let (sender_b, receiver_b) = create_recording_transport();
+        let exit_a = Arc::new(AtomicU8::new(0));
+        let exit_b = Arc::new(AtomicU8::new(0));
+
+        sender_a.record_overrun(128);
+        let worker_a = spawn_mock_recording_worker(receiver_a, exit_a);
+        let worker_b = spawn_mock_recording_worker(receiver_b, exit_b);
+        let guard_a = RecordingWorkerGuard::new(worker_a, Some(sender_a), None);
+        let guard_b = RecordingWorkerGuard::new(worker_b, Some(sender_b), None);
+
+        assert_eq!(
+            guard_a.shutdown(),
+            RecordingWorkerOutcome::SuccessWithLoss {
+                blocks: 1,
+                frames: 128,
+            }
+        );
+        assert_eq!(guard_b.shutdown(), RecordingWorkerOutcome::Success);
     });
 }
 
@@ -488,10 +513,11 @@ fn teardown_counts_silence_left_unpublished_when_stop_times_out() {
         assert!(sender.try_push_silence(1000));
 
         let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let loss = sender.loss_counters();
         let mut slot = Some(sender);
         let (outcome, leaked) = teardown(&mut handle, &mut slot, None);
         assert_eq!(
-            classify_loss(outcome, leaked),
+            classify_loss(outcome, leaked, loss.as_deref()),
             RecordingWorkerOutcome::SuccessWithLoss {
                 blocks: 1,
                 frames: 1000,
@@ -509,7 +535,11 @@ fn teardown_preserves_silence_when_consumer_drains_before_deadline() {
         saturate_silence_markers(&mut sender);
         assert!(sender.try_push_silence(1000));
 
-        let RecordingReceiver { control, mut pool } = receiver;
+        let RecordingReceiver {
+            control,
+            mut pool,
+            loss,
+        } = receiver;
         let expected = 16 * u64::from(crate::recording::pool::MAX_SILENCE_FRAMES) + 1000;
         let drainer = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(20));
@@ -536,7 +566,7 @@ fn teardown_preserves_silence_when_consumer_drains_before_deadline() {
 
         assert_eq!(frames, expected, "every pending frame must reach the pool");
         assert_eq!(
-            classify_loss(outcome, leaked),
+            classify_loss(outcome, leaked, Some(loss.as_ref())),
             RecordingWorkerOutcome::Success
         );
     });
@@ -552,10 +582,11 @@ fn teardown_with_failed_writer_accounts_pending_silence_as_loss() {
         let failed = AtomicBool::new(true);
 
         let mut handle: Option<JoinHandle<anyhow::Result<()>>> = None;
+        let loss = sender.loss_counters();
         let mut slot = Some(sender);
         let (outcome, leaked) = teardown(&mut handle, &mut slot, Some(&failed));
         assert_eq!(
-            classify_loss(outcome, leaked),
+            classify_loss(outcome, leaked, loss.as_deref()),
             RecordingWorkerOutcome::SuccessWithLoss {
                 blocks: 1,
                 frames: 1000,
@@ -572,7 +603,7 @@ fn teardown_without_producer_reports_no_loss() {
         let mut slot = Some(RecordingSender::none());
         let (outcome, leaked) = teardown(&mut handle, &mut slot, None);
         assert_eq!(
-            classify_loss(outcome, leaked),
+            classify_loss(outcome, leaked, None),
             RecordingWorkerOutcome::Success
         );
     });

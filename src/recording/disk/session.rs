@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use rtrb::Consumer;
 use std::time::Instant;
 
-use crate::recording::buffer::{AudioMetadata, ControlPayload};
+use crate::recording::buffer::{AudioMetadata, ControlPayload, RecordingLossCounters};
 use crate::recording::pool::{InFlightBlock, POOL_CAPACITY, PoolConsumer};
 use crate::recording::space::{estimate_message, low_space_warning};
 use crate::recording::status::{SharedRecordingStatus, mark_active, publish_space_warning};
@@ -45,7 +45,15 @@ pub(crate) async fn disk_writer_loop_inner<S: WavSink>(
     receiver: &mut RecordingReceiver,
     status: &SharedRecordingStatus,
 ) -> Result<()> {
-    disk_writer_loop_pool(sink, &mut receiver.control, &mut receiver.pool, status).await
+    let loss = receiver.loss_counters();
+    disk_writer_loop_pool(
+        sink,
+        &mut receiver.control,
+        &mut receiver.pool,
+        status,
+        &loss,
+    )
+    .await
 }
 
 /// Applies metadata corresponding to a pool control barrier using RFC 1982 serial arithmetic.
@@ -125,6 +133,7 @@ async fn process_pool_item<S: WavSink>(
     status: &SharedRecordingStatus,
     control: &mut Consumer<ControlPayload>,
     in_flight: InFlightBlock<'_, POOL_CAPACITY>,
+    loss: &RecordingLossCounters,
 ) -> Result<()> {
     let lease = InFlightLease::new(in_flight);
     let Some(item) = lease.get() else {
@@ -133,9 +142,9 @@ async fn process_pool_item<S: WavSink>(
     if item.is_barrier() {
         handle_control_barrier(sink, session, status, control, item.barrier_seq()).await?;
     } else if item.is_silence() {
-        write_silence_frames(sink, session, status, item.silence_frames() as usize).await?;
+        write_silence_frames(sink, session, status, item.silence_frames() as usize, loss).await?;
     } else {
-        write_block_with_overflow_rollover(sink, session, status, item.block()).await?;
+        write_block_with_overflow_rollover(sink, session, status, item.block(), loss).await?;
     }
     Ok(())
 }
@@ -144,6 +153,7 @@ async fn finalize_writer_and_report<W: WavWriter>(
     wav_writer: &mut Option<W>,
     summary: &CaptureSummary,
     leaked_slots: u64,
+    loss: &RecordingLossCounters,
     log_msg: &str,
     err_ctx: &'static str,
 ) -> Result<()> {
@@ -152,7 +162,7 @@ async fn finalize_writer_and_report<W: WavWriter>(
         log::info!("{log_msg}");
     }
     log_capture_summary(summary);
-    report_overruns(leaked_slots);
+    report_overruns(leaked_slots, loss);
     Ok(())
 }
 
@@ -161,6 +171,7 @@ async fn disk_writer_loop_pool<S: WavSink>(
     control: &mut Consumer<ControlPayload>,
     pool: &mut PoolConsumer<POOL_CAPACITY>,
     status: &SharedRecordingStatus,
+    loss: &RecordingLossCounters,
 ) -> Result<()> {
     let mut session = DrainSession::new();
     let space_interval = sink.space_check_interval();
@@ -174,7 +185,7 @@ async fn disk_writer_loop_pool<S: WavSink>(
             space_interval,
         );
         if let Some(in_flight) = pool.try_pop() {
-            process_pool_item(sink, &mut session, status, control, in_flight).await?;
+            process_pool_item(sink, &mut session, status, control, in_flight, loss).await?;
             continue;
         }
 
@@ -183,7 +194,8 @@ async fn disk_writer_loop_pool<S: WavSink>(
                 ControlPayload::StreamStop => {
                     let _ = control.pop();
                     while let Some(in_flight) = pool.try_pop() {
-                        process_pool_item(sink, &mut session, status, control, in_flight).await?;
+                        process_pool_item(sink, &mut session, status, control, in_flight, loss)
+                            .await?;
                     }
                     while let Ok(ctrl) = control.pop() {
                         if let ControlPayload::Metadata { seq, .. } = ctrl {
@@ -196,6 +208,7 @@ async fn disk_writer_loop_pool<S: WavSink>(
                         &mut session.wav_writer,
                         &session.summary,
                         pool.leaked_slots(),
+                        loss,
                         "⏹️  Audio source stopped. WAV file safely closed and ready for use.",
                         "Failed to finalize WAV on stream stop",
                     )
@@ -224,6 +237,7 @@ async fn disk_writer_loop_pool<S: WavSink>(
                 &mut session.wav_writer,
                 &session.summary,
                 pool.leaked_slots(),
+                loss,
                 "⏹️  Recording producer disconnected; capture finalized.",
                 "Failed to finalize WAV file after recording producer was dropped",
             )

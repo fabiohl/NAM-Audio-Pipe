@@ -676,6 +676,12 @@ fn private_pw_starts_and_dies_cleanly() {
             eprintln!("SKIP: pipewire binary is missing");
             return;
         }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[pw_private_daemon]=GAP:wireplumber_missing");
+            println!("TEST_RESULT[private_pw_smoke]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
+            return;
+        }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
     };
 
@@ -699,19 +705,379 @@ fn private_pw_starts_and_dies_cleanly() {
     println!("TEST_RESULT[private_pw_smoke]=PASS");
 }
 
+fn pw_tool_version(tool: &str) -> String {
+    std::process::Command::new(tool)
+        .arg("--version")
+        .env("LC_ALL", "C")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+fn pw_tool_summary() -> String {
+    format!(
+        "pipewire=[{}] wireplumber=[{}] pw-dump=[{}] pw-cli=[{}]",
+        pw_tool_version("pipewire"),
+        pw_tool_version("wireplumber"),
+        pw_tool_version("pw-dump"),
+        pw_tool_version("pw-cli"),
+    )
+}
+
+fn generate_stereo_ref_wav(
+    path: &std::path::Path,
+    seconds: u32,
+    freq_l: f32,
+    freq_r: f32,
+    amp: f32,
+) {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 48_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).expect("create stereo reference wav");
+    let total_frames = (seconds as usize) * (spec.sample_rate as usize);
+    let scale = amp * f32::from(i16::MAX);
+    let sr = spec.sample_rate as f32;
+    for i in 0..total_frames {
+        let t = (i as f32) / sr;
+        let l = (scale * (2.0 * std::f32::consts::PI * freq_l * t).sin()) as i16;
+        let r = (scale * (2.0 * std::f32::consts::PI * freq_r * t).sin()) as i16;
+        writer.write_sample(l).expect("write ref L");
+        writer.write_sample(r).expect("write ref R");
+    }
+    writer.finalize().expect("finalize stereo reference wav");
+}
+
+fn goertzel_magnitude(samples: &[f32], sample_rate: f32, target_hz: f32) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let omega = 2.0 * std::f32::consts::PI * target_hz / sample_rate;
+    let coeff = 2.0 * omega.cos();
+    let mut s_prev = 0.0f64;
+    let mut s_prev2 = 0.0f64;
+    let coeff = f64::from(coeff);
+    for &sample in samples {
+        let s = f64::from(sample) + coeff * s_prev - s_prev2;
+        s_prev2 = s_prev;
+        s_prev = s;
+    }
+    let power = (s_prev2 * s_prev2 + s_prev * s_prev - coeff * s_prev * s_prev2).max(0.0);
+    (2.0 * power.sqrt() / (samples.len() as f64)) as f32
+}
+
+fn read_f32_stereo_wav(path: &std::path::Path) -> (Vec<f32>, Vec<f32>, u32) {
+    let mut reader = hound::WavReader::open(path)
+        .unwrap_or_else(|e| panic!("open captured wav {}: {e}", path.display()));
+    let spec = reader.spec();
+    assert_eq!(
+        spec.channels,
+        2,
+        "captured wav {} must be stereo, got {} channels",
+        path.display(),
+        spec.channels
+    );
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            let samples: Vec<f32> = reader
+                .samples::<f32>()
+                .map(|s| s.expect("read f32 wav sample"))
+                .collect();
+            for frame in samples.as_chunks::<2>().0 {
+                left.push(frame[0]);
+                right.push(frame[1]);
+            }
+        }
+        hound::SampleFormat::Int => {
+            let scale = 1.0f32 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+            let samples: Vec<i32> = reader
+                .samples::<i32>()
+                .map(|s| s.expect("read int wav sample"))
+                .collect();
+            for frame in samples.as_chunks::<2>().0 {
+                left.push(frame[0] as f32 * scale);
+                right.push(frame[1] as f32 * scale);
+            }
+        }
+    }
+    (left, right, spec.sample_rate)
+}
+
+fn assert_stereo_reference_window(
+    left: &[f32],
+    right: &[f32],
+    sample_rate: f32,
+    freq_l: f32,
+    freq_r: f32,
+    label: &str,
+) -> (f32, f32) {
+    assert!(
+        left.len() >= 24_000 && right.len() >= 24_000,
+        "{label}: expected >= 24000 captured frames per channel, got L={} R={}",
+        left.len(),
+        right.len()
+    );
+    assert!(
+        left.iter().all(|s| s.is_finite()) && right.iter().all(|s| s.is_finite()),
+        "{label}: captured audio contains non-finite samples"
+    );
+    let active_l = left
+        .iter()
+        .position(|s| s.abs() > 0.05)
+        .unwrap_or_else(|| panic!("{label}: channel L is silent (no sample > 0.05)"));
+    let active_r = right
+        .iter()
+        .position(|s| s.abs() > 0.05)
+        .unwrap_or_else(|| panic!("{label}: channel R is silent (no sample > 0.05)"));
+    // Skip a short onset ramp (2048 frames ~ 42 ms) after first active sample.
+    let win_len = 12_000usize;
+    let start_l = (active_l + 2048).min(left.len().saturating_sub(win_len));
+    let start_r = (active_r + 2048).min(right.len().saturating_sub(win_len));
+    let slice_l = &left[start_l..start_l + win_len];
+    let slice_r = &right[start_r..start_r + win_len];
+
+    let rms = |s: &[f32]| -> f32 { (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt() };
+    let peak = |s: &[f32]| -> f32 { s.iter().fold(0.0f32, |a, &b| a.max(b.abs())) };
+    let (rms_l, rms_r) = (rms(slice_l), rms(slice_r));
+    let (peak_l, peak_r) = (peak(slice_l), peak(slice_r));
+    assert!(
+        rms_l > 0.05 && peak_l > 0.10,
+        "{label}: channel L too quiet (rms={rms_l:.4}, peak={peak_l:.4})"
+    );
+    assert!(
+        rms_r > 0.05 && peak_r > 0.10,
+        "{label}: channel R too quiet (rms={rms_r:.4}, peak={peak_r:.4})"
+    );
+
+    let l_at_l = goertzel_magnitude(slice_l, sample_rate, freq_l);
+    let l_at_r = goertzel_magnitude(slice_l, sample_rate, freq_r);
+    let r_at_l = goertzel_magnitude(slice_r, sample_rate, freq_l);
+    let r_at_r = goertzel_magnitude(slice_r, sample_rate, freq_r);
+    assert!(
+        l_at_l > 0.05 && l_at_l > 4.0 * l_at_r,
+        "{label}: channel L must match {freq_l}Hz reference (mag_{freq_l}={l_at_l:.4}, mag_{freq_r}={l_at_r:.4})"
+    );
+    assert!(
+        r_at_r > 0.05 && r_at_r > 4.0 * r_at_l,
+        "{label}: channel R must match {freq_r}Hz reference (mag_{freq_r}={r_at_r:.4}, mag_{freq_l}={r_at_l:.4})"
+    );
+    println!(
+        "{label}: stereo audio OK rms_l={rms_l:.4} rms_r={rms_r:.4} peak_l={peak_l:.4} peak_r={peak_r:.4} \
+         L@{freq_l}Hz={l_at_l:.4} L@{freq_r}Hz={l_at_r:.4} R@{freq_l}Hz={r_at_l:.4} R@{freq_r}Hz={r_at_r:.4}"
+    );
+    (rms_l, rms_r)
+}
+
+fn assert_links_present(
+    pw: &common::private_pw::PrivatePipewire,
+    expected_links: &[(&str, &str)],
+    label: &str,
+) {
+    let mut cmd = std::process::Command::new("pw-link");
+    pw.apply_envs(&mut cmd);
+    let out = cmd
+        .env("LC_ALL", "C")
+        .arg("-l")
+        .output()
+        .expect("spawn pw-link -l");
+    assert!(
+        out.status.success(),
+        "{label}: pw-link -l failed ({:?})",
+        out.status
+    );
+    let listing = String::from_utf8_lossy(&out.stdout);
+    let mut current_src: Option<&str> = None;
+    let mut observed = std::collections::HashSet::new();
+    for line in listing.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("|->") {
+            if let Some(src) = current_src {
+                observed.insert((src.trim(), rest.trim()));
+            }
+        } else if !line.starts_with(' ') && !line.trim().is_empty() {
+            current_src = Some(line.trim());
+        }
+    }
+    for &(src, dst) in expected_links {
+        assert!(
+            observed.contains(&(src, dst)),
+            "{label}: missing expected PipeWire link {src} -> {dst}\npw-link -l:\n{listing}"
+        );
+    }
+}
+
+fn observe_node_spa_rate(
+    pw: &common::private_pw::PrivatePipewire,
+    node_name: &str,
+    owner_pid: u32,
+) -> Option<u32> {
+    let dump = pw_dump_json(pw)?;
+    let node = pw_owned_node(&dump, node_name, owner_pid).ok()?;
+    let rate = node
+        .pointer("/info/params/Format/0/rate")
+        .and_then(serde_json::Value::as_u64)?;
+    u32::try_from(rate).ok()
+}
+
+fn capture_and_verify_reconnect_phase(
+    pw: &common::private_pw::PrivatePipewire,
+    child: &mut ChildGuard,
+    child_pid: u32,
+    ref_wav: &std::path::Path,
+    out_wav: &std::path::Path,
+    phase_label: &str,
+) -> ((f32, f32), (Option<u32>, Option<u32>)) {
+    let _ = std::fs::remove_file(out_wav);
+    let play_node = format!("nam_reconnect_play_{phase_label}_{child_pid}");
+    let rec_node = format!("nam_reconnect_rec_{phase_label}_{child_pid}");
+
+    let mut play_cmd = std::process::Command::new("pw-play");
+    pw.apply_envs(&mut play_cmd);
+    play_cmd
+        .args([
+            "-P",
+            &format!("node.name={play_node} node.autoconnect=false"),
+            "--volume",
+            "1.0",
+        ])
+        .arg(ref_wav)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    demote_child_to_housekeeping(&mut play_cmd);
+    let _play_guard = ChildGuard(play_cmd.spawn().expect("spawn pw-play reference driver"));
+
+    let mut rec_cmd = std::process::Command::new("pw-record");
+    pw.apply_envs(&mut rec_cmd);
+    rec_cmd
+        .args([
+            "-P",
+            &format!("node.name={rec_node} node.autoconnect=false"),
+            "--target",
+            "0",
+            "--rate",
+            "48000",
+            "--channels",
+            "2",
+            "--channel-map",
+            "FL,FR",
+            "--format",
+            "f32",
+            "--volume",
+            "1.0",
+        ])
+        .arg(out_wav)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    demote_child_to_housekeeping(&mut rec_cmd);
+    let mut rec_guard = ChildGuard(rec_cmd.spawn().expect("spawn pw-record tap"));
+
+    let play_fl = format!("{play_node}:output_FL");
+    let play_fr = format!("{play_node}:output_FR");
+    let rec_fl = format!("{rec_node}:input_FL");
+    let rec_fr = format!("{rec_node}:input_FR");
+
+    let link_timeout = Duration::from_secs(5);
+    assert!(
+        pw.wait_for_port("-o", &play_fl, link_timeout)
+            && pw.wait_for_port("-o", &play_fr, link_timeout)
+            && pw.wait_for_port("-i", "NAM-Audio-Pipe-input:playback_FL", link_timeout)
+            && pw.wait_for_port("-i", "NAM-Audio-Pipe-input:playback_FR", link_timeout)
+            && pw.wait_for_port("-o", "NAM-Audio-Pipe-playback:output_FL", link_timeout)
+            && pw.wait_for_port("-o", "NAM-Audio-Pipe-playback:output_FR", link_timeout)
+            && pw.wait_for_port("-i", "Private-Null-Sink:playback_FL", link_timeout)
+            && pw.wait_for_port("-i", "Private-Null-Sink:playback_FR", link_timeout)
+            && pw.wait_for_port("-o", "Private-Null-Sink:monitor_FL", link_timeout)
+            && pw.wait_for_port("-o", "Private-Null-Sink:monitor_FR", link_timeout)
+            && pw.wait_for_port("-i", &rec_fl, link_timeout)
+            && pw.wait_for_port("-i", &rec_fr, link_timeout),
+        "{phase_label}: required stereo PipeWire ports did not appear within 5s"
+    );
+
+    let links: [(&str, &str); 6] = [
+        (&play_fl, "NAM-Audio-Pipe-input:playback_FL"),
+        (&play_fr, "NAM-Audio-Pipe-input:playback_FR"),
+        (
+            "NAM-Audio-Pipe-playback:output_FL",
+            "Private-Null-Sink:playback_FL",
+        ),
+        (
+            "NAM-Audio-Pipe-playback:output_FR",
+            "Private-Null-Sink:playback_FR",
+        ),
+        ("Private-Null-Sink:monitor_FL", &rec_fl),
+        ("Private-Null-Sink:monitor_FR", &rec_fr),
+    ];
+    for &(src, dst) in &links {
+        pw.link_ports(src, dst)
+            .unwrap_or_else(|e| panic!("{phase_label}: failed to link {src} -> {dst}: {e}"));
+    }
+    assert_links_present(pw, &links, phase_label);
+
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(
+        child.0.try_wait().unwrap().is_none(),
+        "{phase_label}: nam-audio-pipe exited prematurely during audio capture"
+    );
+    assert_links_present(pw, &links, &format!("{phase_label}-steady"));
+    let rate_in = observe_node_spa_rate(pw, "NAM-Audio-Pipe-input", child_pid);
+    let rate_pb = observe_node_spa_rate(pw, "NAM-Audio-Pipe-playback", child_pid);
+
+    terminate_child_gracefully(&mut rec_guard.0);
+    drop(_play_guard);
+
+    let (left, right, sr) = read_f32_stereo_wav(out_wav);
+    let rms = assert_stereo_reference_window(&left, &right, sr as f32, 440.0, 660.0, phase_label);
+    (rms, (rate_in, rate_pb))
+}
+
 /// Acceptance test: a momentary PipeWire daemon restart must be recovered by
-/// the bounded reconnect cycle with the internal state intact.
+/// the bounded reconnect cycle with live stereo L/R audio continuity, intact
+/// links, and clean capture->playback ordering.
 ///
 /// Runs entirely against a private, isolated PipeWire daemon without touching
 /// the host user's PipeWire session.
 #[test]
 fn test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart() {
+    let tools_available = ["pw-dump", "pw-cli", "pw-link"].iter().all(|tool| {
+        std::process::Command::new(tool)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|st| st.success())
+    });
+    if !tools_available {
+        println!("TEST_RESULT[daemon_bounce_reconnect]=GAP:pw_tools_unavailable");
+        eprintln!("SKIP: pw-dump/pw-cli/pw-link unavailable");
+        return;
+    }
+
     let mut pw = match common::private_pw::PrivatePipewire::start() {
         Ok(pw) => pw,
         Err(common::private_pw::PrivatePwError::BinaryMissing) => {
             println!("TEST_RESULT[daemon_bounce_reconnect]=GAP:pipewire_binary_missing");
             println!("TEST_RESULT[pw_private_daemon]=GAP:pipewire_binary_missing");
             eprintln!("SKIP: pipewire binary is missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[daemon_bounce_reconnect]=GAP:wireplumber_missing");
+            println!("TEST_RESULT[pw_private_daemon]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
             return;
         }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
@@ -722,6 +1088,11 @@ fn test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart() {
         eprintln!("SKIP: pw-play unavailable; cannot drive the graph deterministically.");
         return;
     }
+    if !common::pw_record_available() {
+        println!("TEST_RESULT[daemon_bounce_reconnect]=GAP:pw_record_unavailable");
+        eprintln!("SKIP: pw-record unavailable; cannot verify audio recovery.");
+        return;
+    }
 
     let _daemon_lock = common::TEST_MUTEX
         .lock()
@@ -729,7 +1100,16 @@ fn test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart() {
 
     let dir = common::temp_dir();
     let _dir_guard = common::DirGuard::new(dir.clone());
-    let mut tone = PrivateToneDriver::new(pw.dir(), &dir);
+    let ref_wav = dir.join("stereo_ref_440_660.wav");
+    let pre_wav = dir.join("capture_pre.wav");
+    let post_wav = dir.join("capture_post.wav");
+    generate_stereo_ref_wav(&ref_wav, 20, 440.0, 660.0, 0.25);
+
+    println!(
+        "pw_reconnect env runtime={} {}",
+        pw.dir().display(),
+        pw_tool_summary()
+    );
 
     let stderr_path = dir.join("reconnect-stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
@@ -745,40 +1125,81 @@ fn test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart() {
     let mut child = ChildGuard(child);
     let child_pid = child.0.id();
 
-    // Phase 1: wait for the host's capture sink node, attach silent tone into it
-    assert!(
-        tone.wait_for_sink_and_attach(Some(child_pid), Duration::from_secs(5)),
-        "host capture sink never registered in the graph"
-    );
-    std::thread::sleep(Duration::from_millis(1500));
-    assert!(
-        child.0.try_wait().unwrap().is_none(),
-        "child exited prematurely"
-    );
+    let wait_both_nodes = |pw_ref: &common::private_pw::PrivatePipewire, timeout: Duration| {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(d) = pw_dump_json(pw_ref)
+                && pw_owned_node(&d, "NAM-Audio-Pipe-input", child_pid).is_ok()
+                && pw_owned_node(&d, "NAM-Audio-Pipe-playback", child_pid).is_ok()
+            {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    };
 
-    // Phase 2: bounce the private daemon while the session is live
+    // Phase 1: pre-restart non-silent stereo reference capture and link verification.
+    assert!(
+        wait_both_nodes(&pw, Duration::from_secs(5)),
+        "host capture/playback nodes never registered before daemon bounce"
+    );
+    let ((pre_rms_l, pre_rms_r), (pre_rate_in, pre_rate_pb)) =
+        capture_and_verify_reconnect_phase(&pw, &mut child, child_pid, &ref_wav, &pre_wav, "pre");
+
+    // Phase 2: bounce the private daemon while the session is live.
     pw.kill_hard();
     std::thread::sleep(Duration::from_millis(200));
     pw.restart()
         .expect("failed to restart private pipewire daemon");
 
-    // Phase 3: the tone process died with the daemon. Wait for bounded reconnect
-    // to re-register the fresh capture sink in the new daemon's graph (first attempt
-    // 250 ms backoff + settling, well within the per-episode budget).
+    // Phase 3: wait for bounded reconnect to re-register both nodes owned by `child_pid`.
+    let reconnect_start = Instant::now();
     assert!(
-        pw.wait_for_nam_sink_pid(child_pid, Duration::from_secs(10)),
-        "host never re-registered its capture sink after daemon bounce"
+        wait_both_nodes(&pw, Duration::from_secs(10)),
+        "host never re-registered both capture/playback nodes after daemon bounce"
+    );
+    let reconnect_elapsed = reconnect_start.elapsed();
+
+    let ((post_rms_l, post_rms_r), (post_rate_in, post_rate_pb)) =
+        capture_and_verify_reconnect_phase(&pw, &mut child, child_pid, &ref_wav, &post_wav, "post");
+
+    let ratio_l = post_rms_l / pre_rms_l;
+    let ratio_r = post_rms_r / pre_rms_r;
+    assert!(
+        (0.5..=2.0).contains(&ratio_l) && (0.5..=2.0).contains(&ratio_r),
+        "post-restart RMS diverged from pre-restart reference: pre=({pre_rms_l:.4},{pre_rms_r:.4}) post=({post_rms_l:.4},{post_rms_r:.4})"
     );
 
-    // Re-attach tone and verify session continues
-    tone.attach();
-    std::thread::sleep(Duration::from_millis(1000));
+    let observed_zero_rate = [pre_rate_in, pre_rate_pb, post_rate_in, post_rate_pb]
+        .iter()
+        .any(|r| matches!(r, None | Some(0)));
+    if observed_zero_rate
+        && matches!((post_rate_in, post_rate_pb), (Some(a), Some(b)) if a > 0 && b > 0)
+    {
+        println!("TEST_RESULT[spa_zero_rate_transition]=PASS");
+    } else {
+        println!(
+            "TEST_RESULT[spa_zero_rate_transition]=GAP:not_emitted_by_private_pw \
+             pre=({pre_rate_in:?},{pre_rate_pb:?}) post=({post_rate_in:?},{post_rate_pb:?})"
+        );
+    }
+
+    let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     assert!(
-        child.0.try_wait().unwrap().is_none(),
-        "child died after reconnect"
+        !stderr.contains("Playback callback fired ahead of the capture quantum"),
+        "capture->playback ordering regressed across daemon bounce:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("E2304"),
+        "unexpected E2304 SPA contract violation across daemon bounce:\n{stderr}"
+    );
+    assert!(
+        !stderr.to_ascii_lowercase().contains("panic"),
+        "unexpected panic across daemon bounce:\n{stderr}"
     );
 
-    // Orderly cooperative shutdown via SIGTERM
+    // Orderly cooperative shutdown via SIGTERM.
     // SAFETY: `child_pid` is the live host child tracked by this test and no memory
     // is dereferenced; the child is reaped by the wait loop below.
     unsafe {
@@ -803,8 +1224,18 @@ fn test_pipewire_bounded_reconnect_recovers_audio_after_daemon_restart() {
         status.success(),
         "recovered host must exit 0 on SIGTERM, got {status:?}"
     );
+    let runtime_dir = pw.dir().to_path_buf();
+    let socket = pw.socket_path();
+    drop(pw);
+    assert!(!socket.exists(), "private socket must be cleaned up");
+    assert!(
+        !runtime_dir.exists(),
+        "private runtime dir must be cleaned up"
+    );
     println!(
-        "Bounded reconnect recovered daemon bounce: host reconnected and exited 0 cleanly after {:?}",
+        "Bounded reconnect recovered stereo audio after daemon bounce: \
+         reconnect={reconnect_elapsed:?} shutdown={:?} ratio_l={ratio_l:.3} ratio_r={ratio_r:.3} \
+         spa_rates_pre=({pre_rate_in:?},{pre_rate_pb:?}) spa_rates_post=({post_rate_in:?},{post_rate_pb:?}) cleanup=ok",
         started.elapsed()
     );
     println!("TEST_RESULT[daemon_bounce_reconnect]=PASS");
@@ -824,6 +1255,12 @@ fn test_pipewire_reconnect_exhaustion_terminates_with_error() {
             println!("TEST_RESULT[daemon_bounce_exhaustion]=GAP:pipewire_binary_missing");
             println!("TEST_RESULT[pw_private_daemon]=GAP:pipewire_binary_missing");
             eprintln!("SKIP: pipewire binary is missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[daemon_bounce_exhaustion]=GAP:wireplumber_missing");
+            println!("TEST_RESULT[pw_private_daemon]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
             return;
         }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
@@ -910,6 +1347,12 @@ fn test_pipewire_fail_fast_stream_error_terminates_within_sla() {
             println!("TEST_RESULT[daemon_bounce_failfast]=GAP:pipewire_binary_missing");
             println!("TEST_RESULT[pw_private_daemon]=GAP:pipewire_binary_missing");
             eprintln!("SKIP: pipewire binary is missing");
+            return;
+        }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[daemon_bounce_failfast]=GAP:wireplumber_missing");
+            println!("TEST_RESULT[pw_private_daemon]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
             return;
         }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
@@ -1396,7 +1839,8 @@ fn terminate_child_gracefully(child: &mut std::process::Child) {
 
 fn spawn_pw_f32p_recorder(
     node_name: String,
-    samples: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    samples_l: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
+    samples_r: std::sync::Arc<std::sync::Mutex<Vec<f32>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     use nam_audio_pipe::standalone::pw_host::output_pw::{
@@ -1423,28 +1867,37 @@ fn spawn_pw_f32p_recorder(
         };
         let stream = pw::stream::StreamBox::new(&core, &node_name, props).expect("pw StreamBox");
 
-        let samples_cb = std::sync::Arc::clone(&samples);
+        let samples_l_cb = std::sync::Arc::clone(&samples_l);
+        let samples_r_cb = std::sync::Arc::clone(&samples_r);
         let _listener = stream
             .add_local_listener::<()>()
             .process(move |stream: &pw::stream::Stream, _| {
                 let Some(mut buf) = stream.dequeue_buffer() else {
                     return;
                 };
-                let datas = buf.datas_mut();
-                if let Some(d0) = datas.first_mut() {
-                    let chunk = d0.chunk();
-                    let offset = chunk.offset() as usize;
-                    let size = chunk.size() as usize;
-                    if size >= 4
-                        && let Some(raw) = d0.data()
-                        && offset + size <= raw.len()
-                    {
-                        let n = size / std::mem::size_of::<f32>();
-                        let mut guard = samples_cb.lock().expect("samples lock");
-                        for &chunk4 in raw[offset..offset + n * 4].as_chunks::<4>().0 {
-                            guard.push(f32::from_le_bytes(chunk4));
+                let push_plane =
+                    |d: &mut pw::spa::buffer::Data,
+                     dst: &std::sync::Arc<std::sync::Mutex<Vec<f32>>>| {
+                        let chunk = d.chunk();
+                        let offset = chunk.offset() as usize;
+                        let size = chunk.size() as usize;
+                        if size >= 4
+                            && let Some(raw) = d.data()
+                            && offset + size <= raw.len()
+                        {
+                            let n = size / std::mem::size_of::<f32>();
+                            let mut guard = dst.lock().expect("samples lock");
+                            for &chunk4 in raw[offset..offset + n * 4].as_chunks::<4>().0 {
+                                guard.push(f32::from_le_bytes(chunk4));
+                            }
                         }
-                    }
+                    };
+                let datas = buf.datas_mut();
+                if let Some(d0) = datas.get_mut(0) {
+                    push_plane(d0, &samples_l_cb);
+                }
+                if let Some(d1) = datas.get_mut(1) {
+                    push_plane(d1, &samples_r_cb);
                 }
             })
             .register()
@@ -1512,10 +1965,12 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
             let pid = std::process::id();
             let rec_name = format!("nam_test_rec_{pid}");
             let rec_samples = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
+            let rec_samples_r = std::sync::Arc::new(std::sync::Mutex::new(Vec::<f32>::new()));
             let rec_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let rec_handle = spawn_pw_f32p_recorder(
                 rec_name.clone(),
                 std::sync::Arc::clone(&rec_samples),
+                std::sync::Arc::clone(&rec_samples_r),
                 std::sync::Arc::clone(&rec_stop),
             );
 
@@ -1600,14 +2055,21 @@ fn test_pipewire_non_silent_output_and_gate_silence_transition() {
             terminate_child_gracefully(&mut nam_child.0);
 
             let samples: Vec<f32> = rec_samples.lock().expect("samples lock").clone();
+            let samples_r: Vec<f32> = rec_samples_r.lock().expect("samples_r lock").clone();
             assert!(
-                samples.len() >= 48_000,
-                "expected >= 1s of recorded frames, got {}",
-                samples.len()
+                samples.len() >= 48_000 && samples_r.len() >= 48_000,
+                "expected >= 1s of recorded stereo frames, got L={} R={}",
+                samples.len(),
+                samples_r.len()
             );
             let stderr = std::fs::read_to_string(&stderr_path).unwrap_or_default();
             let overall_peak = samples.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+            let overall_peak_r = samples_r.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
             if overall_peak > 0.10 {
+                assert!(
+                    overall_peak_r > 0.10,
+                    "expected non-silent R channel on external F32P tap, got peak_r={overall_peak_r}"
+                );
                 let first_active = samples
                     .iter()
                     .position(|&s| s.abs() > 0.10)
@@ -1966,6 +2428,11 @@ fn test_pipewire_contract_validator() {
             eprintln!("SKIP: pipewire binary is missing");
             return;
         }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[pipewire_contract_validator]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
+            return;
+        }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
     };
 
@@ -1977,6 +2444,11 @@ fn test_pipewire_contract_validator() {
     let _dir_guard = common::DirGuard::new(dir.clone());
     let stderr_path = dir.join("contract-stderr.log");
     let stderr_file = std::fs::File::create(&stderr_path).expect("create stderr log");
+    println!(
+        "pw_contract env runtime={} {}",
+        pw.dir().display(),
+        pw_tool_summary()
+    );
 
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_nam-audio-pipe"));
     pw.apply_envs(&mut cmd);
@@ -2253,6 +2725,11 @@ fn test_two_concurrent_instances_isolated_teardown() {
             eprintln!("SKIP: pipewire binary is missing");
             return;
         }
+        Err(common::private_pw::PrivatePwError::SessionManagerMissing) => {
+            println!("TEST_RESULT[two_instances_isolation]=GAP:wireplumber_missing");
+            eprintln!("SKIP: wireplumber binary is missing");
+            return;
+        }
         Err(e) => panic!("failed to start private pipewire: {e:?}"),
     };
 
@@ -2265,6 +2742,11 @@ fn test_two_concurrent_instances_isolated_teardown() {
     let stderr_a = dir.join("inst-a-stderr.log");
     let stderr_b = dir.join("inst-b-stderr.log");
     let stderr_c = dir.join("inst-c-stderr.log");
+    println!(
+        "pw_isolation env runtime={} {}",
+        pw.dir().display(),
+        pw_tool_summary()
+    );
 
     let spawn_inst = |log_path: &std::path::Path, buffer_size: &str| -> ChildGuard {
         let log_file = std::fs::File::create(log_path).expect("create instance stderr log");
@@ -2532,5 +3014,14 @@ fn test_two_concurrent_instances_isolated_teardown() {
 
     // Tear down B cleanly.
     stop_and_check_clean(&mut child_b, pid_b);
+    let runtime_dir = pw.dir().to_path_buf();
+    let socket = pw.socket_path();
+    drop(pw);
+    assert!(!socket.exists(), "private socket must be cleaned up");
+    assert!(
+        !runtime_dir.exists(),
+        "private runtime dir must be cleaned up"
+    );
+    println!("pw_isolation cleanup=ok");
     println!("TEST_RESULT[two_instances_isolation]=PASS");
 }

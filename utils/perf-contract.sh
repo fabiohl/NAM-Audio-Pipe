@@ -41,7 +41,7 @@ if [ "$trc" -ne 0 ]; then
 fi
 case "$rc" in
   0) emit "PHASE: ${PHASE_NAME} PASS log=$log" ;;
-  3) if [ "$mode" = "--check" ]; then gap "hardware_class_mismatch"
+  3) if [ "$mode" = "--check" ]; then gap "contract_not_verified"
      else FAILS+=("${PHASE_NAME}"); emit "PHASE: ${PHASE_NAME} FAIL rc=$rc log=$log"; finish || true; exit 1; fi ;;
   2) FAILS+=("${PHASE_NAME}"); emit "PHASE: ${PHASE_NAME} FAIL rc=$rc log=$log"; finish || true; exit 2 ;;
   *) FAILS+=("${PHASE_NAME}"); emit "PHASE: ${PHASE_NAME} FAIL rc=$rc log=$log"; finish || true; exit 1 ;;

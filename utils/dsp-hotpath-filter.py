@@ -336,7 +336,7 @@ def run_synthetic_self_tests(forced_arch: str | None = None) -> int:
     """Verify fail-closed detection for both x86_64 and aarch64 synthetic dumps."""
     cases = {
         "x86_64": {
-            "header": "libnam_plug.so: file format elf64-x86-64\n",
+            "header": "nam-audio-pipe: file format elf64-x86-64\n",
             "chunks": [[
                 "    1000: vfmadd231ps %ymm0,%ymm1,%ymm2",
                 "    1004: mov %rax,0x8(%rsp)",
@@ -485,6 +485,19 @@ def load_profile(args: argparse.Namespace) -> tuple[list[dict], tuple[str, ...]]
         except re.error as exc:
             print(f"[FATAL] invalid regex for {target['id']}: {exc}", file=sys.stderr)
             raise SystemExit(1)
+    if not targets:
+        print("[FATAL] profile defines zero targets (fail-closed)", file=sys.stderr)
+        raise SystemExit(1)
+    seen_ids: set[str] = set()
+    for target in targets:
+        tid = target["id"]
+        if not tid or tid in seen_ids:
+            print(f"[FATAL] empty or duplicate target id '{tid}'", file=sys.stderr)
+            raise SystemExit(1)
+        seen_ids.add(tid)
+        if not target["pattern"]:
+            print(f"[FATAL] empty pattern for target '{tid}'", file=sys.stderr)
+            raise SystemExit(1)
     return targets, sections
 
 
@@ -630,6 +643,7 @@ def main() -> int:
         f"# Arch: {arch}\n"
         f"# Targets: {', '.join(t['id'] for t in targets)}\n"
         "# Generator: utils/dsp-hotpath-filter.py (unified NAM codegen filter)\n"
+        "# Limit: direct call/branch disassembly scan only; indirect/transitive calls are out of scope.\n"
     )
     try:
         with open(args.filtered, "w", encoding="utf-8") as h:
@@ -648,6 +662,9 @@ def main() -> int:
         target_symbol_count[entry["target"]["id"]] += 1
 
     gate_lines: list[str] = []
+    if not matched:
+        failures.append("zero matched symbols across all targets (fail-closed)")
+
     for target in targets:
         tid = target["id"]
         c = target_symbol_count[tid]
@@ -657,6 +674,17 @@ def main() -> int:
                 gate_lines.append(f"target {tid}: MISSING (required)")
             else:
                 gate_lines.append(f"target {tid}: ABSENT (optional/inlined)")
+            continue
+        empty_syms = [
+            e["symbol"]
+            for e in matched.values()
+            if e["target"] is target and e["stats"]["instructions"] == 0
+        ]
+        if empty_syms:
+            failures.append(
+                f"target '{tid}': symbol(s) with zero decoded instructions: {', '.join(sorted(empty_syms))}"
+            )
+            gate_lines.append(f"target {tid}: EMPTY_BODY ({len(empty_syms)} symbol(s))")
             continue
         gate_lines.append(f"target {tid}: PRESENT ({c} symbol(s))")
         for key in GATE_KEYS:
@@ -687,6 +715,7 @@ def main() -> int:
     try:
         with open(args.summary, "w", encoding="utf-8") as h:
             h.write("DSP hotspot summary (per symbol)\n")
+            h.write("analysis_scope=direct_disassembly_only (indirect/transitive calls not proven)\n")
             h.write(
                 f"symbols={len(matched)} instructions={total_instr} "
                 f"vfmadd={total_vfmadd} call={total_call}\n"

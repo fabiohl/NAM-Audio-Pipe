@@ -66,6 +66,12 @@ pub struct LongPhaseResult {
 pub struct LongReceipt {
     /// `SUITE:` value (must be `tests-long` for certification).
     pub suite: String,
+    /// Optional `RUN_ID:` binding the text view to the build run.
+    pub run_id: Option<String>,
+    /// Optional `LONG_RUN_ID:` uniquely identifying this long-suite execution.
+    pub long_run_id: Option<String>,
+    /// Optional `LONG_JSONL_SHA256:` binding this text receipt to the exact JSONL file.
+    pub jsonl_sha256: Option<String>,
     /// `STRICT:` flag (release gate only passes with `1`).
     pub strict: bool,
     /// `MODE:` value (`simulate`, `full`, or `partial`).
@@ -151,6 +157,9 @@ fn parse_long_phase(line: &str) -> Option<LongPhaseResult> {
 /// that cannot be parsed fail-closed must never certify anything.
 pub fn parse_long_receipt(text: &str) -> Result<LongReceipt, String> {
     let mut suite: Option<String> = None;
+    let mut run_id: Option<String> = None;
+    let mut long_run_id: Option<String> = None;
+    let mut jsonl_sha256: Option<String> = None;
     let mut strict: Option<bool> = None;
     let mut mode: Option<String> = None;
     let mut nam_rt_strict: Option<bool> = None;
@@ -170,6 +179,32 @@ pub fn parse_long_receipt(text: &str) -> Result<LongReceipt, String> {
             let v = v.trim();
             if suite.replace(v.to_string()).is_some() {
                 return Err(format!("line {lineno}: duplicate SUITE: line"));
+            }
+        } else if let Some(v) = line.strip_prefix("RUN_ID:") {
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(format!("line {lineno}: empty RUN_ID: value"));
+            }
+            if run_id.replace(v.to_string()).is_some() {
+                return Err(format!("line {lineno}: duplicate RUN_ID: line"));
+            }
+        } else if let Some(v) = line.strip_prefix("LONG_RUN_ID:") {
+            let v = v.trim();
+            if v.is_empty() {
+                return Err(format!("line {lineno}: empty LONG_RUN_ID: value"));
+            }
+            if long_run_id.replace(v.to_string()).is_some() {
+                return Err(format!("line {lineno}: duplicate LONG_RUN_ID: line"));
+            }
+        } else if let Some(v) = line.strip_prefix("LONG_JSONL_SHA256:") {
+            let v = v.trim();
+            if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "line {lineno}: invalid LONG_JSONL_SHA256: value {v:?} (expected 64 hex chars)"
+                ));
+            }
+            if jsonl_sha256.replace(v.to_ascii_lowercase()).is_some() {
+                return Err(format!("line {lineno}: duplicate LONG_JSONL_SHA256: line"));
             }
         } else if let Some(v) = line.strip_prefix("STRICT:") {
             let parsed = match v.trim() {
@@ -245,6 +280,9 @@ pub fn parse_long_receipt(text: &str) -> Result<LongReceipt, String> {
         } else if line.starts_with("PHASE") {
             let phase = parse_long_phase(line)
                 .ok_or_else(|| format!("line {lineno}: malformed phase line: {line:?}"))?;
+            if phases.iter().any(|p| p.id == phase.id) {
+                return Err(format!("line {lineno}: duplicate phase line {}", phase.id));
+            }
             phases.push(phase);
         } else {
             return Err(format!(
@@ -269,6 +307,9 @@ pub fn parse_long_receipt(text: &str) -> Result<LongReceipt, String> {
 
     Ok(LongReceipt {
         suite,
+        run_id,
+        long_run_id,
+        jsonl_sha256,
         strict,
         mode,
         nam_rt_strict,
@@ -374,6 +415,13 @@ impl LongReceipt {
                 "release certification requires OVERALL: PASSED (got {:?})",
                 self.overall
             ));
+        }
+        if self
+            .phases
+            .iter()
+            .any(|p| p.status == LongPhaseStatus::Simulated)
+        {
+            return Err("release certification rejects SIMULATED phase statuses".into());
         }
         if self.nam_rt_strict != Some(true) {
             return Err(

@@ -11,6 +11,7 @@ use pipewire::spa::sys::{
 use pipewire::sys::{pw_log_set, pw_log_set_level};
 use std::cell::UnsafeCell;
 use std::ffi::{VaList, c_char, c_int, c_void};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::rt_log_ring;
@@ -279,6 +280,11 @@ static NAM_SPA_LOG: SpaLogSlot = SpaLogSlot(UnsafeCell::new(spa_log {
 
 static HANDLER_INSTALLED: AtomicBool = AtomicBool::new(false);
 
+/// Serializes off-RT install/restore transitions of `NAM_SPA_LOG` and
+/// `pw_log_set` so concurrent callers cannot race mutating `NAM_SPA_LOG.level`.
+/// Never acquired on an RT data-loop callback.
+static LOG_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
+
 /// Converts a standard `log::LevelFilter` to its corresponding `spa_log_level`.
 #[must_use]
 pub fn level_filter_to_spa(filter: log::LevelFilter) -> spa_log_level {
@@ -296,14 +302,18 @@ pub fn level_filter_to_spa(filter: log::LevelFilter) -> spa_log_level {
 ///
 /// All internal PipeWire logs (`pw_log_*`, `spa_log_*`) will be routed through
 /// Rust's unified `log::*` facade at the matching level.
+///
+/// Concurrent install/restore calls are serialized off-RT via
+/// `LOG_LIFECYCLE_LOCK`.
 pub fn init_pipewire_logging(level_filter: log::LevelFilter) {
+    let _guard = LOG_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let spa_level = level_filter_to_spa(level_filter);
 
     // SAFETY: NAM_SPA_LOG is a `const` static with a stable address for the
-    // entire process lifetime. This is the single writer of its `level` field,
-    // running on the main thread during install/restore (outside the data
-    // loops). SPA_LOG_METHODS is a static table of valid extern "C" pointers;
-    // `pw_log_set` only stores the pointer in libpipewire's global slot.
+    // entire process lifetime. `LOG_LIFECYCLE_LOCK` serializes all writers of
+    // its `level` field (install/restore run off-RT). SPA_LOG_METHODS is a
+    // static table of valid extern "C" pointers; `pw_log_set` only stores the
+    // pointer in libpipewire's global slot.
     unsafe {
         let log_ptr = NAM_SPA_LOG.0.get();
         (*log_ptr).level = spa_level;
@@ -316,6 +326,7 @@ pub fn init_pipewire_logging(level_filter: log::LevelFilter) {
     // `NAM_PW_LOG_SYNC` and refuses re-install; the marked data thread will
     // start routing through the ring instead of the synchronous dispatch.
     rt_log_ring::install();
+    drop(_guard);
     log::debug!(
         "[PipeWire] Pure Rust C-ABI variadic log handler installed (level: {:?})",
         level_filter
@@ -323,15 +334,23 @@ pub fn init_pipewire_logging(level_filter: log::LevelFilter) {
 }
 
 /// Restores PipeWire's default internal logger and unregisters the custom handler.
+///
+/// Concurrent install/restore calls are serialized off-RT via
+/// `LOG_LIFECYCLE_LOCK`.
 pub fn restore_pipewire_logging() {
+    let _guard = LOG_LIFECYCLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // Deactivate the ring routing FIRST so no marked-thread event attempts
     // en route while the global handler is being removed.
     rt_log_ring::restore_deactivate();
-    if HANDLER_INSTALLED.swap(false, Ordering::AcqRel) {
+    let restored = HANDLER_INSTALLED.swap(false, Ordering::AcqRel);
+    if restored {
         // SAFETY: Passing null to pw_log_set resets PipeWire to its internal default logger.
         unsafe {
             pw_log_set(std::ptr::null_mut());
         }
+    }
+    drop(_guard);
+    if restored {
         log::debug!("[PipeWire] Restored default PipeWire logger");
     }
 }

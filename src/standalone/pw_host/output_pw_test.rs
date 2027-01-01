@@ -127,38 +127,44 @@ fn fill_bytes(buf: &mut [f32], byte: u8) {
 
 #[test]
 fn playback_harness_accepts_valid_disjoint_output_buffers() {
-    let l = [0.0f32; 16];
-    let r = [0.0f32; 16];
-    let chunk = chunk_of(0, 64);
+    let mut l = [0.0f32; 16];
+    let mut r = [0.0f32; 16];
+    let chunk_l = chunk_of(0, 64);
+    let chunk_r = chunk_of(0, 64);
     let rt = RtStatusFlags::default();
-    let got = handle_spa_pair_fail_closed(
-        l.as_ptr() as usize,
-        l.len() * 4,
-        &chunk,
-        0,
-        64,
-        r.as_ptr() as usize,
-        r.len() * 4,
-        &chunk,
-        0,
-        64,
-        &rt,
-    );
+    // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+    let got = unsafe {
+        handle_spa_pair_fail_closed(
+            l.as_mut_ptr() as usize,
+            l.len() * 4,
+            &chunk_l,
+            0,
+            64,
+            r.as_mut_ptr() as usize,
+            r.len() * 4,
+            &chunk_r,
+            0,
+            64,
+            &rt,
+        )
+    };
     assert_eq!(got, Some((64, 16)));
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
 }
 
 #[test]
 fn playback_harness_rejects_identical_output_buffers() {
-    let buf = [0.0f32; 32];
-    let chunk = chunk_of(0, 128);
+    let mut buf = [0.0f32; 32];
+    let chunk_l = chunk_of(0, 128);
+    let chunk_r = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
-    let p = buf.as_ptr() as usize;
+    let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
     // A malformed host handing the same output buffer to both channels must
     // be rejected fail-closed (identical intervals -> aliasing).
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 0, 128, &rt),
+        // SAFETY: `buf` is live and writable (silencing uses raw `write_bytes` even when aliased).
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk_l, 0, 128, p, m, &chunk_r, 0, 128, &rt) },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -166,14 +172,16 @@ fn playback_harness_rejects_identical_output_buffers() {
 
 #[test]
 fn playback_harness_rejects_partial_overlap() {
-    let buf = [0.0f32; 32];
-    let chunk = chunk_of(0, 128);
+    let mut buf = [0.0f32; 32];
+    let chunk_l = chunk_of(0, 128);
+    let chunk_r = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
-    let p = buf.as_ptr() as usize;
+    let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
     // L: [0, 64); R: [32, 96) inside the same buffer -> partial overlap.
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt),
+        // SAFETY: `buf` is live and writable (silencing uses raw `write_bytes` even when aliased).
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk_l, 0, 64, p, m, &chunk_r, 32, 64, &rt) },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -181,26 +189,30 @@ fn playback_harness_rejects_partial_overlap() {
 
 #[test]
 fn playback_harness_rejects_misaligned_output_base_1_2_3() {
-    let buf = [0.0f32; 32];
-    let chunk = chunk_of(0, 64);
-    let base = buf.as_ptr() as usize;
+    let mut buf = [0.0f32; 32];
+    let chunk_l = chunk_of(0, 64);
+    let chunk_r = chunk_of(0, 64);
+    let base = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
     for delta in [1usize, 2, 3] {
         let rt = RtStatusFlags::default();
         assert_eq!(
-            handle_spa_pair_fail_closed(
-                base + delta,
-                m.saturating_sub(delta),
-                &chunk,
-                0,
-                64,
-                base,
-                m,
-                &chunk,
-                0,
-                64,
-                &rt,
-            ),
+            // SAFETY: misaligned left pointer is skipped by `try_zero_region`; `base` is live and writable.
+            unsafe {
+                handle_spa_pair_fail_closed(
+                    base + delta,
+                    m.saturating_sub(delta),
+                    &chunk_l,
+                    0,
+                    64,
+                    base,
+                    m,
+                    &chunk_r,
+                    0,
+                    64,
+                    &rt,
+                )
+            },
             None,
             "delta={delta}"
         );
@@ -213,13 +225,16 @@ fn playback_harness_rejects_misaligned_output_base_1_2_3() {
 
 #[test]
 fn playback_harness_rejects_null_output_chunk() {
-    let buf = [0.0f32; 32];
+    let mut buf = [0.0f32; 32];
     let chunk = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
-    let p = buf.as_ptr() as usize;
+    let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
     assert_eq!(
-        handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, std::ptr::null(), 0, 128, &rt),
+        // SAFETY: `buf` is live and writable; right chunk is intentionally null.
+        unsafe {
+            handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, std::ptr::null(), 0, 128, &rt)
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -227,24 +242,28 @@ fn playback_harness_rejects_null_output_chunk() {
 
 #[test]
 fn playback_harness_rejects_odd_output_size() {
-    let l = [0.0f32; 32];
-    let r = [0.0f32; 32];
+    let mut l = [0.0f32; 32];
+    let mut r = [0.0f32; 32];
     let rt = RtStatusFlags::default();
-    let chunk = chunk_of(0, 0);
+    let chunk_l = chunk_of(0, 0);
+    let chunk_r = chunk_of(0, 0);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.as_ptr() as usize,
-            l.len() * 4,
-            &chunk,
-            0,
-            6,
-            r.as_ptr() as usize,
-            r.len() * 4,
-            &chunk,
-            0,
-            6,
-            &rt,
-        ),
+        // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.as_mut_ptr() as usize,
+                l.len() * 4,
+                &chunk_l,
+                0,
+                6,
+                r.as_mut_ptr() as usize,
+                r.len() * 4,
+                &chunk_r,
+                0,
+                6,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -261,22 +280,26 @@ fn playback_harness_rejects_quantum_exceeding_max_bridge_buf() {
     fill_bytes(&mut r, 0xA5);
     let rt = RtStatusFlags::default();
     let size = (MAX_BRIDGE_BUF + 1) * 4;
-    let chunk = chunk_of(0, size as u32);
+    let chunk_l = chunk_of(0, size as u32);
+    let chunk_r = chunk_of(0, size as u32);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.as_ptr() as usize,
-            l.len() * 4,
-            &chunk,
-            0,
-            size,
-            r.as_ptr() as usize,
-            r.len() * 4,
-            &chunk,
-            0,
-            size,
-            &rt,
-        ),
+        // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.as_mut_ptr() as usize,
+                l.len() * 4,
+                &chunk_l,
+                0,
+                size,
+                r.as_mut_ptr() as usize,
+                r.len() * 4,
+                &chunk_r,
+                0,
+                size,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -294,22 +317,26 @@ fn playback_harness_rejects_quantum_exceeding_max_bridge_buf() {
 fn playback_harness_zeroes_buffers_on_rejection() {
     let mut l = [1.0f32; 8];
     let mut r = [1.0f32; 8];
-    let chunk = chunk_of(0, 64);
+    let chunk_l = chunk_of(0, 64);
+    let chunk_r = chunk_of(0, 64);
     let rt = RtStatusFlags::default();
     // Pass non-canonical base pointers with insufficient room for the window.
-    let res = handle_spa_pair_fail_closed(
-        l.as_mut_ptr() as usize,
-        32,
-        &chunk,
-        0,
-        64,
-        r.as_mut_ptr() as usize,
-        32,
-        &chunk,
-        0,
-        64,
-        &rt,
-    );
+    // SAFETY: `l` and `r` are live writable 32-byte buffers matching `max_l`/`max_r`.
+    let res = unsafe {
+        handle_spa_pair_fail_closed(
+            l.as_mut_ptr() as usize,
+            32,
+            &chunk_l,
+            0,
+            64,
+            r.as_mut_ptr() as usize,
+            32,
+            &chunk_r,
+            0,
+            64,
+            &rt,
+        )
+    };
     assert_eq!(res, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -321,11 +348,14 @@ fn playback_harness_zeroes_buffers_on_rejection() {
 #[test]
 fn playback_harness_zeroes_aliased_buffer_on_rejection() {
     let mut buf = [1.0f32; 32];
-    let chunk = chunk_of(0, 128);
+    let chunk_l = chunk_of(0, 128);
+    let chunk_r = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
     let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
-    let res = handle_spa_pair_fail_closed(p, m, &chunk, 0, 128, p, m, &chunk, 0, 128, &rt);
+    // SAFETY: `buf` is live and writable (silencing uses raw `write_bytes` even when aliased).
+    let res =
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk_l, 0, 128, p, m, &chunk_r, 0, 128, &rt) };
     assert_eq!(res, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -338,26 +368,30 @@ fn playback_harness_zeroes_aliased_buffer_on_rejection() {
 fn playback_harness_accepts_max_bridge_buf_quantum() {
     // Boundary: exactly MAX_BRIDGE_BUF frames (32,768 bytes) is the largest
     // legal playback window and must be accepted.
-    let l = [0.0f32; MAX_BRIDGE_BUF];
-    let r = [0.0f32; MAX_BRIDGE_BUF];
+    let mut l = [0.0f32; MAX_BRIDGE_BUF];
+    let mut r = [0.0f32; MAX_BRIDGE_BUF];
     let rt = RtStatusFlags::default();
     let size = MAX_BRIDGE_BUF * 4;
-    let chunk = chunk_of(0, size as u32);
+    let chunk_l = chunk_of(0, size as u32);
+    let chunk_r = chunk_of(0, size as u32);
 
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.as_ptr() as usize,
-            l.len() * 4,
-            &chunk,
-            0,
-            size,
-            r.as_ptr() as usize,
-            r.len() * 4,
-            &chunk,
-            0,
-            size,
-            &rt,
-        ),
+        // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.as_mut_ptr() as usize,
+                l.len() * 4,
+                &chunk_l,
+                0,
+                size,
+                r.as_mut_ptr() as usize,
+                r.len() * 4,
+                &chunk_r,
+                0,
+                size,
+                &rt,
+            )
+        },
         Some((size, MAX_BRIDGE_BUF))
     );
     assert!(!rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -365,25 +399,29 @@ fn playback_harness_accepts_max_bridge_buf_quantum() {
 
 #[test]
 fn playback_harness_rejects_size_overflow_beyond_maxsize() {
-    let l = [0.0f32; 16];
-    let r = [0.0f32; 16];
+    let mut l = [0.0f32; 16];
+    let mut r = [0.0f32; 16];
     let rt = RtStatusFlags::default();
-    let chunk = chunk_of(0, 64);
+    let chunk_l = chunk_of(0, 64);
+    let chunk_r = chunk_of(0, 64);
     // offset 48 + size 32 = 80 > 64 -> out of bounds (no silent clamp).
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.as_ptr() as usize,
-            l.len() * 4,
-            &chunk,
-            0,
-            64,
-            r.as_ptr() as usize,
-            r.len() * 4,
-            &chunk,
-            48,
-            32,
-            &rt,
-        ),
+        // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.as_mut_ptr() as usize,
+                l.len() * 4,
+                &chunk_l,
+                0,
+                64,
+                r.as_mut_ptr() as usize,
+                r.len() * 4,
+                &chunk_r,
+                48,
+                32,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -391,24 +429,28 @@ fn playback_harness_rejects_size_overflow_beyond_maxsize() {
 
 #[test]
 fn playback_harness_rejects_asymmetric_frame_counts() {
-    let l = [0.0f32; 64];
-    let r = [0.0f32; 32];
+    let mut l = [0.0f32; 64];
+    let mut r = [0.0f32; 32];
     let rt = RtStatusFlags::default();
-    let chunk = chunk_of(0, 0);
+    let chunk_l = chunk_of(0, 0);
+    let chunk_r = chunk_of(0, 0);
     assert_eq!(
-        handle_spa_pair_fail_closed(
-            l.as_ptr() as usize,
-            l.len() * 4,
-            &chunk,
-            0,
-            l.len() * 4,
-            r.as_ptr() as usize,
-            r.len() * 4,
-            &chunk,
-            0,
-            r.len() * 4,
-            &rt,
-        ),
+        // SAFETY: disjoint, live, writable buffers and distinct initialized `spa_chunk`s.
+        unsafe {
+            handle_spa_pair_fail_closed(
+                l.as_mut_ptr() as usize,
+                l.len() * 4,
+                &chunk_l,
+                0,
+                l.len() * 4,
+                r.as_mut_ptr() as usize,
+                r.len() * 4,
+                &chunk_r,
+                0,
+                r.len() * 4,
+                &rt,
+            )
+        },
         None
     );
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
@@ -418,13 +460,16 @@ fn playback_harness_rejects_asymmetric_frame_counts() {
 fn playback_harness_silences_channels_on_violation() {
     let mut buf = [0.0f32; 32];
     fill_bytes(&mut buf, 0x5A);
-    let chunk = chunk_of(0, 128);
+    let chunk_l = chunk_of(0, 128);
+    let chunk_r = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
-    let p = buf.as_ptr() as usize;
+    let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
     // Malformed partial-overlap pair: flag raised, both channels silenced,
     // no panic (reaching the end of this test proves it).
-    let res = handle_spa_pair_fail_closed(p, m, &chunk, 0, 64, p, m, &chunk, 32, 64, &rt);
+    // SAFETY: `buf` is live and writable (silencing uses raw `write_bytes` even when aliased).
+    let res =
+        unsafe { handle_spa_pair_fail_closed(p, m, &chunk_l, 0, 64, p, m, &chunk_r, 32, 64, &rt) };
     assert_eq!(res, None);
     assert!(rt.check_flag(RT_STATUS_HOST_CONTRACT_VIOLATION));
     assert!(
@@ -517,16 +562,27 @@ fn playback_bridge_starvation_zeroes_full_extension_and_stamps_chunks() {
 fn playback_bridge_starvation_rejects_aliased_channels_fail_closed() {
     let mut buf = [0.0f32; 32];
     fill_bytes(&mut buf, 0x5A);
-    let mut chunk = chunk_of(0, 128);
+    let mut chunk_l = chunk_of(0, 128);
+    let mut chunk_r = chunk_of(0, 128);
     let rt = RtStatusFlags::default();
     let stream_status = StreamStatusFlags::new();
-    let p = buf.as_ptr() as usize;
+    let p = buf.as_mut_ptr() as usize;
     let m = buf.len() * 4;
 
-    // SAFETY: `buf` is a local, aligned, writable `[f32; 32]` and `chunk`
-    // is a local non-null struct; the kernel rejects the aliasing fail-closed.
+    // SAFETY: `buf` is a local, aligned, writable `[f32; 32]` and `chunk_l`/`chunk_r`
+    // are distinct local non-null structs; the kernel rejects the aliasing fail-closed.
     let frames = unsafe {
-        deliver_silence_pair_fail_closed(p, m, &mut chunk, p, m, &mut chunk, m, &rt, &stream_status)
+        deliver_silence_pair_fail_closed(
+            p,
+            m,
+            &mut chunk_l,
+            p,
+            m,
+            &mut chunk_r,
+            m,
+            &rt,
+            &stream_status,
+        )
     };
 
     assert_eq!(frames, None);
@@ -1173,22 +1229,23 @@ fn silence_delivery_counters_are_disjoint_by_reason() {
     // The untracked kernel attributes nothing; the tracking wrapper keeps its
     // historical starvation semantics, so every silence block lands in exactly
     // one counter.
-    let l = [0.0f32; 8];
-    let r = [0.0f32; 8];
-    let mut chunk = chunk_of(0, 32);
+    let mut l = [0.0f32; 8];
+    let mut r = [0.0f32; 8];
+    let mut chunk_l = chunk_of(0, 32);
+    let mut chunk_r = chunk_of(0, 32);
     let rt = RtStatusFlags::default();
     let stream_status = StreamStatusFlags::new();
     let m = l.len() * 4;
 
-    // SAFETY: disjoint aligned arrays and a local, non-null chunk.
+    // SAFETY: disjoint aligned writable arrays and distinct local non-null chunks.
     let frames = unsafe {
         deliver_silence_pair_fail_closed(
-            l.as_ptr() as usize,
+            l.as_mut_ptr() as usize,
             m,
-            &mut chunk,
-            r.as_ptr() as usize,
+            &mut chunk_l,
+            r.as_mut_ptr() as usize,
             m,
-            &mut chunk,
+            &mut chunk_r,
             m,
             &rt,
             &stream_status,

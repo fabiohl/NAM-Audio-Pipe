@@ -286,30 +286,37 @@ pub fn validate_ab_opt_ceremony_receipt<P: AsRef<Path>>(
         return Err(CeremonyProofRejection::ToolMismatch);
     }
 
-    if let Some(prov) = doc.get("provenance") {
-        if prov.get("git_dirty").and_then(|v| v.as_bool()) == Some(true) {
-            return Err(CeremonyProofRejection::CeremonyDirtyTree);
+    let prov = doc
+        .get("provenance")
+        .ok_or_else(|| CeremonyProofRejection::InvalidJson("missing provenance object".into()))?;
+    match prov.get("git_dirty").and_then(|v| v.as_bool()) {
+        Some(false) => {}
+        Some(true) => return Err(CeremonyProofRejection::CeremonyDirtyTree),
+        None => {
+            return Err(CeremonyProofRejection::InvalidJson(
+                "provenance.git_dirty must be explicitly false".into(),
+            ));
         }
-        if let Some(expected_sha) = expected_git_sha {
-            let actual = prov.get("git_sha").and_then(|v| v.as_str()).unwrap_or("");
-            if actual != expected_sha {
-                return Err(CeremonyProofRejection::CeremonyStaleCommit {
-                    expected: expected_sha.to_string(),
-                    actual: actual.to_string(),
-                });
-            }
+    }
+    if let Some(expected_sha) = expected_git_sha {
+        let actual = prov.get("git_sha").and_then(|v| v.as_str()).unwrap_or("");
+        if actual != expected_sha {
+            return Err(CeremonyProofRejection::CeremonyStaleCommit {
+                expected: expected_sha.to_string(),
+                actual: actual.to_string(),
+            });
         }
-        if let Some(expected_lock) = expected_lock_sha {
-            let actual = prov
-                .get("cargo_lock_sha256")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if actual != expected_lock {
-                return Err(CeremonyProofRejection::CeremonyLockMismatch {
-                    expected: expected_lock.to_string(),
-                    actual: actual.to_string(),
-                });
-            }
+    }
+    if let Some(expected_lock) = expected_lock_sha {
+        let actual = prov
+            .get("cargo_lock_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if actual != expected_lock {
+            return Err(CeremonyProofRejection::CeremonyLockMismatch {
+                expected: expected_lock.to_string(),
+                actual: actual.to_string(),
+            });
         }
     }
 
@@ -420,12 +427,192 @@ fn get_u64(doc: &serde_json::Value, path: &[&str]) -> u64 {
     node.as_u64().unwrap_or(0)
 }
 
+fn cell_u64(cell: &serde_json::Value, key: &str, idx: usize) -> Result<u64, String> {
+    cell.get(key)
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| format!("PGO cell[{idx}] is missing valid integer field '{key}'"))
+}
+
+fn cell_str<'a>(cell: &'a serde_json::Value, key: &str, idx: usize) -> Result<&'a str, String> {
+    cell.get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| format!("PGO cell[{idx}] is missing valid string field '{key}'"))
+}
+
+fn reconcile_pgo_cells(doc: &serde_json::Value) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    let cells = doc
+        .get("cells")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "PGO receipt is missing 'cells' array".to_string())?;
+    if cells.is_empty() {
+        return Err("PGO receipt 'cells' array is empty".to_string());
+    }
+
+    let mut topo_blocks: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, 0)).collect();
+    let mut min_blocks: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, u64::MAX)).collect();
+    let mut min_frames: BTreeMap<&str, u64> = TOPOLOGIES.iter().map(|&t| (t, u64::MAX)).collect();
+    let mut group_min_frames: BTreeMap<(&str, &str), u64> = BTreeMap::new();
+    let mut cov: BTreeMap<&str, BTreeMap<String, u64>> = MATRIX_DIMENSIONS
+        .iter()
+        .map(|&(dim, vals)| {
+            (
+                dim,
+                vals.iter()
+                    .map(|&v| (v.to_string(), 0u64))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        })
+        .collect();
+
+    for (idx, cell) in cells.iter().enumerate() {
+        let topology = cell_str(cell, "topology", idx)?;
+        let Some(&canonical_topo) = TOPOLOGIES.iter().find(|&&t| t == topology) else {
+            return Err(format!(
+                "PGO cell[{idx}] declares unknown topology '{topology}'"
+            ));
+        };
+        let blocks = cell_u64(cell, "blocks", idx)?;
+        if blocks < MIN_CELL_BLOCKS {
+            return Err(format!(
+                "PGO cell[{idx}] topology '{canonical_topo}' blocks={blocks} (required >= {MIN_CELL_BLOCKS})"
+            ));
+        }
+        let frames = cell_u64(cell, "frames", idx)?;
+        if frames == 0 {
+            return Err(format!("PGO cell[{idx}] advanced 0 frames"));
+        }
+
+        let rate = cell_u64(cell, "rate_hz", idx)?.to_string();
+        let quantum = cell_u64(cell, "quantum_frames", idx)?.to_string();
+        let os = cell_str(cell, "oversampling", idx)?;
+        let cabsim = cell_str(cell, "cabsim", idx)?;
+        let recording = cell_str(cell, "recording", idx)?;
+        let gate = cell_str(cell, "gate", idx)?;
+
+        for (dim, val) in [
+            ("rates", rate.as_str()),
+            ("quantums", quantum.as_str()),
+            ("oversampling", os),
+            ("cabsim", cabsim),
+            ("recording", recording),
+            ("gate", gate),
+        ] {
+            let bucket = cov
+                .get_mut(dim)
+                .and_then(|m| m.get_mut(val))
+                .ok_or_else(|| {
+                    format!("PGO cell[{idx}] has unknown value '{val}' for dimension '{dim}'")
+                })?;
+            *bucket = bucket
+                .checked_add(blocks)
+                .ok_or_else(|| format!("PGO coverage overflow on '{dim}={val}'"))?;
+        }
+
+        let topo_total = topo_blocks
+            .get_mut(canonical_topo)
+            .expect("topology bucket");
+        *topo_total = topo_total
+            .checked_add(blocks)
+            .ok_or_else(|| format!("PGO topology_blocks overflow on '{canonical_topo}'"))?;
+
+        let mb = min_blocks.get_mut(canonical_topo).expect("min_blocks");
+        *mb = (*mb).min(blocks);
+        let mf = min_frames.get_mut(canonical_topo).expect("min_frames");
+        *mf = (*mf).min(frames);
+
+        for (group, field, only_positive) in [
+            ("resampler", "resampler_frames", false),
+            ("inference", "inference_frames", false),
+            ("bridge", "bridge_frames", false),
+            ("oversample", "oversample_frames", true),
+            ("cabsim", "cabsim_frames", true),
+            ("recording", "recording_frames", true),
+        ] {
+            let g_frames = cell_u64(cell, field, idx)?;
+            if only_positive && g_frames == 0 {
+                continue;
+            }
+            let slot = group_min_frames.entry((group, canonical_topo)).or_insert(0);
+            if *slot == 0 || g_frames < *slot {
+                *slot = g_frames;
+            }
+        }
+    }
+
+    for topology in TOPOLOGIES {
+        let actual_total = topo_blocks[topology];
+        let declared_total = get_u64(doc, &["topology_blocks", topology]);
+        if declared_total != actual_total {
+            return Err(format!(
+                "PGO topology_blocks['{topology}'] mismatch: declared {declared_total}, cells sum {actual_total}"
+            ));
+        }
+        let actual_min_blocks = min_blocks[topology];
+        if actual_min_blocks == u64::MAX {
+            return Err(format!(
+                "PGO receipt has no cells for topology '{topology}'"
+            ));
+        }
+        let declared_min_blocks = get_u64(doc, &["progress", "min_blocks_per_topology", topology]);
+        if declared_min_blocks != actual_min_blocks {
+            return Err(format!(
+                "PGO min_blocks_per_topology['{topology}'] mismatch: declared {declared_min_blocks}, cells min {actual_min_blocks}"
+            ));
+        }
+        let actual_min_frames = min_frames[topology];
+        let declared_min_frames = get_u64(doc, &["progress", "min_frames_per_topology", topology]);
+        if declared_min_frames != actual_min_frames {
+            return Err(format!(
+                "PGO min_frames_per_topology['{topology}'] mismatch: declared {declared_min_frames}, cells min {actual_min_frames}"
+            ));
+        }
+        for group in DSP_GROUPS {
+            let actual_group = group_min_frames
+                .get(&(group, topology))
+                .copied()
+                .unwrap_or(0);
+            let declared_group = get_u64(
+                doc,
+                &[
+                    "progress",
+                    "groups",
+                    group,
+                    "min_frames_per_topology",
+                    topology,
+                ],
+            );
+            if declared_group != actual_group {
+                return Err(format!(
+                    "PGO group '{group}' min_frames for '{topology}' mismatch: declared {declared_group}, cells min {actual_group}"
+                ));
+            }
+        }
+    }
+
+    for (dim, required) in MATRIX_DIMENSIONS {
+        for val in required {
+            let actual = cov[dim][*val];
+            let declared = get_u64(doc, &["coverage", dim, val]);
+            if declared != actual {
+                return Err(format!(
+                    "PGO coverage['{dim}']['{val}'] mismatch: declared {declared}, cells sum {actual}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fail-closed validation of the PGO coverage matrix receipt.
 ///
 /// Mirrors the worked contract of `pgo_workload`: every topology must advance
 /// at least `MIN_TOTAL_BLOCKS` and `MIN_CELL_BLOCKS` per matrix cell, every
 /// DSP group must advance frames, every matrix dimension value must be
-/// exercised and no mandatory stage may be skipped.
+/// exercised, no mandatory stage may be skipped, and individual `cells` must
+/// reconcile against every declared aggregate without rejecting legitimate
+/// duplicate dimension tuples from distinct models.
 pub fn validate_pgo_matrix<P: AsRef<Path>>(path: P) -> Result<String, String> {
     let path = path.as_ref();
     let content = fs::read_to_string(path)
@@ -482,6 +669,7 @@ pub fn validate_pgo_matrix<P: AsRef<Path>>(path: P) -> Result<String, String> {
     if doc.get("no_stage_skipped").and_then(|v| v.as_bool()) != Some(true) {
         return Err("no_stage_skipped is not true; a mandatory DSP stage was skipped".to_string());
     }
+    reconcile_pgo_cells(&doc)?;
     Ok(format!(
         "PGO matrix valid: topologies={} cells_min={MIN_CELL_BLOCKS} blocks_min={MIN_TOTAL_BLOCKS}",
         TOPOLOGIES.join(",")

@@ -72,6 +72,9 @@ impl CabDryDelay {
         if n == 0 {
             return;
         }
+        if self.last_mono && !mono {
+            self.line_r.copy_state_from(&self.line_l);
+        }
         self.line_l.process_block(&zeros[..n], &mut scratch[..n]);
         if !mono {
             self.line_r.process_block(&zeros[..n], &mut scratch[..n]);
@@ -260,5 +263,37 @@ impl CabBypassState {
         }
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CabDryDelay;
+
+    #[test]
+    fn process_zeros_mono_to_stereo_clears_stale_right_history() {
+        let mut delay = CabDryDelay::new(8);
+        let in_l = [1.0f32; 8];
+        let in_r = [9.0f32; 8];
+        let zeros = [0.0f32; 8];
+        let mut scratch = [0.0f32; 8];
+        let mut out_l = [0.0f32; 8];
+        let mut out_r = [0.0f32; 8];
+
+        // Seed distinct L/R history, then enter mono silence (only L advances),
+        // then continue silence in stereo, then resume stereo audio.
+        delay.process_block(&in_l, &in_r, &mut out_l, &mut out_r, 8, false);
+        delay.process_zeros(&zeros, &mut scratch, 4, true);
+        delay.process_zeros(&zeros, &mut scratch, 4, false);
+        delay.process_block(&zeros, &zeros, &mut out_l, &mut out_r, 8, false);
+
+        assert!(
+            out_r.iter().all(|&s| s == 0.0),
+            "stale right-channel history leaked across mono->stereo silence: {out_r:?}"
+        );
+        assert!(
+            out_l.iter().all(|&s| s == 0.0),
+            "left channel should be flushed to zero: {out_l:?}"
+        );
     }
 }

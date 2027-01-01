@@ -388,7 +388,16 @@ fn test_endurance_real_wall_clock_windows_fail_closed() {
                 telemetry.push(TelemetrySample::capture());
                 last_telemetry_block = rt_now;
                 arm_rusage.store(true, Ordering::Release);
+                let arm_deadline = Instant::now() + Duration::from_secs(10);
                 while !rusage_armed.load(Ordering::Acquire) {
+                    assert!(
+                        !rt_handle.is_finished(),
+                        "RT worker exited before arming baseline rusage"
+                    );
+                    assert!(
+                        Instant::now() < arm_deadline,
+                        "timed out waiting for RT worker to arm baseline rusage"
+                    );
                     std::thread::yield_now();
                 }
             }
@@ -444,7 +453,16 @@ fn test_endurance_real_wall_clock_windows_fail_closed() {
     let final_gate = ValidationWindowGate::arm(&window_active);
     if !rusage_armed.load(Ordering::Acquire) {
         arm_rusage.store(true, Ordering::Release);
+        let arm_deadline = Instant::now() + Duration::from_secs(10);
         while !rusage_armed.load(Ordering::Acquire) {
+            assert!(
+                !rt_handle.is_finished(),
+                "RT worker exited before arming final rusage"
+            );
+            assert!(
+                Instant::now() < arm_deadline,
+                "timed out waiting for RT worker to arm final rusage"
+            );
             std::thread::yield_now();
         }
     }

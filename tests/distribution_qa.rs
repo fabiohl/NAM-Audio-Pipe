@@ -39,15 +39,17 @@ fn repo_root() -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// Runs a strict quick-xml parse over `xml` and returns every structural
-/// error. quick-xml's defaults already enforce well-formedness: end-tag names
-/// must match their open tag (`check_end_names`), comments are syntax-checked
-/// (`check_comments`) and an unbalanced close — like a duplicate
-/// `</release>` tag — is rejected with a typed error. The element
-/// nesting depth is tracked additionally so that a document that reaches EOF
-/// with an unclosed root element (truncation) is rejected too.
+/// error. quick-xml's defaults check end-tag matching (`check_end_names`), and
+/// `check_comments` is explicitly enabled below so malformed XML comments are
+/// rejected as well. An unbalanced close — like a duplicate `</release>` tag —
+/// is rejected with a typed error. The element nesting depth is tracked
+/// additionally so that a document that reaches EOF with an unclosed root
+/// element (truncation) is rejected too.
 fn strict_xml_errors(xml: &str) -> Vec<String> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let config = reader.config_mut();
+    config.trim_text(true);
+    config.check_comments = true;
     let mut errors = Vec::new();
     let mut depth = 0usize;
     loop {
@@ -78,7 +80,9 @@ fn strict_xml_errors(xml: &str) -> Vec<String> {
 /// well-formed — the attribute walk never runs on a malformed tree.
 fn parse_release_entries(xml: &str) -> Result<Vec<(String, String)>, Vec<String>> {
     let mut reader = Reader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    let config = reader.config_mut();
+    config.trim_text(true);
+    config.check_comments = true;
     let mut errors = Vec::new();
     let mut releases = Vec::new();
     loop {
@@ -203,6 +207,24 @@ fn appstream_metainfo_rejects_truncated_document() {
     );
 }
 
+/// (a) Negative acceptance: malformed comments (`--` inside a comment body)
+/// must be rejected because `quick-xml` leaves `check_comments` disabled by
+/// default.
+#[test]
+fn appstream_metainfo_rejects_malformed_comment() {
+    const MALFORMED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <!-- invalid -- comment -->
+  <id>io.github.fabiohl.NAMAudioPipe.desktop</id>
+</component>
+"#;
+    let errors = strict_xml_errors(MALFORMED);
+    assert!(
+        !errors.is_empty(),
+        "malformed XML comment must be rejected when check_comments is enabled"
+    );
+}
+
 #[test]
 fn flatpak_manifest_installs_license_and_notice() {
     let manifest_path = repo_root().join("packaging/flatpak/io.github.fabiohl.NAMAudioPipe.yml");
@@ -235,14 +257,16 @@ fn flatpak_manifest_installs_license_and_notice() {
 /// shipped artifact) binary, in preference order: explicit override, cargo's
 /// standard dist output, then the PGO/BOLT build tree.
 fn dist_bin_candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Ok(override_path) = std::env::var("NAM_DIST_BIN") {
-        out.push(PathBuf::from(override_path));
+    if let Ok(override_path) = std::env::var("NAM_DIST_BIN")
+        && !override_path.is_empty()
+    {
+        return vec![PathBuf::from(override_path)];
     }
     let root = repo_root();
-    out.push(root.join("target/dist/nam-audio-pipe"));
-    out.push(root.join("target/pgo-build/dist/nam-audio-pipe"));
-    out
+    vec![
+        root.join("target/dist/nam-audio-pipe"),
+        root.join("target/pgo-build/dist/nam-audio-pipe"),
+    ]
 }
 
 /// (b) Acceptance: the distribution binary — compiled with `--profile dist`

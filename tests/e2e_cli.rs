@@ -6,6 +6,9 @@
 //! Validates the binary's command-line interface via `std::process::Command`,
 //! using the `CARGO_BIN_EXE_nam-audio-pipe` environment variable injected by Cargo.
 
+#[path = "common/temp_dir.rs"]
+mod temp_dir;
+
 use std::process::Command;
 
 fn binary() -> Command {
@@ -13,24 +16,46 @@ fn binary() -> Command {
     Command::new(path)
 }
 
-/// Runs `command` capturing stdout/stderr, failing the test if it does not
-/// exit within `timeout` (the child is then killed, so a hung host never
-/// blocks the suite).
+/// Runs `command` capturing stdout/stderr concurrently (preventing pipe-buffer
+/// deadlocks), failing the test if it does not exit within `timeout` (the child
+/// is then killed so a hung host never blocks the suite).
 fn output_with_timeout(mut command: Command, timeout: std::time::Duration) -> std::process::Output {
+    use std::io::Read;
     use std::process::Stdio;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn().expect("failed to spawn binary");
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
     let start = std::time::Instant::now();
-    loop {
-        if child.try_wait().expect("try_wait failed").is_some() {
-            return child.wait_with_output().expect("collect child output");
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait failed") {
+            break status;
         }
         if start.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_reader.join();
+            let _ = err_reader.join();
             panic!("binary did not exit within {timeout:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stdout = out_reader.join().expect("stdout reader panicked");
+    let stderr = err_reader.join().expect("stderr reader panicked");
+    std::process::Output {
+        status,
+        stdout,
+        stderr,
     }
 }
 
@@ -566,8 +591,8 @@ fn help_with_closed_stdout_pipe_does_not_panic() {
 
 #[test]
 fn unloadable_model_fixtures_exit_with_model_code() {
-    let dir = std::env::temp_dir().join(format!("nam_s2_models_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let dir_guard = temp_dir::UniqueTempDir::new("nam_s2_models").expect("create unique temp dir");
+    let dir = dir_guard.path();
     let empty = dir.join("empty.nam");
     std::fs::write(&empty, b"").expect("write empty fixture");
     let truncated = dir.join("truncated.nam");
@@ -600,13 +625,12 @@ fn unloadable_model_fixtures_exit_with_model_code() {
             "a load failure is not an argument error, got: {stderr}"
         );
     }
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn explicit_unloadable_cab_is_fatal_with_cab_code() {
-    let dir = std::env::temp_dir().join(format!("nam_s2_cab_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let dir_guard = temp_dir::UniqueTempDir::new("nam_s2_cab").expect("create unique temp dir");
+    let dir = dir_guard.path();
     let bad = dir.join("bad.wav");
     std::fs::write(&bad, b"not a wav file at all").expect("write bad IR fixture");
 
@@ -628,7 +652,6 @@ fn explicit_unloadable_cab_is_fatal_with_cab_code() {
         !stderr.contains("Argument error"),
         "a load failure is not an argument error, got: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -636,12 +659,12 @@ fn pipewire_first_connection_failure_exits_backend_with_hint() {
     // A fresh, empty runtime dir makes the very first `context.connect` fail:
     // the startup failure must carry a remediation hint and the backend exit
     // code, never a raw panic/backtrace.
-    let rt = std::env::temp_dir().join(format!("nam_s2_rt_{}", std::process::id()));
-    std::fs::create_dir_all(&rt).expect("create empty runtime dir");
+    let rt_guard = temp_dir::UniqueTempDir::new("nam_s2_rt").expect("create unique runtime dir");
+    let rt = rt_guard.path();
     let mut command = binary();
     command
-        .env("PIPEWIRE_RUNTIME_DIR", &rt)
-        .env("XDG_RUNTIME_DIR", &rt)
+        .env("PIPEWIRE_RUNTIME_DIR", rt)
+        .env("XDG_RUNTIME_DIR", rt)
         .args(["--fail-fast", "--gate", "off"]);
     let output = output_with_timeout(command, std::time::Duration::from_secs(30));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -658,7 +681,6 @@ fn pipewire_first_connection_failure_exits_backend_with_hint() {
         !stderr.contains("panicked"),
         "no panic backtrace is allowed on the user's screen, got: {stderr}"
     );
-    let _ = std::fs::remove_dir_all(&rt);
 }
 
 // --recording startup failures ----------------------------------------------
@@ -671,15 +693,19 @@ fn pipewire_first_connection_failure_exits_backend_with_hint() {
 fn recording_startup_failure_exits_with_recording_code() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = std::env::temp_dir().join(format!("nam_s7_recording_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let dir_guard = temp_dir::UniqueTempDir::new("nam_s7_recording").expect("create unique dir");
+    let dir = dir_guard.path();
+    struct RestorePerms<'a>(&'a std::path::Path);
+    impl Drop for RestorePerms<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _restore_perms = RestorePerms(dir);
     // Make the directory unwritable so the worker's startup probe fails.
-    let mut perms = std::fs::metadata(&dir)
-        .expect("stat temp dir")
-        .permissions();
+    let mut perms = std::fs::metadata(dir).expect("stat temp dir").permissions();
     perms.set_mode(0o555);
-    std::fs::set_permissions(&dir, perms).expect("chmod temp dir read-only");
+    std::fs::set_permissions(dir, perms).expect("chmod temp dir read-only");
 
     // Permission bits do not apply to root: the startup would then succeed and
     // the host would run indefinitely. Detect that case and skip.
@@ -691,9 +717,7 @@ fn recording_startup_failure_exits_with_recording_code() {
         .is_ok()
     {
         let _ = std::fs::remove_file(&root_probe);
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
-        let _ = std::fs::remove_dir_all(&dir);
-        eprintln!("skipping recording_startup_failure test: permission bits ignored (root)");
+        eprintln!("TEST_RESULT[e2e_recording_startup_failure]=GAP:running_as_root");
         return;
     }
 
@@ -707,9 +731,6 @@ fn recording_startup_failure_exits_with_recording_code() {
     ]);
     let output = output_with_timeout(command, std::time::Duration::from_secs(30));
     let stderr = String::from_utf8_lossy(&output.stderr);
-
-    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755));
-    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(
         output.status.code(),

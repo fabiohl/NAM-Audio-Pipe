@@ -31,7 +31,7 @@ pub use alert::{ALERT_REMINDER_INTERVAL, Alert, AlertKind, Clock, RecordingAlert
 
 pub use buffer::{
     AlignedBlock, AudioMetadata, CONTROL_CAPACITY, ControlPayload, MAX_BLOCK_SIZE, OVERRUN_COUNT,
-    OVERRUN_FRAMES_COUNT, create_control_ring_buffer,
+    OVERRUN_FRAMES_COUNT, RecordingLossCounters, create_control_ring_buffer,
 };
 pub use disk::{disk_writer_loop, spawn_recording_worker};
 pub use guard::{

@@ -301,15 +301,46 @@ impl CaptureState {
             }
         };
 
-        // Oversample engines resolve first (with the Off fallback) so the
-        // scratch sizing below uses the *effective* factor, clamped to at least
-        // `MAX_RESAMP_BUF`: `run_capture_dsp_pipeline` also reuses `os_in_l/r`
-        // and `os_model_l/r` as dry-delay / cabinet-stage scratch even when
-        // oversampling is `Off`.
-        let effective_os = {
-            match OversampleEngine::new(os, MAX_RESAMP_BUF) {
-                Ok(_) => os,
-                Err(_) => OversampleFactor::Off,
+        // Oversample engines resolve first (with the Off fallback) so both
+        // channels remain symmetric and the scratch sizing below uses the
+        // *effective* factor, clamped to at least `MAX_RESAMP_BUF`:
+        // `run_capture_dsp_pipeline` also reuses `os_in_l/r` and `os_model_l/r`
+        // as dry-delay / cabinet-stage scratch even when oversampling is `Off`.
+        let (effective_os, os_l, os_r) = match (
+            OversampleEngine::new(os, MAX_RESAMP_BUF),
+            OversampleEngine::new(os, MAX_RESAMP_BUF),
+        ) {
+            (Ok(l), Ok(r)) => (os, Box::new(l), Box::new(r)),
+            (l_res, r_res) => {
+                if let Err(e) = l_res {
+                    NamDiagnostic::new(NamErrorCode::OutOfMemory, sys)
+                        .message("Failed to create oversample engine (L).")
+                        .hint("Falling back to bypass mode.")
+                        .param("detail", e)
+                        .emit_warning();
+                }
+                if let Err(e) = r_res {
+                    NamDiagnostic::new(NamErrorCode::OutOfMemory, sys)
+                        .message("Failed to create oversample engine (R).")
+                        .hint("Falling back to bypass mode.")
+                        .param("detail", e)
+                        .emit_warning();
+                }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "Off-mode oversample engine bypass construction is infallible"
+                )]
+                (
+                    OversampleFactor::Off,
+                    Box::new(
+                        OversampleEngine::new(OversampleFactor::Off, MAX_RESAMP_BUF)
+                            .expect("bypass oversample engine cannot fail"),
+                    ),
+                    Box::new(
+                        OversampleEngine::new(OversampleFactor::Off, MAX_RESAMP_BUF)
+                            .expect("bypass oversample engine cannot fail"),
+                    ),
+                )
             }
         };
         let os_scratch_len =
@@ -319,37 +350,6 @@ impl CaptureState {
             )
             .max(MAX_RESAMP_BUF);
         let alloc_os_scratch = || -> Box<[f32]> { vec![0.0f32; os_scratch_len].into_boxed_slice() };
-
-        #[expect(
-            clippy::expect_used,
-            reason = "Off-mode oversample engine bypass construction is infallible"
-        )]
-        let os_l = Box::new(
-            OversampleEngine::new(os, MAX_RESAMP_BUF).unwrap_or_else(|e| {
-                NamDiagnostic::new(NamErrorCode::OutOfMemory, sys)
-                    .message("Failed to create oversample engine (L).")
-                    .hint("Falling back to bypass mode.")
-                    .param("detail", e)
-                    .emit_warning();
-                OversampleEngine::new(OversampleFactor::Off, MAX_RESAMP_BUF)
-                    .expect("bypass oversample engine cannot fail")
-            }),
-        );
-        #[expect(
-            clippy::expect_used,
-            reason = "Off-mode oversample engine bypass construction is infallible"
-        )]
-        let os_r = Box::new(
-            OversampleEngine::new(os, MAX_RESAMP_BUF).unwrap_or_else(|e| {
-                NamDiagnostic::new(NamErrorCode::OutOfMemory, sys)
-                    .message("Failed to create oversample engine (R).")
-                    .hint("Falling back to bypass mode.")
-                    .param("detail", e)
-                    .emit_warning();
-                OversampleEngine::new(OversampleFactor::Off, MAX_RESAMP_BUF)
-                    .expect("bypass oversample engine cannot fail")
-            }),
-        );
 
         let mut state = Self {
             active_model_l: None,

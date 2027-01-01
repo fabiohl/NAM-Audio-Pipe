@@ -221,7 +221,20 @@ pub fn build_cab_nam_slot(
     host_rate: u32,
     sys: &SystemSnapshot,
 ) -> anyhow::Result<CabNamSlot> {
-    let (data, _) = parse_and_validate_cab_nam(raw_bytes, kind)?;
+    let (slot, _) = build_cab_nam_slot_with_meta(raw_bytes, kind, label, host_rate, sys)?;
+    Ok(slot)
+}
+
+/// Off-RT builder returning both the loaded cabinet slot and its validated metadata,
+/// avoiding redundant parsing/validation at startup sites.
+pub fn build_cab_nam_slot_with_meta(
+    raw_bytes: &[u8],
+    kind: CabAssetKind,
+    label: &str,
+    host_rate: u32,
+    sys: &SystemSnapshot,
+) -> anyhow::Result<(CabNamSlot, super::asset::CabNamMeta)> {
+    let (data, meta) = parse_and_validate_cab_nam(raw_bytes, kind)?;
     let source_rate = data
         .sample_rate
         .unwrap_or(48_000.0)
@@ -280,16 +293,19 @@ pub fn build_cab_nam_slot(
 
     let tail_budget = compute_nam_tail_budget(&model_l, source_rate, host_rate.max(1));
 
-    Ok(CabNamSlot {
-        kind,
-        host_rate: host_rate.max(1),
-        source_rate,
-        resampler: Box::new(resampler),
-        model_l,
-        model_r,
-        tail_budget,
-        remaining_tail: 0,
-    })
+    Ok((
+        CabNamSlot {
+            kind,
+            host_rate: host_rate.max(1),
+            source_rate,
+            resampler: Box::new(resampler),
+            model_l,
+            model_r,
+            tail_budget,
+            remaining_tail: 0,
+        },
+        meta,
+    ))
 }
 
 /// Unboxed SPSC payload carrying a newly built neural cabinet slot (or clear) off-RT -> RT.

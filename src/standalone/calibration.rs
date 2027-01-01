@@ -71,15 +71,19 @@ pub struct ResolvedCalibration {
     pub warning: Option<String>,
 }
 
-/// Parses `--calibrate-input <on|off>`.
-pub fn parse_calibrate_input(val: &str) -> Result<bool, String> {
+/// Parses a boolean CLI option (`on`/`true`/`1` or `off`/`false`/`0`),
+/// naming `flag` in the error message.
+pub fn parse_on_off_flag(flag: &str, val: &str) -> Result<bool, String> {
     match val.trim().to_ascii_lowercase().as_str() {
         "on" | "true" | "1" => Ok(true),
         "off" | "false" | "0" => Ok(false),
-        _ => Err(format!(
-            "Invalid --calibrate-input: '{val}'. Expected 'on' or 'off'."
-        )),
+        _ => Err(format!("Invalid {flag}: '{val}'. Expected 'on' or 'off'.")),
     }
+}
+
+/// Parses `--calibrate-input <on|off>`.
+pub fn parse_calibrate_input(val: &str) -> Result<bool, String> {
+    parse_on_off_flag("--calibrate-input", val)
 }
 
 /// Parses and range-validates `--input-calibration-level <DBU>` (`[-60.0, 60.0]`).
@@ -307,6 +311,16 @@ mod tests {
         assert_eq!(parse_calibrate_input("on"), Ok(true));
         assert_eq!(parse_calibrate_input("OFF"), Ok(false));
         assert!(parse_calibrate_input("maybe").is_err());
+
+        let dc_err = parse_on_off_flag("--dc-blocker", "maybe").unwrap_err();
+        assert!(
+            dc_err.contains("--dc-blocker"),
+            "error must name --dc-blocker, got: {dc_err}"
+        );
+        assert!(
+            !dc_err.contains("--calibrate-input"),
+            "error must not mislabel --dc-blocker as --calibrate-input: {dc_err}"
+        );
 
         assert_eq!(parse_input_calibration_level("-60"), Ok(-60.0));
         assert_eq!(parse_input_calibration_level("12.5 dBu"), Ok(12.5));

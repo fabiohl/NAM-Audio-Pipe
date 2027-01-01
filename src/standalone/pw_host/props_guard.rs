@@ -34,6 +34,8 @@ const BURST_WINDOW: Duration = Duration::from_millis(500);
 const MAX_BURST_RESTORES: u8 = 8;
 /// Suppression period after the breaker opens, ended earlier by a stable `Props`.
 const BREAKER_COOLDOWN: Duration = Duration::from_secs(2);
+/// Maximum off-RT cooldown retries before waiting for external state to stabilize.
+const MAX_COOLDOWN_RETRIES: u8 = 3;
 
 /// Applies PipeWire and WirePlumber properties that isolate a DSP stream from
 /// external volume/mute adjustments and session-manager prop restoration.
@@ -181,6 +183,28 @@ impl RestorePlan {
             soft_volumes: (deviation.soft_volumes_len > 0).then_some(channels),
         }
     }
+
+    pub(crate) fn merge(&mut self, other: Self) {
+        self.volume |= other.volume;
+        self.mute |= other.mute;
+        self.soft_mute |= other.soft_mute;
+        self.channel_volumes = match (self.channel_volumes, other.channel_volumes) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        self.soft_volumes = match (self.soft_volumes, other.soft_volumes) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+}
+
+/// Action returned by the off-RT cooldown retry poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryAction {
+    None,
+    Restore(RestorePlan),
+    Exhausted,
 }
 
 /// Outcome of the re-entrancy breaker for one deviated `Props` event.
@@ -204,6 +228,9 @@ pub(crate) struct PropsGuardState {
     burst_started_at: Option<Instant>,
     consecutive_restores: u8,
     breaker_open_until: Option<Instant>,
+    pending_retry: Option<RestorePlan>,
+    retry_attempts: u8,
+    retry_exhausted_logged: bool,
 }
 
 impl PropsGuardState {
@@ -229,8 +256,41 @@ impl PropsGuardState {
         GuardDecision::Restore
     }
 
+    pub(crate) fn record_pending_retry(&mut self, plan: RestorePlan) {
+        if self.retry_exhausted_logged {
+            return;
+        }
+        match &mut self.pending_retry {
+            Some(existing) => existing.merge(plan),
+            None => self.pending_retry = Some(plan),
+        }
+    }
+
+    pub(crate) fn has_due_retry(&self, now: Instant) -> bool {
+        self.breaker_open_until.is_some_and(|until| now >= until)
+            && self.pending_retry.is_some()
+            && !self.retry_exhausted_logged
+    }
+
+    pub(crate) fn take_due_retry(&mut self, now: Instant) -> RetryAction {
+        if !self.has_due_retry(now) {
+            return RetryAction::None;
+        }
+        let Some(plan) = self.pending_retry.take() else {
+            return RetryAction::None;
+        };
+        if self.retry_attempts < MAX_COOLDOWN_RETRIES {
+            self.retry_attempts += 1;
+            self.breaker_open_until = Some(now + BREAKER_COOLDOWN);
+            RetryAction::Restore(plan)
+        } else {
+            self.retry_exhausted_logged = true;
+            RetryAction::Exhausted
+        }
+    }
+
     pub(crate) fn on_stable(&mut self) {
-        if self.breaker_open_until.is_some() {
+        if self.breaker_open_until.is_some() || self.pending_retry.is_some() {
             self.reset();
         }
     }
@@ -238,6 +298,12 @@ impl PropsGuardState {
     fn reset(&mut self) {
         *self = Self::default();
     }
+}
+
+/// Pair of shared off-RT `PropsGuardState` handles coupled to one stream instance.
+pub(crate) struct PropsGuardPair {
+    pub(crate) capture: std::sync::Arc<std::sync::Mutex<PropsGuardState>>,
+    pub(crate) playback: std::sync::Arc<std::sync::Mutex<PropsGuardState>>,
 }
 
 fn set_unity_control(stream: &pw::stream::Stream, stream_name: &str, prop_id: u32, values: &[f32]) {
@@ -321,21 +387,56 @@ pub(crate) fn enforce_unity_props_if_deviated(
         guard.on_stable();
         return;
     };
+    let plan = RestorePlan::for_deviation(&deviation, negotiated_channels);
     match guard.on_deviation(Instant::now()) {
-        GuardDecision::Suppressed => {}
-        GuardDecision::Tripped => log::error!(
-            "PropsGuard circuit breaker opened on {stream_name} stream: external Props \
-             rewrites re-attenuated the stream {MAX_BURST_RESTORES} times within \
-             {BURST_WINDOW:?} ({deviation}); restores suppressed for up to \
-             {BREAKER_COOLDOWN:?} or until external state stabilizes."
-        ),
+        GuardDecision::Suppressed => {
+            guard.record_pending_retry(plan);
+        }
+        GuardDecision::Tripped => {
+            guard.record_pending_retry(plan);
+            log::error!(
+                "PropsGuard circuit breaker opened on {stream_name} stream: external Props \
+                 rewrites re-attenuated the stream {MAX_BURST_RESTORES} times within \
+                 {BURST_WINDOW:?} ({deviation}); restores suppressed for up to \
+                 {BREAKER_COOLDOWN:?} or until external state stabilizes."
+            );
+        }
         GuardDecision::Restore => {
             log::warn!(
                 "External PipeWire volume/mute change detected on {stream_name} stream ({deviation}); \
                  restoring unity gain (volume control is strictly internal)."
             );
-            let plan = RestorePlan::for_deviation(&deviation, negotiated_channels);
             restore_deviated_controls(stream, stream_name, &plan);
+        }
+    }
+}
+
+/// Executes a bounded off-RT unity-control retry once the breaker cooldown expires.
+///
+/// Must be called outside the RT callback (under `thread_loop.lock()` while the
+/// stream is alive). After [`MAX_COOLDOWN_RETRIES`] attempts without observing
+/// stable `Props`, further retries stop until external state stabilizes.
+pub(crate) fn retry_props_if_due(
+    stream: &pw::stream::Stream,
+    stream_name: &str,
+    guard: &mut PropsGuardState,
+    now: Instant,
+) {
+    match guard.take_due_retry(now) {
+        RetryAction::None => {}
+        RetryAction::Restore(plan) => {
+            log::warn!(
+                "PropsGuard cooldown elapsed on {stream_name} stream; \
+                 retrying unity control restoration (attempt {}/{MAX_COOLDOWN_RETRIES}).",
+                guard.retry_attempts
+            );
+            restore_deviated_controls(stream, stream_name, &plan);
+        }
+        RetryAction::Exhausted => {
+            log::error!(
+                "PropsGuard exhausted {MAX_COOLDOWN_RETRIES} cooldown retries on {stream_name} \
+                 stream; pausing further automatic restores until external state stabilizes."
+            );
         }
     }
 }

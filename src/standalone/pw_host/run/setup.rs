@@ -4,6 +4,7 @@
 //! Capture/playback stream setup for one host instance.
 
 use super::super::capture::state::{CaptureState, RtHostChannels};
+use super::super::props_guard::{PropsGuardPair, PropsGuardState};
 use super::super::run_lifecycle::snapshot_and_publish_initial_latencies;
 use super::super::trigger::PlaybackTriggerSlot;
 use super::super::{SharedBackendStatus, capture, playback};
@@ -11,8 +12,8 @@ use crate::recording::transport::RecordingSender;
 use neural_amp_modeler_rs::common::spsc::{GcItem, RtStatusFlags};
 use neural_amp_modeler_rs::dsp::pipeline::BridgeRef;
 use pipewire as pw;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32};
+use std::sync::{Arc, Mutex};
 
 pub(super) type StreamSet<'c> = (
     pw::stream::StreamBox<'c>,
@@ -22,6 +23,7 @@ pub(super) type StreamSet<'c> = (
     u32,
     Arc<PlaybackTriggerSlot>,
     playback::PlaybackLimiterControl,
+    PropsGuardPair,
 );
 
 #[expect(
@@ -54,6 +56,8 @@ pub(super) fn create_streams<'c>(
     let initial_latency_samples =
         unsafe { snapshot_and_publish_initial_latencies(state_ptr, backend_status, output_limit) };
     let playback_trigger = Arc::new(PlaybackTriggerSlot::new());
+    let capture_props_guard = Arc::new(Mutex::new(PropsGuardState::default()));
+    let playback_props_guard = Arc::new(Mutex::new(PropsGuardState::default()));
 
     let (cs, cl) = capture::setup_capture_stream(
         core,
@@ -71,6 +75,7 @@ pub(super) fn create_streams<'c>(
         recording_failed.clone(),
         backend_for_capture.clone(),
         Arc::clone(&playback_trigger),
+        Arc::clone(&capture_props_guard),
     )?;
 
     let (ps, pl, limiter_control) = playback::setup_playback_stream(
@@ -83,6 +88,7 @@ pub(super) fn create_streams<'c>(
         backend_for_playback.clone(),
         output_limit,
         playback_owner_id,
+        Arc::clone(&playback_props_guard),
     )?;
 
     Ok((
@@ -93,5 +99,9 @@ pub(super) fn create_streams<'c>(
         initial_latency_samples,
         playback_trigger,
         limiter_control,
+        PropsGuardPair {
+            capture: capture_props_guard,
+            playback: playback_props_guard,
+        },
     ))
 }

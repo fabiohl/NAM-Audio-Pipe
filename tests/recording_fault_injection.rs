@@ -790,8 +790,7 @@ fn stall_rate_change_pool_saturation_records_loss_and_correct_header() {
     const DROPPED_48K: u64 = 8;
     for _ in 0..DROPPED_48K {
         assert!(!sender.try_push_audio(&p1_left, &p1_right));
-        OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
-        OVERRUN_FRAMES_COUNT.fetch_add(FRAMES as u64, Ordering::Relaxed);
+        sender.record_overrun(FRAMES as u64);
     }
 
     // (b) Mid-stream sample rate renegotiation (48 kHz -> 96 kHz) arrives
@@ -805,8 +804,7 @@ fn stall_rate_change_pool_saturation_records_loss_and_correct_header() {
     const DROPPED_96K: u64 = 4;
     for _ in 0..DROPPED_96K {
         assert!(!sender.try_push_audio(&p2_left, &p2_right));
-        OVERRUN_COUNT.fetch_add(1, Ordering::Relaxed);
-        OVERRUN_FRAMES_COUNT.fetch_add(FRAMES as u64, Ordering::Relaxed);
+        sender.record_overrun(FRAMES as u64);
     }
 
     // (c) Resume / start the real io_uring worker thread:
@@ -1311,21 +1309,19 @@ fn recording_cycles_fd_thread_leak_sweep() {
 /// baseline and post-sweep counts, so the count's own fd cancels out).
 fn count_open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd")
-        .map(|entries| entries.count())
-        .unwrap_or(0)
+        .expect("read /proc/self/fd for fd-leak verification")
+        .count()
 }
 
 /// Thread count reported by `/proc/self/status` (`Threads: N`).
 fn count_threads() -> usize {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status
-                .lines()
-                .find_map(|line| line.strip_prefix("Threads:"))
-                .and_then(|value| value.trim().parse().ok())
-        })
-        .unwrap_or(0)
+    let status = std::fs::read_to_string("/proc/self/status")
+        .expect("read /proc/self/status for thread-leak verification");
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:"))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("parse Threads count from /proc/self/status")
 }
 
 // ---------------------------------------------------------------------------
