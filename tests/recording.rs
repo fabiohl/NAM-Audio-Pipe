@@ -8,7 +8,7 @@
 //!
 //! Requires `io_uring` support (Linux >= 5.1).
 
-use nam_audio_pipe::recording::buffer::{AudioMetadata, OVERRUN_COUNT};
+use nam_audio_pipe::recording::buffer::AudioMetadata;
 use nam_audio_pipe::recording::{
     RecordingStartupError, RecordingStatus, RecordingWorkerGuard, RecordingWorkerOutcome,
     create_recording_transport, spawn_recording_worker, wait_for_recording_init,
@@ -122,6 +122,7 @@ fn disk_writer_loop_creates_valid_wav() {
     let _guard = DirGuard::new(dir.clone());
 
     let (mut sender, receiver) = create_recording_transport();
+    let loss = sender.loss_counters().expect("session loss counters");
 
     // The worker must complete the startup handshake (io_uring + writable dir)
     // before we push any payload.
@@ -185,8 +186,12 @@ fn disk_writer_loop_creates_valid_wav() {
         "expected 4800 samples per channel (10 × 480), got {sample_count}"
     );
 
-    let overruns = OVERRUN_COUNT.load(Ordering::Relaxed);
-    assert_eq!(overruns, 0, "unexpected ring buffer overruns: {overruns}");
+    let (overruns, overrun_frames) = loss.snapshot();
+    assert_eq!(
+        (overruns, overrun_frames),
+        (0, 0),
+        "unexpected session ring buffer overruns: blocks={overruns} frames={overrun_frames}"
+    );
 }
 
 #[test]
@@ -603,6 +608,7 @@ fn disk_writer_loop_silence_markers_extend_wav_duration() {
     let _guard = DirGuard::new(dir.clone());
 
     let (mut sender, receiver) = create_recording_transport();
+    let loss = sender.loss_counters().expect("session loss counters");
     let (handle, _, _) = spawn_ready_worker(receiver, &dir);
 
     let meta = AudioMetadata {
@@ -663,5 +669,9 @@ fn disk_writer_loop_silence_markers_extend_wav_duration() {
         samples[AUDIO_FRAMES * 2..].iter().all(|&s| s == 0.0),
         "the intentional-silence tail must be exactly zero"
     );
-    assert_eq!(OVERRUN_COUNT.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        loss.snapshot(),
+        (0, 0),
+        "unexpected session overruns during silence-marker recording"
+    );
 }
