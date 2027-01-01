@@ -179,7 +179,11 @@ pub(crate) fn assemble_rt_dsp<'a>(
 }
 
 /// Executes the DSP pipeline on the dequeued PipeWire audio buffer.
-#[inline]
+///
+/// Kept `#[inline(never)]` so the per-quantum DSP pipeline stays a stable,
+/// independently audited codegen symbol (`process::process_dsp_buffer`)
+/// outside the `catch_unwind` wrapper closure.
+#[inline(never)]
 pub fn process_dsp_buffer(
     stream: &pw::stream::Stream,
     rt: RtDspParts<'_>,
