@@ -65,6 +65,7 @@ fn record_capture_negotiated_rate(
         .store(rate, Ordering::Release);
 }
 
+/// Handles PipeWire `param_changed` events on the capture stream (`Props` unity lock and `Format` rate updates).
 #[expect(
     clippy::too_many_arguments,
     reason = "PipeWire listener callback forwards stream, params and shared state"

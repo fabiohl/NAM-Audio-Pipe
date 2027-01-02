@@ -38,6 +38,7 @@ pub(super) fn trigger_playback_after_capture(
     record_trigger_result(trigger.trigger(), stream_status);
 }
 
+/// Creates, configures, and attaches the RT listener to the PipeWire capture stream.
 #[expect(
     clippy::too_many_arguments,
     reason = "FFI design or complex DSP kernel signature required by construction"
